@@ -57,7 +57,7 @@ Worker ──► bare clone fetch (installation token, GIT_ASKPASS)
    ▼
 Per-job trusted dir: generated crush.json
    │   • all native Crush tools disabled
-   │   • PreToolUse hook allows only mcp_elyoraa_* / mcp_mem0_*
+   │   • PreToolUse hook allows only mcp__elyoraa__* / mcp__mem0__*
    ▼
 crush run --quiet (prompt on stdin, stdout = agent text only)
    │

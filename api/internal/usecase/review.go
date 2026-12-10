@@ -919,7 +919,7 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	prompt = "Repository access is through the elyoraa MCP tools only: read_file, list_files, search, git (read-only argv, without a shell), and sync. Paths are relative to the repository worktree. Use these tools to inspect code and history. Shell execution, edits, and direct network access are unavailable.\n\n" + prompt
+	prompt = "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, mcp__elyoraa__git (read-only argv, without a shell), and mcp__elyoraa__sync. Paths are relative to the repository worktree. Use these tools to inspect code and history. Shell execution, edits, and direct network access are unavailable.\n\n" + prompt
 
 	maxRetries := r.cfg.CrushMaxRetries
 	if maxRetries < 0 {
@@ -1398,4 +1398,4 @@ func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.Pre
 }
 
 // syncCmd names the credential-free repository tool exposed to Crush.
-func (r *ReviewUsecase) syncCmd() string { return "mcp_elyoraa_sync" }
+func (r *ReviewUsecase) syncCmd() string { return "mcp__elyoraa__sync" }

@@ -23,7 +23,7 @@ import (
 // Keep in sync with allToolNames in the pinned Crush fork.
 var crushDisabledTools = []string{
 	"agent", "agent_dispatch", "agent_send", "agent_status", "agent_stop",
-	"bash", "crush_info", "crush_logs", "job_output", "job_kill", "download",
+	"bash", "crush_info", "crush_logs", "job_output", "job_kill", "job_list", "download",
 	"edit", "multiedit", "lsp_diagnostics", "lsp_references", "lsp_restart",
 	"lsp_symbols", "lsp_definition", "lsp_call_hierarchy", "lsp_rename",
 	"lsp_replace_symbol", "fetch", "agentic_fetch", "glob", "grep", "ls",
@@ -45,8 +45,8 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 		"find_bugs_review": false, "fold_turns": false, "fold_segments": false,
 	}
 	settings["permissions"] = map[string]any{"allowed_tools": []string{
-		"mcp_elyoraa_read_file", "mcp_elyoraa_list_files", "mcp_elyoraa_search", "mcp_elyoraa_git", "mcp_elyoraa_sync",
-		"mcp_mem0_search", "mcp_mem0_add",
+		"mcp__elyoraa__read_file", "mcp__elyoraa__list_files", "mcp__elyoraa__search", "mcp__elyoraa__git", "mcp__elyoraa__sync",
+		"mcp__mem0__search", "mcp__mem0__add",
 	}}
 	mcp := map[string]any{"elyoraa": map[string]any{
 		"type": "http", "url": repo.url, "sessionless": true,
@@ -60,7 +60,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 	// and additional MCP servers in the user's trusted global configuration.
 	settings["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{
 		"name": "elyoraa-repository-only", "timeout": 5,
-		"command": `case "$CRUSH_TOOL_NAME" in mcp_elyoraa_read_file|mcp_elyoraa_list_files|mcp_elyoraa_search|mcp_elyoraa_git|mcp_elyoraa_sync|mcp_mem0_*) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
+		"command": `case "$CRUSH_TOOL_NAME" in mcp__elyoraa__read_file|mcp__elyoraa__list_files|mcp__elyoraa__search|mcp__elyoraa__git|mcp__elyoraa__sync|mcp__mem0__*) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
 	}}}
 
 	b, err := json.MarshalIndent(settings, "", "  ")

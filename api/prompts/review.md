@@ -9,10 +9,10 @@ You are an expert code reviewer. Review the pull request described below and the
 - Head SHA: {{.HeadSHA}}
 - Base SHA: {{.BaseSHA}}
 
-The repository tools access a git worktree checked out at the head SHA. Use `mcp_elyoraa_git` with an `args` array for read-only git operations; no shell or checkout/reset commands are available. The clone is refreshed when your session starts; if you need newer refs mid-run, call `{{.SyncCmd}}` to fetch the latest repo state and branches.
+The repository tools access a git worktree checked out at the head SHA. Use `mcp__elyoraa__git` with an `args` array for read-only git operations; no shell or checkout/reset commands are available. The clone is refreshed when your session starts; if you need newer refs mid-run, call `{{.SyncCmd}}` to fetch the latest repo state and branches.
 
 {{if .PatchTooBig -}}
-The patch is too large to include in full. Here is the diffstat and the list of changed files. Use the `mcp_elyoraa_read_file`, `mcp_elyoraa_search`, and `mcp_elyoraa_list_files` tools to inspect the relevant files in the checked-out worktree.
+The patch is too large to include in full. Here is the diffstat and the list of changed files. Use the `mcp__elyoraa__read_file`, `mcp__elyoraa__search`, and `mcp__elyoraa__list_files` tools to inspect the relevant files in the checked-out worktree.
 {{else -}}
 Here is the diff:
 
@@ -42,7 +42,7 @@ Follow these steps in order.
 
 3. **Read the changes.**
    - If the diff is small, read it directly.
-   - If the patch is large or truncated, use `mcp_elyoraa_read_file`, `mcp_elyoraa_search`, and `mcp_elyoraa_list_files` to inspect the changed files in the worktree.
+   - If the patch is large or truncated, use `mcp__elyoraa__read_file`, `mcp__elyoraa__search`, and `mcp__elyoraa__list_files` to inspect the changed files in the worktree.
    - Also read the surrounding context for anything affected by the changes.
 
 4. **Check relevant memory.**

@@ -35,7 +35,7 @@ cd api
 GHCR_TOKEN=your_pat ./deploy/deploy-ghcr.sh
 ```
 
-The Debian image builds the user's [Crush fork](https://github.com/andikapradanaarif/crush) at pinned revision `759066acc9c0fd62dcb74bc8473e171dee9c11d2` using a separate Go 1.27.4 stage (`CRUSH_REPO` / `CRUSH_REF` build args). Compose mounts `~/.config/crush` and `~/.local/share/crush`. No bubblewrap/socat or elevated sandbox capabilities are needed.
+The Debian image builds the user's [Crush fork](https://github.com/andikapradanaarif/crush) at pinned revision `29803c411abdfb570f4d468fdbd7daba1bd6fd70` using a separate Go 1.27.4 stage (`CRUSH_REPO` / `CRUSH_REF` build args). Compose mounts `~/.config/crush` and `~/.local/share/crush`. No bubblewrap/socat or elevated sandbox capabilities are needed.
 
 ## Local development
 
@@ -48,7 +48,7 @@ The Debian image builds the user's [Crush fork](https://github.com/andikapradana
 - The server needs `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, and a configured system `crush` binary (`CRUSH_BIN` overrides it).
 - `CRUSH_CONFIG_DIR` and `CRUSH_AUTH_DATA_DIR` point to the trusted global Crush config and auth-data directories (defaults follow Crush XDG/CRUSH_GLOBAL_* settings). JSON and `crushrc` are loaded normally. Per-job configuration and session state live in a temporary directory.
 - `PROMPTS_DIR` (default `/app/prompts`) holds the review prompt templates.
-- `GIT_ASKPASS_PATH` (default `/app/git-askpass.sh`) is the credential helper for server-side git operations. Crush never receives GitHub installation tokens: the `mcp_elyoraa_sync` tool mints a token in Go and fetches only the job's registered repository.
+- `GIT_ASKPASS_PATH` (default `/app/git-askpass.sh`) is the credential helper for server-side git operations. Crush never receives GitHub installation tokens: the `mcp__elyoraa__sync` tool mints a token in Go and fetches only the job's registered repository.
 - mem0 is configured as a remote HTTP MCP server (`https://mcp.mem0.ai/mcp`) when `MEM0_API_KEY` is set. No Node.js required.
 - The Docker image includes a `HEALTHCHECK` that hits `GET /health`.
 - Set `DATABASE_URL` (optional) to enable the PostgreSQL webhook audit log.
@@ -76,7 +76,7 @@ The Debian image builds the user's [Crush fork](https://github.com/andikapradana
 ## Review flow
 
 - Repositories must be registered manually — `WORKSPACE_BASE` is the registry. Run `git clone --bare https://github.com/{owner}/{repo}.git WORKSPACE_BASE/{owner}/{repo}.git` on the server (in Docker, clone into `WORKSPACE_HOST_PATH` on the host). A plain clone suffices: every `Fetch` self-repairs the two required refspecs (`+refs/heads/*:refs/heads/*` and `+refs/pull/*/head:refs/remotes/origin/pr/*`) before running `fetch --prune` with the installation token via `GIT_ASKPASS`, so branches and PR heads both stay current. Fetches are serialized per clone (`lockFetch`) and ref-lock races (`cannot lock ref … is at X but expected Y`) retry with backoff (250ms/1s/3s, `isFetchRace`). Webhooks for unregistered repos are acknowledged and dropped silently (audit status `dropped: repo not registered`); a job whose repo is unregistered after enqueue is `skipped`. `GIT_BASE_URL` selects the host the askpass may answer credentials for (default `github.com`) — match it to wherever the clones came from. `WORKSPACE_DISK_BUDGET_GB` (default 0 = off) optionally enables an LRU evictor that deletes the least-recently-used clone — i.e. unregisters that repo.
-- The agent accesses the job's worktree through `mcp_elyoraa_read_file`, `mcp_elyoraa_list_files`, `mcp_elyoraa_search`, `mcp_elyoraa_git` (read-only argv; no shell), and `mcp_elyoraa_sync`. Git mutations and direct remote operations are unavailable. Prompts reference the sync tool as `{{.SyncCmd}}`.
+- The agent accesses the job's worktree through `mcp__elyoraa__read_file`, `mcp__elyoraa__list_files`, `mcp__elyoraa__search`, `mcp__elyoraa__git` (read-only argv; no shell), and `mcp__elyoraa__sync`. Git mutations and direct remote operations are unavailable. Prompts reference the sync tool as `{{.SyncCmd}}`.
 - Per-repo policy: `.elyoraa.yml` on the repo's **default branch** (`enabled`, `budget_minutes`, `lines_per_minute`, `ignored_paths`, `mention_router`, `size_gate_mode`, `skip_label`). Always read from the bare clone's `HEAD` — a PR can't change its own policy. `enabled: false` drops jobs silently; the effective budget/ignored_paths are persisted on the job at enqueue.
 - Opt-out label: `PR_SKIP_LABEL` (default `elyoraa:skip`) suppresses automated jobs on a labeled PR; explicit mentions override it.
 - Reaction telemetry: GitHub `reaction` events on bot-authored comments increment `elyoraa_reactions_total{reaction,action}`; reactions on other users' comments are ignored.

@@ -98,7 +98,7 @@ api/
 
 - **Repositories must be registered manually** — `WORKSPACE_BASE` is the registry. Run `git clone --bare https://github.com/{owner}/{repo}.git WORKSPACE_BASE/{owner}/{repo}.git` on the server (in Docker, clone into `WORKSPACE_HOST_PATH` on the host); a plain clone suffices since the required fetch refspecs self-repair on first use. Every job refreshes the clone with `git fetch --prune` — branches (`refs/heads/*`) and PR heads (`refs/remotes/origin/pr/*`) both stay current. Webhooks for unregistered repos are dropped silently; a job whose repo is unregistered after enqueue is skipped.
 - **Repository access is enforced in Go:** Crush gets MCP tools to read files, list files, search text, inspect Git history, and refresh refs. Arbitrary shell execution, editing, remote Git commands, and unrestricted file tools are unavailable. Path traversal, symlinks, `.git`, env files, and private-key files are blocked by the repository reader.
-- Per-attempt Crush data and temporary files are isolated. GitHub installation tokens stay in the server; `mcp_elyoraa_sync` refreshes only the job's registered repository.
+- Per-attempt Crush data and temporary files are isolated. GitHub installation tokens stay in the server; `mcp__elyoraa__sync` refreshes only the job's registered repository.
 - Set `DATABASE_URL` to enable PostgreSQL webhook audit logging.
 - The server automatically loads `.env` at startup (or the file in `ENV_FILE`) so you do not have to export every variable to the shell.
 - `CRUSH_MODEL` is optional. When set, it is passed as `--model`; otherwise Crush uses the model in your configuration.
@@ -113,7 +113,7 @@ api/
 
 Local development uses the system `crush` binary. The integration targets
 [andikapradanaarif/crush](https://github.com/andikapradanaarif/crush), currently
-`759066acc9c0fd62dcb74bc8473e171dee9c11d2`. Docker builds that fork at the same
+`29803c411abdfb570f4d468fdbd7daba1bd6fd70`. Docker builds that fork at the same
 pinned revision (`CRUSH_REPO` / `CRUSH_REF` build arguments), using Go 1.27.4
 for Crush; the API keeps its Go 1.25 builder.
 

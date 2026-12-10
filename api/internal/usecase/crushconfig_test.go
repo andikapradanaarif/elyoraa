@@ -171,16 +171,16 @@ func TestCrushPolicy(t *testing.T) {
 	if err := json.Unmarshal(b, &policy); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"bash", "view", "edit", "fetch", "agent", "map", "recall"} {
+	for _, name := range []string{"bash", "view", "edit", "fetch", "agent", "map", "recall", "job_list"} {
 		if !strings.Contains(strings.Join(policy.Options.DisabledTools, ","), name) {
 			t.Fatalf("native tool %s enabled", name)
 		}
 	}
-	for _, tool := range []string{"bash", "new_future_tool", "mcp_github_push", "mcp_elyoraa_read_file", "mcp_elyoraa_git"} {
+	for _, tool := range []string{"bash", "new_future_tool", "mcp__github__push", "mcp__elyoraa__read_file", "mcp__elyoraa__git"} {
 		cmd := exec.Command("sh", "-c", policy.Hooks["PreToolUse"][0].Command)
 		cmd.Env = append(os.Environ(), "CRUSH_TOOL_NAME="+tool)
 		err := cmd.Run()
-		if strings.HasPrefix(tool, "mcp_elyoraa_") != (err == nil) {
+		if strings.HasPrefix(tool, "mcp__elyoraa__") != (err == nil) {
 			t.Fatalf("tool guard %s: %v", tool, err)
 		}
 	}
@@ -209,7 +209,7 @@ func TestInstalledCrush(t *testing.T) {
 	r := &ReviewUsecase{cfg: cfg}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	out, _, _, err := r.runCrush(ctx, &domain.Review{}, dir, "Call mcp_elyoraa_read_file for probe.txt, then reply with only the exact file contents. Do not use other tools.", nil)
+	out, _, _, err := r.runCrush(ctx, &domain.Review{}, dir, "Call mcp__elyoraa__read_file for probe.txt, then reply with only the exact file contents. Do not use other tools.", nil)
 	if err != nil {
 		t.Fatalf("installed Crush failed: %v (%s)", err, tailString(out, 2000))
 	}
