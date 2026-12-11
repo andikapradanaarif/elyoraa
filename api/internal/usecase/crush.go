@@ -23,12 +23,12 @@ import (
 // Keep in sync with allToolNames in the pinned Crush fork.
 var crushDisabledTools = []string{
 	"agent", "agent_dispatch", "agent_send", "agent_status", "agent_stop",
-	"bash", "crush_info", "crush_logs", "job_output", "job_kill", "job_list", "download",
+	"bash", "crush_info", "crush_logs", "job_output", "job_kill", "job_list", "terminal", "download",
 	"edit", "multiedit", "lsp_diagnostics", "lsp_references", "lsp_restart",
 	"lsp_symbols", "lsp_definition", "lsp_call_hierarchy", "lsp_rename",
 	"lsp_replace_symbol", "fetch", "agentic_fetch", "glob", "grep", "ls",
 	"question", "sourcegraph", "todos", "view", "write", "list_mcp_resources",
-	"read_mcp_resource", "map", "recall", "notebook_search",
+	"read_mcp_resource", "map", "recall", "notebook_recall", "notebook_search",
 }
 
 func writeCrushConfig(dir string, repo *crushRepo) error {

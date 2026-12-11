@@ -171,7 +171,7 @@ func TestCrushPolicy(t *testing.T) {
 	if err := json.Unmarshal(b, &policy); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"bash", "view", "edit", "fetch", "agent", "map", "recall", "job_list"} {
+	for _, name := range []string{"bash", "view", "edit", "fetch", "agent", "map", "recall", "job_list", "terminal", "notebook_recall"} {
 		if !strings.Contains(strings.Join(policy.Options.DisabledTools, ","), name) {
 			t.Fatalf("native tool %s enabled", name)
 		}

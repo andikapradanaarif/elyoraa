@@ -113,7 +113,7 @@ api/
 
 Local development uses the system `crush` binary. The integration targets
 [andikapradanaarif/crush](https://github.com/andikapradanaarif/crush), currently
-`29803c411abdfb570f4d468fdbd7daba1bd6fd70`. Docker builds that fork at the same
+`33a1f7b15f0ec12036056b97310ec998f9d621ae`. Docker builds that fork at the same
 pinned revision (`CRUSH_REPO` / `CRUSH_REF` build arguments), using Go 1.27.4
 for Crush; the API keeps its Go 1.25 builder.
 

@@ -35,7 +35,7 @@ cd api
 GHCR_TOKEN=your_pat ./deploy/deploy-ghcr.sh
 ```
 
-The Debian image builds the user's [Crush fork](https://github.com/andikapradanaarif/crush) at pinned revision `29803c411abdfb570f4d468fdbd7daba1bd6fd70` using a separate Go 1.27.4 stage (`CRUSH_REPO` / `CRUSH_REF` build args). Compose mounts `~/.config/crush` and `~/.local/share/crush`. No bubblewrap/socat or elevated sandbox capabilities are needed.
+The Debian image builds the user's [Crush fork](https://github.com/andikapradanaarif/crush) at pinned revision `33a1f7b15f0ec12036056b97310ec998f9d621ae` using a separate Go 1.27.4 stage (`CRUSH_REPO` / `CRUSH_REF` build args). Compose mounts `~/.config/crush` and `~/.local/share/crush`. No bubblewrap/socat or elevated sandbox capabilities are needed.
 
 ## Local development
 

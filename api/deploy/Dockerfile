@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 go build -o /build/elyoraa ./cmd/server && \
 # The fork retains the upstream module path, so build from a checkout.
 FROM golang:1.27.4 AS crush-builder
 ARG CRUSH_REPO=https://github.com/andikapradanaarif/crush.git
-ARG CRUSH_REF=29803c411abdfb570f4d468fdbd7daba1bd6fd70
+ARG CRUSH_REF=33a1f7b15f0ec12036056b97310ec998f9d621ae
 RUN git init /crush && git -C /crush remote add origin "$CRUSH_REPO" && \
     git -C /crush fetch --depth 1 origin "$CRUSH_REF" && \
     git -C /crush checkout --detach FETCH_HEAD
