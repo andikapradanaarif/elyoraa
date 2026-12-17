@@ -278,3 +278,67 @@ func TestParseReconcileOutput(t *testing.T) {
 		t.Fatalf("bad additional comments: %+v", rec.AdditionalComments)
 	}
 }
+
+func TestCrushFailureStatusTimeout(t *testing.T) {
+	r := &ReviewUsecase{cfg: &config.Config{
+		ReviewTimeout:         30 * time.Minute,
+		CrushAttemptTimeout:   10 * time.Minute,
+		CrushMaxRetries:       3,
+		PRReviewBudgetMinutes: 15,
+	}}
+	j := &domain.Review{}
+
+	jobTimeoutErr := &crushRunError{cause: context.DeadlineExceeded, reason: "job timeout"}
+	status := r.crushFailureStatus(j, "Review", jobTimeoutErr, 2)
+	for _, want := range []string{"Review timed out", "30m processing budget", "attempt 2 of 4", "Nothing was posted", "stopped instead of consuming more tokens"} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("job-timeout status missing %q: %s", want, status)
+		}
+	}
+
+	attemptTimeoutErr := &crushRunError{cause: context.DeadlineExceeded, reason: "attempt timeout"}
+	status = r.crushFailureStatus(j, "Review", attemptTimeoutErr, 4)
+	for _, want := range []string{"10m per-attempt timeout", "attempt 4 of 4", "Nothing was posted"} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("attempt-timeout status missing %q: %s", want, status)
+		}
+	}
+}
+
+func TestCrushFailureStatusClassifiedErrors(t *testing.T) {
+	r := &ReviewUsecase{cfg: &config.Config{ReviewTimeout: 30 * time.Minute, CrushMaxRetries: 3}}
+
+	malformed := r.crushFailureStatus(&domain.Review{}, "Review", &crushRunError{cause: errors.New("no json block"), reason: "malformed output"}, 4)
+	if !strings.Contains(malformed, "malformed output") || !strings.Contains(malformed, "rather than risking an incorrect result") {
+		t.Fatalf("bad malformed-output status: %s", malformed)
+	}
+
+	transient := r.crushFailureStatus(&domain.Review{}, "Review", &crushRunError{cause: errors.New("exit status 1"), reason: "transient: rate limit"}, 4)
+	if !strings.Contains(transient, "transient error (rate limit)") || !strings.Contains(transient, "attempt 4 of 4") {
+		t.Fatalf("bad transient status: %s", transient)
+	}
+}
+
+func TestRetryStatusText(t *testing.T) {
+	r := &ReviewUsecase{cfg: &config.Config{ReviewTimeout: 30 * time.Minute, PRReviewBudgetMinutes: 15}}
+	status := r.retryStatusText(&domain.Review{}, 1, 4, "transient: rate limit", 30*time.Second)
+	for _, want := range []string{"Review in progress", "Latest status: attempt 1 of 4 failed", "rate limit", "Retrying in 30s", "30m overall job budget"} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("retry status missing %q: %s", want, status)
+		}
+	}
+}
+
+func TestFormatBudget(t *testing.T) {
+	cases := map[time.Duration]string{
+		30 * time.Minute:        "30m",
+		2 * time.Hour:           "2h",
+		30 * time.Second:        "30s",
+		1500 * time.Millisecond: "1500ms",
+	}
+	for d, want := range cases {
+		if got := formatBudget(d); got != want {
+			t.Fatalf("formatBudget(%s) = %q, want %q", d, got, want)
+		}
+	}
+}

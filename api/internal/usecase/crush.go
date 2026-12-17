@@ -44,15 +44,22 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 		"edge_advisor": false, "evidence_gate": false, "fresh_review": false,
 		"find_bugs_review": false, "fold_turns": false, "fold_segments": false,
 	}
-	settings["permissions"] = map[string]any{"allowed_tools": []string{
+	allowed := []string{
 		"mcp__elyoraa__read_file", "mcp__elyoraa__list_files", "mcp__elyoraa__search", "mcp__elyoraa__git", "mcp__elyoraa__sync",
-		"mcp__mem0__search", "mcp__mem0__add",
-	}}
+	}
+	extra := "mcp__mem0__*"
+	if repo.progress != nil {
+		extra = "mcp__elyoraa__checkpoint"
+		allowed = append(allowed, extra)
+	} else {
+		allowed = append(allowed, "mcp__mem0__search", "mcp__mem0__add")
+	}
+	settings["permissions"] = map[string]any{"allowed_tools": allowed}
 	mcp := map[string]any{"elyoraa": map[string]any{
 		"type": "http", "url": repo.url, "sessionless": true,
 		"headers": map[string]string{"Authorization": "Bearer " + repo.token},
 	}}
-	if key := os.Getenv("MEM0_API_KEY"); key != "" {
+	if key := os.Getenv("MEM0_API_KEY"); key != "" && repo.progress == nil {
 		mcp["mem0"] = map[string]any{"type": "http", "url": "https://mcp.mem0.ai/mcp", "headers": map[string]string{"Authorization": "Bearer $MEM0_API_KEY"}}
 	}
 	settings["mcp"] = mcp
@@ -60,7 +67,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 	// and additional MCP servers in the user's trusted global configuration.
 	settings["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{
 		"name": "elyoraa-repository-only", "timeout": 5,
-		"command": `case "$CRUSH_TOOL_NAME" in mcp__elyoraa__read_file|mcp__elyoraa__list_files|mcp__elyoraa__search|mcp__elyoraa__git|mcp__elyoraa__sync|mcp__mem0__*) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
+		"command": `case "$CRUSH_TOOL_NAME" in mcp__elyoraa__read_file|mcp__elyoraa__list_files|mcp__elyoraa__search|mcp__elyoraa__git|mcp__elyoraa__sync|` + extra + `) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
 	}}}
 
 	b, err := json.MarshalIndent(settings, "", "  ")
@@ -73,6 +80,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 // crushRepo implements the small stateless Streamable HTTP MCP subset needed
 // by Crush. The bearer token and listener live only for this run.
 type crushRepo struct {
+	progress         *reviewProgress
 	url, token, root string
 	server           *http.Server
 	rootFS           *os.Root
@@ -80,6 +88,9 @@ type crushRepo struct {
 }
 
 func startCrushRepo(ctx context.Context, worktree string, sync func(context.Context) error) (*crushRepo, error) {
+	return startReviewRepo(ctx, worktree, sync, nil)
+}
+func startReviewRepo(ctx context.Context, worktree string, sync func(context.Context) error, progress *reviewProgress) (*crushRepo, error) {
 	root, err := os.OpenRoot(worktree)
 	if err != nil {
 		return nil, err
@@ -95,7 +106,7 @@ func startCrushRepo(ctx context.Context, worktree string, sync func(context.Cont
 		_ = listener.Close()
 		return nil, err
 	}
-	r := &crushRepo{url: "http://" + listener.Addr().String() + "/mcp", token: hex.EncodeToString(token[:]), root: worktree, rootFS: root, sync: sync}
+	r := &crushRepo{progress: progress, url: "http://" + listener.Addr().String() + "/mcp", token: hex.EncodeToString(token[:]), root: worktree, rootFS: root, sync: sync}
 	r.server = &http.Server{Handler: r, ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() { _ = r.server.Serve(listener) }()
 	return r, nil
@@ -136,7 +147,7 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": crushRepoTools()}
+		result = map[string]any{"tools": r.crushRepoTools()}
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
@@ -150,7 +161,13 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			out = err.Error()
 		}
-		result = map[string]any{"content": []any{map[string]any{"type": "text", "text": out}}, "isError": err != nil}
+		content := []any{map[string]any{"type": "text", "text": out}}
+		if r.progress != nil && params.Name != "checkpoint" {
+			if reminder := r.progress.reminder(); reminder != "" {
+				content = append(content, map[string]any{"type": "text", "text": reminder})
+			}
+		}
+		result = map[string]any{"content": content, "isError": err != nil}
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
@@ -160,7 +177,7 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
 }
 
-func crushRepoTools() []any {
+func (r *crushRepo) crushRepoTools() []any {
 	definitions := []struct {
 		name, description string
 		properties        map[string]any
@@ -174,6 +191,30 @@ func crushRepoTools() []any {
 	var tools []any
 	for _, d := range definitions {
 		tools = append(tools, map[string]any{"name": d.name, "description": d.description, "inputSchema": map[string]any{"type": "object", "properties": d.properties, "additionalProperties": false}})
+	}
+	if r.progress != nil {
+		comment := map[string]any{
+			"type": "object", "additionalProperties": false,
+			"required": []string{"path", "line", "severity", "body"},
+			"properties": map[string]any{
+				"path":         map[string]string{"type": "string"},
+				"line":         map[string]any{"type": "integer", "minimum": 1},
+				"severity":     map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
+				"body":         map[string]string{"type": "string"},
+				"verification": map[string]string{"type": "string"},
+			},
+		}
+		tools = append(tools, map[string]any{
+			"name":        "checkpoint",
+			"description": "Save newly reviewed paths and verified findings for recovery. Returns seconds left.",
+			"inputSchema": map[string]any{
+				"type": "object", "additionalProperties": false,
+				"properties": map[string]any{
+					"files_reviewed": map[string]any{"type": "array", "items": map[string]string{"type": "string"}},
+					"comments":       map[string]any{"type": "array", "items": comment},
+				},
+			},
+		})
 	}
 	return tools
 }
@@ -234,6 +275,9 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return "", err
+	}
+	if name == "checkpoint" && r.progress != nil {
+		return r.progress.save(raw)
 	}
 	switch name {
 	case "read_file":

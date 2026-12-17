@@ -10,9 +10,8 @@ import (
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
-// prSize estimates how much work reviewing a PR is. Lines is the estimate
-// input: changed lines excluding generated/vendored files, which inflate
-// diff size without adding review effort.
+// prSize keeps actual churn separate from the effort used for routing.
+// Effort is expressed in equivalent lines of ordinary, contiguous code.
 type prSize struct {
 	Files          int
 	Additions      int
@@ -20,6 +19,7 @@ type prSize struct {
 	GeneratedFiles int
 	Truncated      bool // file list hit MAX_CHANGED_FILES — real size is larger
 	EstMinutes     int
+	Effort         int
 }
 
 // estimatePRSize computes review-effort stats from the fetched PR info.
@@ -35,7 +35,7 @@ func estimatePRSizeWith(info *github.PRInfo, linesPerMin int, gen func(string) b
 		linesPerMin = 100
 	}
 	s := prSize{Files: len(info.Files), Truncated: info.FilesTruncated}
-	lines := 0
+	seenPatches := make(map[string]bool)
 	for _, f := range info.Files {
 		if isGeneratedPath(f.Path) || (gen != nil && gen(f.Path)) {
 			s.GeneratedFiles++
@@ -43,11 +43,45 @@ func estimatePRSizeWith(info *github.PRInfo, linesPerMin int, gen func(string) b
 		}
 		s.Additions += f.Additions
 		s.Deletions += f.Deletions
-		lines += f.Additions + f.Deletions
+		effort := fileEffort(f)
+		// Identical short replacements (including surrounding context) still
+		// require a check at each site, but only one full analysis of the edit.
+		if f.Patch != "" && f.Additions > 0 && f.Deletions > 0 && f.Additions+f.Deletions <= 10 {
+			if seenPatches[f.Patch] {
+				effort = min(effort, 20)
+			}
+			seenPatches[f.Patch] = true
+		}
+		s.Effort += effort
 	}
 	// Ceiling division: any partial minute still costs a minute.
-	s.EstMinutes = (lines + linesPerMin - 1) / linesPerMin
+	s.EstMinutes = (s.Effort + linesPerMin - 1) / linesPerMin
 	return s
+}
+
+// A small file still takes context to review. Cap the surcharge per file
+// so webhook counters can cheaply rule out an over-budget result.
+const maxFileOverhead = 40
+
+func fileEffort(f *github.FileInfo) int {
+	lines := f.Additions + f.Deletions
+	if f.Status == "renamed" && lines == 0 {
+		return 10
+	}
+	switch strings.ToLower(path.Ext(f.Path)) {
+	case ".md", ".markdown", ".rst":
+		// Avoid discounting embedded code examples and executable documentation.
+		if f.Patch != "" && !strings.Contains(f.Patch, "```") && !strings.Contains(f.Patch, "~~~") && !strings.Contains(f.Patch, ".. code") {
+			return max(10, (lines+2)/3)
+		}
+	}
+	// Count only hunk headers, never @@ in changed source or context.
+	extra := strings.Count(f.Patch, "\n@@ ")
+	return max(maxFileOverhead, lines+min(maxFileOverhead, 10*extra))
+}
+
+func (s prSize) mayExceedBudget(rate, budget int) bool {
+	return budget > 0 && (s.Truncated || s.Additions+s.Deletions+s.Files*maxFileOverhead > rate*budget)
 }
 
 // tooBig reports whether the estimated review effort exceeds the budget.
@@ -71,6 +105,7 @@ func estimateFromCounts(additions, deletions, changedFiles, linesPerMin, maxFile
 	lines := additions + deletions
 	return prSize{
 		Files:      changedFiles,
+		Effort:     lines,
 		Additions:  additions,
 		Deletions:  deletions,
 		Truncated:  maxFiles > 0 && changedFiles > maxFiles,
@@ -78,11 +113,12 @@ func estimateFromCounts(additions, deletions, changedFiles, linesPerMin, maxFile
 	}
 }
 
-// refinedEstimate recomputes the enqueue-time estimate with per-file data.
-// Since enqueueEst = enqueueLines/rate, multiplying by refined/enqueued
-// yields refined/rate — the same estimate expressed in the enqueue-time
-// rate's units, with no need to plumb the rate into the worker.
+// Preserve the calibrated rate across the queue. Older jobs only have
+// raw lines and rounded minutes, so retain their original rescaling.
 func refinedEstimate(info *github.PRInfo, j *domain.Review, fallbackLinesPerMin int, gen func(string) bool) prSize {
+	if j.SizeRate > 0 {
+		return estimatePRSizeWith(info, j.SizeRate, gen)
+	}
 	s := estimatePRSizeWith(info, fallbackLinesPerMin, gen)
 	lines := s.Additions + s.Deletions
 	if j.SizeLines > 0 && j.SizeEstMinutes > 0 {
@@ -141,6 +177,11 @@ func medianRate(records []queue.JobRecord, filter func(*queue.JobRecord) bool) (
 		lines := rec.Job.SizeLines
 		if rec.RefinedLines > 0 {
 			lines = rec.RefinedLines
+		}
+		// New jobs calibrate like for like. All-generated changes carry
+		// zero effort and cannot supply a meaningful throughput sample.
+		if rec.Job.SizeRate > 0 {
+			lines = rec.Job.ReviewEffort
 		}
 		seconds := rec.DurationSeconds
 		if rec.AttemptSeconds > 0 {

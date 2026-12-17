@@ -95,6 +95,7 @@ type JobTracker interface {
 // actions, refined size, phase transitions, attempt timing — written to the
 // record by the worker.
 type JobAnnotation struct {
+	ReviewEffort int // worker-measured equivalent lines for calibration
 	Actions      []string
 	RefinedLines int
 	// Type updates the record's job type — a gate that triaged to "review"
@@ -223,6 +224,9 @@ func (m *MemoryJobTracker) Annotate(_ context.Context, key string, a JobAnnotati
 	}
 	if len(a.Actions) > 0 {
 		rec.Actions = a.Actions
+	}
+	if a.ReviewEffort > 0 {
+		rec.Job.ReviewEffort = a.ReviewEffort
 	}
 	if a.RefinedLines > 0 {
 		rec.RefinedLines = a.RefinedLines
@@ -385,6 +389,9 @@ func (t *BoltJobTracker) Annotate(_ context.Context, key string, a JobAnnotation
 		}
 		if len(a.Actions) > 0 {
 			w.Actions = a.Actions
+		}
+		if a.ReviewEffort > 0 {
+			w.Job.ReviewEffort = a.ReviewEffort
 		}
 		if a.RefinedLines > 0 {
 			w.RefinedLines = a.RefinedLines

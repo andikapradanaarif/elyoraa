@@ -14,17 +14,16 @@ implemented — and enforced — in Go.
 
 - **Automatic PR reviews** on `opened`, `reopened`, and `ready_for_review`.
   Approves clean PRs, requests changes with inline comments otherwise.
-  Output parsing is strict — a malformed review is retried, never silently
-  approved.
-- **Two-phase review.** A fresh review pass runs with no prior context,
-  then a reconcile pass re-verifies the previous bot review's findings
-  against the current code (`fixed` / `still_present` / `unclear`), so stale
-  findings don't re-raise and prior context can't bias the fresh pass.
-- **Size gate.** Oversize PRs get a structured split proposal instead of a
-  shallow review — measured against a per-repo, self-calibrating
-  lines-per-minute budget that excludes generated files and repo-configured
-  `ignored_paths`. `SIZE_GATE_MODE=agent` optionally lets an agent choose
-  review-vs-split for borderline cases.
+  A verdict requires all six checks and every listed file on a complete manifest.
+- **Independent re-review.** The fresh pass has no mem0 access. Only after
+  it finishes does a separate session recheck previous findings.
+- **Partial results.** Long reviews can save findings and coverage in memory.
+  If Crush fails after a checkpoint, the bot posts that progress as a PR
+  comment without a verdict. The job stays failed and retryable. See the
+  [review budget and evaluation notes](docs/plan/REVIEW_BUDGET.md).
+- **Size gate.** The [early effort estimate](#before-the-model-runs)
+  combines file spread, patch structure and historical review speed.
+  It excludes generated files and repo-configured `ignored_paths`.
 - **Issue analysis.** `@elyoraa` on an issue summarizes it, suggests
   approaches, and proposes a work breakdown when the scope is too big — a
   human acceptance turns the proposal into real GitHub issues with labels.
@@ -43,6 +42,177 @@ implemented — and enforced — in Go.
   per-repo job caps, a global pause switch (`ELYORAA_PAUSED`), an
   `elyoraa:skip` opt-out label, and job dedup.
 
+## How Elyoraa reviews a pull request
+
+Every re-review starts from the full change between the base and head.
+For example, suppose the first review found a missing permission check.
+A later push fixes it but introduces a retry that writes the same record
+twice. The fresh reviewer gets the opportunity to find the duplicate write
+before it sees anything about the permission check.
+
+### Before the model runs
+
+With `PR_SIZE_GATE=true`, the webhook first checks whether the change could
+exceed the review budget. It uses GitHub's counters and allows up to 40
+extra equivalent lines per file. A small PR that fits even at that upper
+bound can skip the extra GitHub lookup. Near or above the limit, Elyoraa
+uses the file list and available patches. If that lookup fails near the
+boundary, the nomination is provisional. The worker recalculates the
+estimate before running triage or drafting a split.
+
+At the default starting rate of 100 equivalent lines per minute and a
+15-minute budget, these examples give different decisions.
+
+| Change | Raw churn | Estimated minutes | Default route |
+| --- | ---: | ---: | --- |
+| One contiguous code change | 80 | 1 | Review |
+| 40 distinct two-line changes in separate source files | 80 | 16 | Split proposal |
+| The same two-line replacement with identical patches in 40 files | 80 | 9 | Review |
+| Plain Markdown with a supplied patch | 1,800 | 6 | Review |
+| One contiguous source change | 1,800 | 18 | Split proposal |
+
+These estimates guide routing. Actual durations vary. A five-line locking
+change can still take longer than a large mechanical edit. The reviewer
+checks high-impact paths first regardless of size. See the
+[estimation rules](docs/plan/REVIEW_BUDGET.md#early-effort-estimate) for
+the assumptions and limitations.
+
+The default `SIZE_GATE_MODE=deterministic` spends no model tokens on
+classification. Set `SIZE_GATE_MODE=agent` to let a separate Crush pass
+inspect borderline changes above budget through three times the budget.
+Truncated file lists and larger estimates go straight to a split proposal.
+**A split proposal itself uses Crush.** An explicit `/review` bypasses the
+size decision. The job timeout and verdict checks still apply.
+
+### 1. Find new defects independently
+
+The [fresh review prompt](api/prompts/review.md) gets the PR title and
+description, base and head revisions, changed paths, and the patch when it
+fits. If the queued head no longer matches the fetched PR, the worker skips
+the stale job. Mention the bot again to review the current head.
+
+The fresh session has no mem0 tool. The server withholds the triggering
+comment, discussion and previous bot findings. This reduces anchoring.
+A PR description or repository file can still quote earlier feedback.
+
+The reviewer starts with risky changes such as permission checks, writes,
+retries and shared state. It considers six questions together for each
+related group of changes.
+
+| Check | Question |
+| --- | --- |
+| Correctness | Which reachable input behaves differently after this change? |
+| Error handling | If the second step fails, what state does the first step leave behind? |
+| Security | Can an unauthorized caller reach the changed operation? |
+| Concurrency | Can a retry, cancellation or concurrent request violate an invariant? |
+| Compatibility | Can existing clients or persisted records still use this code? |
+| Maintainability | Does duplicated or coupled logic cause a concrete inconsistency? |
+
+The reviewer uses the supplied diff first. It inspects callers, guards,
+tests and missing hunks to challenge a suspected defect. It looks for
+unrelated failures even after finding a blocker. Style preferences and
+speculative risks should stay out of blocking comments.
+
+### 2. Make each blocker verifiable
+
+A useful finding names the triggering input, explains the consequence,
+suggests a focused fix and gives a regression check. For example,
+
+> **High · store.go, line 42** — A retry after a lost response inserts the
+> same order twice because each attempt generates a new key. Reuse the
+> request's idempotency key across attempts.
+>
+> **Regression check** — Submit the same request twice with the same key.
+> The current path creates two rows. Expect one row and the same order ID.
+
+This is an illustrative finding. The agent has read-only tools and cannot
+execute the suggested test. Go checks for a nonempty explanation and
+`verification`, a recognized severity, a positive line and a changed path.
+When GitHub supplies a patch, the line must exist on the head side of a
+diff hunk. If the patch is unavailable, a finding on a known file can appear
+in the summary without line verification. Exact duplicate comments collapse
+to one. These checks cannot establish whether the claimed behavior is real.
+
+### 3. Recheck prior findings separately
+
+After the fresh review passes validation, a [separate session](api/prompts/reconcile.md)
+checks up to 30 previous inline findings against the current code. It can
+see the original feedback, replies and fresh findings. It classifies each
+prior issue as `fixed`, `still_present` or `unclear`. New comments from this
+step must link to a supplied finding marked `still_present`. They can add
+to the fresh result and cannot remove a fresh finding.
+
+If the lookup fails, the fresh review stands. If the recheck fails, known
+prior findings become `unclear`. An unclear status alone does not block
+approval. A finding marked still present with no current comments prevents
+a clean verdict.
+
+### 4. Publish a verdict or preserve progress
+
+| Result | What appears on GitHub |
+| --- | --- |
+| Complete review with no blockers | Approval, or a comment if the bot cannot approve its own PR |
+| Complete review with blockers | Request changes with actionable findings |
+| Incomplete coverage, failed finding checks or a clean answer that drops all saved blockers | Partial PR comment with no verdict |
+| Interrupted run with a checkpoint | Partial PR comment with saved findings and coverage |
+| Failed run without usable output or a checkpoint | Failure status after applicable retries |
+
+A complete review requires a full file manifest, all listed paths, all six
+checks, a summary and the high-impact check. Coverage is self-reported.
+Partial jobs remain failed and retryable. They stay out of speed calibration
+and do not replace the last formal review. Re-mention the bot for a fresh
+run or split the PR if the same review repeatedly runs out of time.
+
+`PR_REVIEW_BUDGET_MINUTES` estimates whether the PR fits a review.
+`REVIEW_TIMEOUT` limits elapsed time for the job. Neither counts tokens.
+The worker reserves 10% of remaining time, up to one minute, for publishing.
+Prior lookup and rechecking share at most 20% of the job timeout, capped
+at three minutes within the time still available to the model. With a
+30-minute job and negligible setup, model work can use up to 29 minutes.
+If the fresh pass uses 28 minutes, the recheck has about one minute left.
+
+Long runs can call `mcp__elyoraa__checkpoint` to save assessed paths and
+up to 30 findings in memory. A failed attempt with saved progress stops
+retrying. A crash or interruption before the first save can still lose work.
+See [budget and retry details](docs/plan/REVIEW_BUDGET.md).
+
+**Custom prompts** should follow the bundled JSON examples. Include
+`verification` on each blocking comment and `high_severity_sweep` on every
+complete review. Return prior statuses in the supplied order with their
+original paths and lines. Each additional comment needs the zero-based
+`prior_index` from the recheck prompt.
+
+## Research and quality measurement
+
+| Research | How it informs this reviewer |
+| --- | --- |
+| [ContextCRBench, Hu et al.](https://arxiv.org/abs/2511.07017) | In fine-grained review tasks, textual context helped more than code context alone. Keep PR intent alongside the diff and retrieve supporting code selectively. |
+| [Anchoring Bias in LLM-as-a-Judge Systems, Kapetanovic et al.](https://arxiv.org/abs/2608.25869) | Prior scores influenced model judgments. This motivates hiding earlier verdicts during discovery. The study evaluated judging tasks, so the benefit for PR review needs separate measurement. |
+| [CR-Bench-v2, Pereira et al.](https://arxiv.org/abs/2611.02566) | The benchmark separates known-defect detection from comment usefulness. Track both so that generating more comments cannot by itself count as improvement. |
+
+These studies motivate the design. The time limits and checkpoint cadence
+are engineering choices. No production accuracy or token savings have been
+established for Elyoraa.
+
+To compare versions, replay the same pinned PRs with the same model and
+budget. Include clean changes, known regressions, and second revisions
+where an old defect was fixed and an unrelated defect was introduced.
+Have reviewers who do not know which version produced each result match
+findings by failure mechanism. Count each root cause once.
+
+- **Detection** — known defects found divided by known defects. Report newly
+  introduced defects on second reviews separately.
+- **Precision** — confirmed defects divided by reported defects. Separately
+  count suggestions a maintainer could act on and stale findings repeated.
+- **Verdict safety** — count buggy PRs approved and clean PRs blocked.
+  Report incomplete runs separately so abstaining cannot inflate accuracy.
+- **Cost** — compare provider tokens per confirmed defect, elapsed time and
+  runs ending without useful output. Include retries and rechecks.
+
+Run the automated checks from `api/` with `go test ./...`. They exercise
+coverage, location checks, checkpoint recovery and reconciliation. Measuring
+model accuracy requires labeled PRs and actual model runs.
+
 ## Architecture
 
 ```
@@ -57,13 +227,14 @@ Worker ──► bare clone fetch (installation token, GIT_ASKPASS)
    ▼
 Per-job trusted dir: generated crush.json
    │   • all native Crush tools disabled
-   │   • PreToolUse hook allows only mcp__elyoraa__* / mcp__mem0__*
+   │   • PreToolUse hook limits tools by phase. Fresh reviews exclude mem0.
    ▼
 crush run --quiet (prompt on stdin, stdout = agent text only)
    │
    ▼
 Loopback MCP server (per-run bearer token):
    read_file · list_files · search · git (read-only argv) · sync
+   checkpoint (fresh review only, in memory)
    │
    ▼
 Review posted via the GitHub App (output passes redactSecrets)
@@ -77,8 +248,7 @@ Layered Go layout: `handler > usecase > repository`. See
 
 - **No shell, no writes, no network for the agent.** Native Crush tools are
   disabled and a `PreToolUse` hook denies anything that isn't an elyoraa
-  repository tool or mem0 — new native tools in future Crush builds fail
-  closed against the same guard.
+  repository tool, the fresh review checkpoint, or mem0 in other phases.
 - **Read-only tools, enforced in Go.** The `git` tool takes argv (no shell)
   with a command/flag allowlist; file reads are rooted at the worktree with
   symlink, `.git`, env-file, and private-key filtering; all tool output is

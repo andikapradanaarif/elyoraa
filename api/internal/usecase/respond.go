@@ -291,9 +291,8 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		r.postRespondReply(ctx, j,
-			"I couldn't process that — try `review`, `split`, or `create the issues` and I'll act on it directly.")
-		r.markFailed(ctx, *j, "run crush respond")
+		r.postRespondReply(ctx, j, r.crushFailureStatus(j, "Mention processing", err, attempts))
+		r.markFailed(ctx, *j, crushFailureMark("run crush respond", err))
 		return attempts, fmt.Errorf("run crush respond: %w", err)
 	}
 
@@ -482,6 +481,9 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 		Origin:             domain.OriginDispatched,
 		SizeEstMinutes:     parent.SizeEstMinutes,
 		SizeLines:          parent.SizeLines,
+		SizeRate:           parent.SizeRate,
+		BudgetMinutes:      parent.BudgetMinutes,
+		IgnoredPaths:       parent.IgnoredPaths,
 		EnqueuedAt:         time.Now(),
 	}
 	switch a.Type {

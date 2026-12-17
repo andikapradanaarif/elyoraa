@@ -187,9 +187,9 @@ func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo st
 		if fi.Patch == "" {
 			continue
 		}
-		if patchBuilder.Len()+len(fi.Patch) > maxPatchBytes {
+		if info.PatchTooBig || patchBuilder.Len()+len(fi.Patch) > maxPatchBytes {
 			info.PatchTooBig = true
-			break
+			continue // keep the full manifest even when the prompt omits the patch
 		}
 		patchBuilder.WriteString(fmt.Sprintf("--- a/%s\n+++ b/%s\n", fi.Path, fi.Path))
 		patchBuilder.WriteString(fi.Patch)
@@ -671,6 +671,27 @@ func (c *Client) DeleteComment(ctx context.Context, installationID int64, owner,
 	return nil
 }
 
+// ValidReviewLocations checks head-side positions when GitHub supplied a
+// hunk. Missing patches allow summary-only findings on known files.
+func ValidReviewLocations(files []*FileInfo, comments []domain.Comment) bool {
+	if len(comments) == 0 {
+		return true
+	}
+	missing := map[string]bool{}
+	for _, f := range files {
+		if f.Patch == "" {
+			missing[f.Path] = true
+		}
+	}
+	lines := buildLineSet(files)
+	for _, c := range comments {
+		if !missing[c.Path] && !lines[positionKey{path: c.Path, line: c.Line}] {
+			return false
+		}
+	}
+	return true
+}
+
 // MapCommentsToPositions maps review comments (path+new line) to GitHub diff positions.
 func (c *Client) MapCommentsToPositions(files []*FileInfo, comments []domain.Comment) []FileComment {
 	lineSet := buildLineSet(files)
@@ -683,7 +704,7 @@ func (c *Client) MapCommentsToPositions(files []*FileInfo, comments []domain.Com
 		out = append(out, FileComment{
 			Path: cm.Path,
 			Line: cm.Line,
-			Body: fmt.Sprintf("**%s**: %s", strings.ToUpper(cm.Severity), cm.Body),
+			Body: fmt.Sprintf("**%s**: %s", strings.ToUpper(cm.Severity), cm.Markdown()),
 		})
 	}
 	// Sort by path then line for deterministic output.

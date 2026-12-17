@@ -57,8 +57,12 @@ func testTracker(t *testing.T, tr JobTracker) {
 		t.Fatal("stored job missing, cannot retry")
 	}
 	tr.Enqueued(ctx, rec.Job)
+	tr.Annotate(ctx, j.JobKey, JobAnnotation{ReviewEffort: 120, RefinedLines: 54})
 	tr.Completed(ctx, rec.Job, 2)
 	rec, _ = tr.Get(ctx, j.JobKey)
+	if rec.Job.ReviewEffort != 120 || rec.RefinedLines != 54 {
+		t.Fatalf("lost effort or raw count: %+v", rec)
+	}
 	if rec.Status != JobStatusCompleted || rec.Attempts != 2 || rec.Error != "" {
 		t.Fatalf("bad completed record: %+v", rec)
 	}

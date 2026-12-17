@@ -28,7 +28,9 @@ type Review struct {
 	SplitCreate        bool     // split job: a human accepted the proposal — emit create_issues
 	Origin             string   // Origin* constant: how this job's intent was established
 	SizeEstMinutes     int      // estimated review effort at enqueue time
-	SizeLines          int      // changed lines that fed the estimate (calibration + refine)
+	SizeLines          int      // actual changed lines at enqueue
+	SizeRate           int      // calibrated equivalent lines per minute at enqueue
+	ReviewEffort       int      // worker-measured equivalent lines for rate calibration
 	SizeOversize       bool     // enqueue-time verdict: estimate or file-cap exceeded budget
 	BudgetMinutes      int      // effective review budget at enqueue (repo config or global)
 	PRLabels           []string // labels on the PR/issue at enqueue (skip-label check)
@@ -92,10 +94,18 @@ func (r *Review) HasExplicitIntent() bool {
 
 // Comment is a single inline review comment.
 type Comment struct {
-	Path     string `json:"path"`
-	Line     int    `json:"line"`
-	Severity string `json:"severity"`
-	Body     string `json:"body"`
+	Verification string `json:"verification,omitempty"`
+	Path         string `json:"path"`
+	Line         int    `json:"line"`
+	Severity     string `json:"severity"`
+	Body         string `json:"body"`
+}
+
+func (c Comment) Markdown() string {
+	if c.Verification == "" {
+		return c.Body
+	}
+	return c.Body + "\n\n**Regression check** — " + c.Verification
 }
 
 // FollowUp is an out-of-scope improvement suggested as a separate GitHub issue.
@@ -122,6 +132,7 @@ type PriorFindingStatus struct {
 
 // Output is the parsed Crush review output.
 type Output struct {
+	Partial           bool                 `json:"partial"`
 	Summary           string               `json:"summary"`
 	PassesCompleted   []string             `json:"passes_completed"`
 	FilesReviewed     []string             `json:"files_reviewed"`

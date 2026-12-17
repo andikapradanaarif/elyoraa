@@ -304,8 +304,10 @@ func (t *PostgresJobTracker) Annotate(ctx context.Context, key string, a JobAnno
 		b, _ := json.Marshal(a.Actions)
 		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET actions = $2, updated_at = now() WHERE job_key = $1`, key, b)
 	}
-	if a.RefinedLines > 0 {
-		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET refined_lines = $2, updated_at = now() WHERE job_key = $1`, key, a.RefinedLines)
+	if a.RefinedLines > 0 || a.ReviewEffort > 0 {
+		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET refined_lines = NULLIF($2::int,0),
+ job = jsonb_set(job, '{ReviewEffort}', to_jsonb($3::int)), updated_at = now()
+ WHERE job_key = $1`, key, a.RefinedLines, a.ReviewEffort)
 	}
 	if a.AttemptSeconds > 0 {
 		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET attempt_seconds = $2, updated_at = now() WHERE job_key = $1`, key, a.AttemptSeconds)

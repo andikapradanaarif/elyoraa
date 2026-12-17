@@ -25,7 +25,8 @@ You cannot post, review, or create anything yourself — the host executes your 
 {{if .PriorJob}}
 ## Prior job status
 
-The most recent automated job on this {{if .IsPR}}PR{{else}}issue{{end}}: type `{{.PriorJob.Type}}`, status `{{.PriorJob.Status}}`{{if .PriorJob.FinishedAt}}, finished {{.PriorJob.FinishedAt.Format "2006-01-02 15:04"}}{{end}}.
+The most recent automated job on this {{if .IsPR}}PR{{else}}issue{{end}}: type `{{.PriorJob.Type}}`, status `{{.PriorJob.Status}}`{{if .PriorJob.FinishedAt}}, finished {{.PriorJob.FinishedAt.Format "2006-01-02 15:04"}}{{end}}{{if .PriorJob.Attempts}}, after {{.PriorJob.Attempts}} attempt(s){{end}}.
+{{if .PriorJob.Error}}Its recorded failure reason is `{{.PriorJob.Error}}`. If the human asks why it failed, explain that reason plainly and do not invent another cause.{{end}}
 {{if eq .PriorJob.Type "split"}}{{if .PriorJob.Job.SplitCreate}}It ran in issue-creation mode — the issues may already exist.{{else}}A completed `split` job means a split proposal was posted — a human can accept it with `create_issues`.{{end}}{{end}}
 
 {{end}}

@@ -21,8 +21,15 @@ import (
 // the nomination that created this job), so a nominated-oversize PR is never
 // silently reviewed. Only cancellation of the PARENT job context — a newer
 // push or explicit request superseding this job — returns an error.
-func (r *ReviewUsecase) triageGate(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, gen func(string) bool) (string, error) {
-	size := refinedEstimate(prInfo, j, r.cfg.PRLinesPerMinute, gen)
+func (r *ReviewUsecase) triageGate(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, size prSize) (string, error) {
+	// Skip even the triage model when local data settles the decision.
+	budget := jobBudget(r.cfg, *j)
+	if size.Truncated || (budget > 0 && size.EstMinutes > 3*budget) {
+		return "split", nil
+	}
+	if !size.tooBig(budget) {
+		return "review", nil
+	}
 
 	prompt, err := r.renderGatePrompt(j, prInfo, size)
 	if err != nil {

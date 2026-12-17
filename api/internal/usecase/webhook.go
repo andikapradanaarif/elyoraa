@@ -482,6 +482,10 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	if t := u.q.Tracker(); t != nil {
 		lpm = calibratedLinesPerMinute(t.List(ctx), lpm, r.Owner, r.Repo)
 	}
+	if lpm <= 0 {
+		lpm = 100
+	}
+	r.SizeRate = lpm
 	budget := budgetMinutesFor(u.cfg, rc)
 
 	// ignored_paths from .elyoraa.yml joins the generated-file heuristics —
@@ -565,33 +569,26 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		return
 	}
 
+	// Fetch once only if the maximum per-file overhead could cross the
+	// budget. If the lookup fails near the boundary, nominate using the
+	// upper bound. The worker rechecks the actual files before using Crush.
+	if counterBased && !size.Truncated && size.mayExceedBudget(lpm, budget) {
+		if info := u.gatePRInfo(ctx, r); info != nil {
+			size = estimatePRSizeWith(info, lpm, gen)
+		} else if !r.SizeOversize {
+			size.Effort += size.Files * maxFileOverhead
+			size.EstMinutes = (size.Effort + lpm - 1) / lpm
+		}
+		r.SizeEstMinutes = size.EstMinutes
+		r.SizeLines = size.Additions + size.Deletions
+		r.SizeOversize = size.tooBig(budget)
+	}
+
 	if !r.SizeOversize {
 		return
 	}
-
-	// Payload counters can't see paths — generated churn (bun.lock, *.pb.*,
-	// dist/) inflates line counts without adding review effort. Before
-	// nominating split work, buy the per-file verdict with one GetPR; it
-	// also lets ignored_paths apply on the counter path. A truncated
-	// payload can't be rescued (the fetch hits the same cap), and a failed
-	// fetch keeps the counter verdict — process-time re-verification still
-	// demotes a false nomination.
-	if counterBased && !size.Truncated {
-		if info := u.gatePRInfo(ctx, r); info != nil {
-			size = estimatePRSizeWith(info, lpm, gen)
-			r.SizeEstMinutes = size.EstMinutes
-			r.SizeLines = size.Additions + size.Deletions
-			r.SizeOversize = size.tooBig(budget)
-			if !r.SizeOversize {
-				slog.Info("size gate: refined under budget, keeping review",
-					"owner", r.Owner, "repo", r.Repo, "pr", r.PRNumber,
-					"est_minutes", size.EstMinutes, "generated_files", size.GeneratedFiles)
-				return
-			}
-		}
-	}
-
 	slog.Info("oversize PR at enqueue",
+		"effort", size.Effort, "rate", lpm,
 		"owner", r.Owner, "repo", r.Repo, "pr", r.PRNumber,
 		"files", size.Files, "additions", size.Additions, "deletions", size.Deletions,
 		"est_minutes", size.EstMinutes, "budget_minutes", budget,

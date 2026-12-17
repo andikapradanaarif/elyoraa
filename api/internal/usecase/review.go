@@ -199,6 +199,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, fmt.Errorf("get pr: %w", err)
 	}
 
+	if prInfo.HeadSHA != "" && j.HeadSHA != prInfo.HeadSHA {
+		r.updatePending(ctx, &j, "Review skipped because the PR head changed. Re-mention me to review the current version.")
+		r.markStatus(ctx, j, "cancelled")
+		return attempts, queue.ErrJobCancelled
+	}
 	if prInfo.IsDraft {
 		r.updatePending(ctx, &j, "Review skipped: draft PR.")
 		r.markStatus(ctx, j, "cancelled")
@@ -226,17 +231,16 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 	}
 
-	if r.tracker != nil && j.SizeLines > 0 && !prInfo.FilesTruncated {
-		if s := estimatePRSizeWith(prInfo, r.cfg.PRLinesPerMinute, gen); s.Additions+s.Deletions > 0 && s.Additions+s.Deletions != j.SizeLines {
-			r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{RefinedLines: s.Additions + s.Deletions})
-		}
+	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
+	if r.tracker != nil && !size.Truncated {
+		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{RefinedLines: size.Additions + size.Deletions, ReviewEffort: size.Effort})
 	}
 
 	// Gate jobs run their triage pass now: the agent judges review-vs-split
 	// and the job transitions inline. A cancelled triage is a cancellation,
 	// not a fallback — don't convert it into a split.
 	if j.IsGate() {
-		verdict, err := r.triageGate(ctx, &j, worktree, prInfo, gen)
+		verdict, err := r.triageGate(ctx, &j, worktree, prInfo, size)
 		if err != nil {
 			r.updatePending(context.Background(), &j, "Sizing cancelled: superseded.")
 			r.markStatus(ctx, j, "cancelled")
@@ -247,7 +251,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			r.d.UpdateJob(j.JobKey, func(sj *domain.Review) { sj.Type = "split" })
 			r.annotatePhase(ctx, j.JobKey, "split")
 			r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
-			return r.processOversize(ctx, &j, worktree, prInfo, refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen))
+			return r.processOversize(ctx, &j, worktree, prInfo, size)
 		}
 		j.Type = "review"
 		r.d.UpdateJob(j.JobKey, func(sj *domain.Review) { sj.Type = "review" })
@@ -255,15 +259,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.updatePending(ctx, &j, "Review in progress…")
 	}
 
-	// Split jobs were gated at enqueue from webhook counters, which include
-	// generated files. Re-verify with per-file stats: if the refined estimate
-	// fits the budget, run the normal review after all. The inverse never
-	// happens — per-file estimation only removes lines, so a job enqueued as
-	// a review can't secretly be oversize. Explicit intent is never demoted:
-	// dispatched/accepted jobs reach processOversize regardless of the
-	// refined number (SplitCreate kept for records predating Origin).
+	// Recheck coarse nominations with the manifest and .gitattributes.
+	// A human request for a split is never demoted.
 	if j.IsSplit() {
-		size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
 		if size.tooBig(jobBudget(r.cfg, j)) || j.SplitCreate || j.HasExplicitIntent() {
 			return r.processOversize(ctx, &j, worktree, prInfo, size)
 		}
@@ -275,10 +273,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.updatePending(ctx, &j, "Review in progress…")
 	}
 
-	// Fetch the previous bot review now — a separate reconcile pass will
-	// re-verify those findings AFTER the unbiased fresh review completes.
-	prevReview := r.fetchPreviousReview(ctx, &j)
-
+	// Use the metadata from the same fetch as the patch, even for queued re-reviews.
+	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 	prompt, err := r.renderPrompt(&j, prInfo)
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not render prompt.")
@@ -286,15 +282,24 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, fmt.Errorf("render prompt: %w", err)
 	}
 
-	out, attempts, lastDur, err := r.runCrush(ctx, &j, worktree, prompt, validateReviewOutput)
+	// Keep the job context alive for publishing even if Crush exhausts its time.
+	deadline, _ := ctx.Deadline()
+	reserve := min(time.Until(deadline)/10, time.Minute)
+	modelCtx, stopModel := context.WithDeadline(ctx, deadline.Add(-reserve))
+	defer stopModel()
+	progress := newReviewProgress(prInfo)
+	out, attempts, lastDur, err := r.runCrushWithProgress(modelCtx, &j, worktree, prompt, validateReviewOutput, progress)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			r.updatePending(context.Background(), &j, "Review cancelled: a newer push replaced this one.")
 			r.markStatus(ctx, j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		r.updatePending(ctx, &j, "Review failed: Crush review run failed.")
-		r.markFailed(ctx, j, "run crush")
+		if saved := progress.snapshot(); saved != nil {
+			return attempts, r.postPartial(ctx, j, prInfo, saved, "The run stopped after saving progress.")
+		}
+		r.updatePending(ctx, &j, r.crushFailureStatus(&j, "Review", err, attempts))
+		r.markFailed(ctx, j, crushFailureMark("run crush", err))
 		return attempts, fmt.Errorf("run crush: %w", err)
 	}
 	if r.tracker != nil && lastDur > 0 {
@@ -313,8 +318,31 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Second pass: reconcile previous-review findings against the fresh
 	// review. Merges still-present findings the fresh review missed and
 	// records each prior finding's status.
-	r.reconcileFindings(ctx, &j, worktree, prevReview, review)
+	review.PriorFindings = nil
+	if reason := checkSavedFindings(review, progress.snapshot()); reason != "" {
+		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
+	}
+	if !fullCoverage(prInfo, review) {
+		return attempts, r.postPartial(ctx, j, prInfo, review, "The review ended before all checks could be confirmed.")
+	}
+	if ctx.Err() == context.Canceled {
+		return attempts, queue.ErrJobCancelled
+	}
+	if reason := checkFindings(prInfo, review); reason != "" {
+		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
+	}
+	freshCount := len(review.Comments)
+	priorCtx, stopPrior := context.WithTimeout(modelCtx, min(3*time.Minute, r.jobTimeout(&j)/5))
+	prevReview := r.fetchPreviousReview(priorCtx, &j)
+	r.reconcileFindings(priorCtx, &j, worktree, prevReview, review)
+	stopPrior()
+	if ctx.Err() == context.Canceled {
+		return attempts, queue.ErrJobCancelled
+	}
 
+	if reason := finishRecheck(prInfo, review, freshCount); reason != "" {
+		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
+	}
 	// Map comments to lines. Drop unmappable comments into the summary.
 	fileComments := r.gh.MapCommentsToPositions(prInfo.Files, review.Comments)
 	dropped := make([]domain.Comment, 0)
@@ -343,7 +371,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			sb.WriteString(fmt.Sprintf("\n_Files reviewed: %d_", len(review.FilesReviewed)))
 		}
 		if review.HighSeveritySweep != "" {
-			sb.WriteString(fmt.Sprintf("\n_High-severity sweep: %s_", review.HighSeveritySweep))
+			sb.WriteString(fmt.Sprintf("\n_Fresh high-severity sweep: %s_", review.HighSeveritySweep))
 		}
 		if len(review.PriorFindings) > 0 {
 			var fixed, present, unclear int
@@ -366,7 +394,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		sb.WriteString(summary)
 		sb.WriteString("\n\n### Comments that could not be mapped to changed lines\n")
 		for _, c := range dropped {
-			sb.WriteString(fmt.Sprintf("- **%s** `%s:%d`: %s\n", strings.ToUpper(c.Severity), c.Path, c.Line, c.Body))
+			sb.WriteString(fmt.Sprintf("- **%s** `%s:%d`: %s\n", strings.ToUpper(c.Severity), c.Path, c.Line, c.Markdown()))
 		}
 		summary = sb.String()
 	}
@@ -496,8 +524,8 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		r.updatePending(ctx, j, "Issue analysis failed: Crush run failed.")
-		r.markFailed(ctx, *j, "run crush issue")
+		r.updatePending(ctx, j, r.crushFailureStatus(j, "Issue analysis", err, attempts))
+		r.markFailed(ctx, *j, crushFailureMark("run crush issue", err))
 		return attempts, fmt.Errorf("run crush issue: %w", err)
 	}
 
@@ -693,8 +721,8 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		r.updatePending(ctx, j, "Split analysis failed: Crush run failed.")
-		r.markFailed(ctx, *j, "run crush split")
+		r.updatePending(ctx, j, r.crushFailureStatus(j, "Split analysis", err, attempts))
+		r.markFailed(ctx, *j, crushFailureMark("run crush split", err))
 		return attempts, fmt.Errorf("run crush split: %w", err)
 	}
 
@@ -782,7 +810,10 @@ func (r *ReviewUsecase) updatePending(ctx context.Context, j *domain.Review, bod
 		return
 	}
 	body = body + "\n\n" + inProgressMarker
-	ctx2, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
+	if ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	ctx2, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
 	defer cancel()
 	_ = r.gh.EditComment(ctx2, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
 }
@@ -889,6 +920,9 @@ const crushPreflightTimeout = 60 * time.Second
 // exec), recorded for calibration — pickup→finish includes retry backoffs
 // that would otherwise depress the measured lines-per-minute rate.
 func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error) (string, int, time.Duration, error) {
+	return r.runCrushWithProgress(ctx, j, worktree, prompt, validate, nil)
+}
+func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, progress *reviewProgress) (string, int, time.Duration, error) {
 	tmpDir, err := os.MkdirTemp("", "elyoraa-review-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -897,7 +931,7 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 
 	// Run from a trusted, per-job directory. Never let Crush load a PR's
 	// crush.json/crushrc (which can execute code during configuration).
-	repo, err := startCrushRepo(ctx, worktree, func(syncCtx context.Context) error {
+	repo, err := startReviewRepo(ctx, worktree, func(syncCtx context.Context) error {
 		if r.gh == nil || r.cache == nil {
 			return errors.New("repository sync unavailable")
 		}
@@ -906,7 +940,7 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 			return err
 		}
 		return r.cache.Fetch(syncCtx, j.Owner, j.Repo, token)
-	})
+	}, progress)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -925,9 +959,14 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
+	maxAttempts := maxRetries + 1
 
 	for attempt := 1; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, r.attemptTimeout(j))
+		attemptTimeout := r.attemptTimeout(j)
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		attemptDeadline, attemptHasDeadline := attemptCtx.Deadline()
+		parentDeadline, parentHasDeadline := ctx.Deadline()
+		deadlineIsJobBudget := attemptHasDeadline && parentHasDeadline && !attemptDeadline.Before(parentDeadline)
 		log := r.jobLogger(j, attempt, worktree, args, model)
 		attemptStart := time.Now()
 
@@ -946,10 +985,18 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 		}
 		if runErr == nil {
 			log.Info("crush run started")
-			out, runErr = r.execCrush(attemptCtx, tmpDir, args, prompt, attempt)
+			input := prompt
+			if progress != nil {
+				progress.start(attemptDeadline)
+				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + prompt
+			}
+			out, runErr = r.execCrush(attemptCtx, tmpDir, args, input, attempt)
 			switch {
 			case runErr != nil:
 				transient, reason = classifyCrushError(runErr, attemptCtx, out)
+				if reason == "attempt timeout" && deadlineIsJobBudget {
+					reason = "job timeout"
+				}
 			case validate != nil:
 				if verr := validate(out); verr != nil {
 					runErr, transient, reason = verr, true, "malformed output"
@@ -963,21 +1010,169 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 		}
 
 		tail := tailString(out, maxOutputLogBytes)
-		if !transient || attempt > maxRetries || ctx.Err() != nil {
+		wait := r.backoff(attempt)
+		stopEarly := progress != nil && (progress.snapshot() != nil || (parentHasDeadline && time.Until(parentDeadline) <= wait+min(attemptTimeout/4, 30*time.Second)))
+		if stopEarly || !transient || attempt > maxRetries || ctx.Err() != nil {
 			if reason == "canceled" {
 				log.Info("crush run canceled", "output", tail)
 			} else {
 				log.Error("crush run failed", "error", runErr, "transient", transient, "reason", reason, "output", tail)
 			}
-			return out, attempt, time.Since(attemptStart), runErr
+			return out, attempt, time.Since(attemptStart), &crushRunError{cause: runErr, reason: reason, transient: transient}
 		}
 
-		wait := r.backoff(attempt)
 		log.Warn("crush attempt failed, will retry", "error", runErr, "reason", reason, "output", tail, "retry_in", wait.String())
+		r.updatePending(ctx, j, r.retryStatusText(j, attempt, maxAttempts, reason, wait))
 		if !sleepCtx(ctx, wait) {
-			return "", attempt, 0, ctx.Err()
+			reason := "canceled"
+			if ctx.Err() == context.DeadlineExceeded {
+				reason = "job timeout"
+			}
+			return "", attempt, 0, &crushRunError{cause: ctx.Err(), reason: reason}
 		}
 	}
+}
+
+// crushRunError preserves the machine classification of the final Crush
+// failure. The subprocess error alone is usually just "exit status 1" or
+// "signal: killed"; the reason is the safe, user-explainable part.
+type crushRunError struct {
+	cause     error
+	reason    string
+	transient bool
+}
+
+func (e *crushRunError) Error() string {
+	if e.cause == nil {
+		return e.reason
+	}
+	if e.reason == "" {
+		return e.cause.Error()
+	}
+	return fmt.Sprintf("%s: %v", e.reason, e.cause)
+}
+
+func (e *crushRunError) Unwrap() error { return e.cause }
+
+func crushErrorReason(err error) string {
+	var ce *crushRunError
+	if errors.As(err, &ce) {
+		return ce.reason
+	}
+	return ""
+}
+
+// humanCrushReason renders the internal classification as a safe short
+// phrase. It deliberately does not include subprocess stdout/stderr, which
+// may contain provider details or repository material.
+func humanCrushReason(reason string) string {
+	switch reason {
+	case "job timeout":
+		return "the overall processing budget expired"
+	case "attempt timeout":
+		return "the per-attempt timeout expired"
+	case "malformed output":
+		return "the model returned malformed output"
+	case "no output":
+		return "the model exited without output"
+	case "preflight":
+		return "the Crush preflight check failed"
+	case "binary not found":
+		return "the Crush binary is missing"
+	case "unrecognized error output":
+		return "Crush exited with an unrecognized error"
+	case "":
+		return "Crush exited before producing a usable result"
+	}
+	if strings.HasPrefix(reason, "transient: ") {
+		return "a transient error (" + strings.TrimPrefix(reason, "transient: ") + ")"
+	}
+	if strings.HasPrefix(reason, "deterministic: ") {
+		return "a non-retriable error (" + strings.TrimPrefix(reason, "deterministic: ") + ")"
+	}
+	if strings.Contains(reason, "signal") {
+		return "the Crush process was killed before finishing"
+	}
+	return reason
+}
+
+func formatBudget(d time.Duration) string {
+	if d <= 0 {
+		return "unbounded"
+	}
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", d/time.Hour)
+	}
+	if d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", d/time.Minute)
+	}
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%ds", d/time.Second)
+	}
+	return fmt.Sprintf("%dms", d.Round(time.Millisecond).Milliseconds())
+}
+
+func (r *ReviewUsecase) maxCrushAttempts() int {
+	if r.cfg.CrushMaxRetries < 0 {
+		return 1
+	}
+	return r.cfg.CrushMaxRetries + 1
+}
+
+// retryStatusText is the transient status left while a retry is backing off.
+// It makes token spend visible as it happens instead of leaving the PR on a
+// static "in progress" message for the whole timeout budget.
+func (r *ReviewUsecase) retryStatusText(j *domain.Review, failedAttempt, maxAttempts int, reason string, wait time.Duration) string {
+	return fmt.Sprintf(
+		"%s\n\nLatest status: attempt %d of %d failed — %s. Retrying in %s. The %s overall job budget is still enforced.",
+		pendingText(j, jobBudget(r.cfg, *j)), failedAttempt, maxAttempts, humanCrushReason(reason), formatBudget(wait), formatBudget(r.jobTimeout(j)),
+	)
+}
+
+// crushFailureStatus explains the terminal result without exposing raw agent
+// output. Timeout messages also state explicitly that processing stopped, so
+// users can tell the token spend was bounded rather than still running.
+func (r *ReviewUsecase) crushFailureStatus(j *domain.Review, action string, err error, attempts int) string {
+	maxAttempts := r.maxCrushAttempts()
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > maxAttempts {
+		maxAttempts = attempts
+	}
+	progress := fmt.Sprintf("attempt %d of %d", attempts, maxAttempts)
+	reason := crushErrorReason(err)
+
+	switch reason {
+	case "job timeout":
+		return fmt.Sprintf(
+			"%s timed out: the model ran out of time within the %s processing budget during %s before a usable result was produced. Nothing was posted; the run was stopped instead of consuming more tokens. Re-mention me to retry — if this repeats, split the work or increase the server timeout.",
+			action, formatBudget(r.jobTimeout(j)), progress,
+		)
+	case "attempt timeout":
+		return fmt.Sprintf(
+			"%s failed: the model hit the %s per-attempt timeout during %s before producing a usable result. Nothing was posted. Re-mention me to retry — if this repeats, split the work or increase the server attempt timeout.",
+			action, formatBudget(r.attemptTimeout(j)), progress,
+		)
+	case "malformed output":
+		return fmt.Sprintf(
+			"%s failed: the model returned malformed output on %s. Nothing was posted rather than risking an incorrect result. Re-mention me to retry.",
+			action, progress,
+		)
+	default:
+		return fmt.Sprintf(
+			"%s failed: %s on %s, so no usable result was posted. Re-mention me to retry.",
+			action, humanCrushReason(reason), progress,
+		)
+	}
+}
+
+// crushFailureMark is the concise machine/audit version of the same reason.
+func crushFailureMark(operation string, err error) string {
+	if reason := crushErrorReason(err); reason != "" {
+		return operation + ": " + reason
+	}
+	return operation
 }
 
 // crushPreflight checks the installed fork without loading untrusted config.
@@ -1098,6 +1293,7 @@ func (r *ReviewUsecase) jobLogger(j *domain.Review, attempt int, workdir string,
 
 // Error substrings that mark a crush failure as deterministic (not retriable).
 var crushDeterministicPatterns = []string{
+	"insufficient_quota", "budget exceeded", "context_length_exceeded", "maximum context length",
 	"untrusted workspace",
 	"workspace trust",
 	"unauthorized",
@@ -1270,7 +1466,10 @@ func validateReviewOutput(out string) error {
 	if err != nil {
 		return err
 	}
-	if len(review.Comments) == 0 && len(review.PassesCompleted) == 0 && len(review.FilesReviewed) == 0 {
+	if review.Comments == nil {
+		return errors.New("missing comments array")
+	}
+	if len(review.Comments) == 0 && (len(review.FilesReviewed) == 0 || (!review.Partial && len(review.PassesCompleted) == 0)) {
 		return errors.New("review approved without audit fields (passes_completed/files_reviewed empty)")
 	}
 	return nil
@@ -1316,8 +1515,8 @@ func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review,
 
 	out, _, _, err := r.runCrush(ctx, j, worktree, prompt, validateReconcileOutput)
 	if err != nil {
-		if ctx.Err() != nil {
-			return // job cancelled or deadline — don't fabricate statuses
+		if ctx.Err() == context.Canceled {
+			return
 		}
 		slog.Warn("reconcile pass failed", "job", j.JobKey, "error", err)
 		markUnclear()
@@ -1331,35 +1530,13 @@ func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review,
 		return
 	}
 
-	review.PriorFindings = rec.PriorFindings
-	statused := make(map[string]bool, len(rec.PriorFindings))
-	for _, pf := range rec.PriorFindings {
-		statused[fmt.Sprintf("%s:%d", pf.Path, pf.Line)] = true
-	}
-	for _, f := range prev.Findings {
-		if !statused[fmt.Sprintf("%s:%d", f.Path, f.Line)] {
-			review.PriorFindings = append(review.PriorFindings, domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"})
-		}
-	}
-
-	// Merge additional comments, deduped against the fresh comments.
-	seen := make(map[string]bool, len(review.Comments))
-	for _, c := range review.Comments {
-		seen[fmt.Sprintf("%s:%d", c.Path, c.Line)] = true
-	}
-	for _, c := range rec.AdditionalComments {
-		k := fmt.Sprintf("%s:%d", c.Path, c.Line)
-		if !seen[k] {
-			review.Comments = append(review.Comments, c)
-			seen[k] = true
-		}
-	}
+	mergeRecheck(prev, review, rec)
 }
 
 // reconcileOutput is the parsed result of the reconcile pass.
 type reconcileOutput struct {
 	PriorFindings      []domain.PriorFindingStatus `json:"prior_findings_status"`
-	AdditionalComments []domain.Comment            `json:"additional_comments"`
+	AdditionalComments []recheckedComment          `json:"additional_comments"`
 }
 
 func parseReconcileOutput(out string) (*reconcileOutput, error) {
