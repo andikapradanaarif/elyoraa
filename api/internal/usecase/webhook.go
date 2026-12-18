@@ -176,18 +176,19 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 	rc := loadRepoConfig(ctx, u.cache, owner, repoName)
 
 	review := domain.Review{
-		DeliveryID:     deliveryID,
-		Owner:          owner,
-		Repo:           repoName,
-		PRNumber:       pr.GetNumber(),
-		HeadSHA:        pr.GetHead().GetSHA(),
-		BaseSHA:        pr.GetBase().GetSHA(),
-		InstallationID: prEvent.GetInstallation().GetID(),
-		Author:         pr.GetUser().GetLogin(),
-		Title:          pr.GetTitle(),
-		Body:           pr.GetBody(),
-		PRLabels:       labelNames(pr.Labels),
-		EnqueuedAt:     time.Now(),
+		DeliveryID:      deliveryID,
+		Owner:           owner,
+		Repo:            repoName,
+		PRNumber:        pr.GetNumber(),
+		HeadSHA:         pr.GetHead().GetSHA(),
+		OpeningRevision: action == "opened",
+		BaseSHA:         pr.GetBase().GetSHA(),
+		InstallationID:  prEvent.GetInstallation().GetID(),
+		Author:          pr.GetUser().GetLogin(),
+		Title:           pr.GetTitle(),
+		Body:            pr.GetBody(),
+		PRLabels:        labelNames(pr.Labels),
+		EnqueuedAt:      time.Now(),
 	}
 
 	// The pull_request payload already carries the size counters — the gate

@@ -206,6 +206,8 @@ func (r *crushRepo) crushRepoTools() []any {
 				"line":         map[string]any{"type": "integer", "minimum": 1},
 				"severity":     map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
 				"body":         map[string]string{"type": "string"},
+				"root_cause":   map[string]string{"type": "string"},
+				"baseline":     map[string]string{"type": "string"},
 				"verification": map[string]string{"type": "string"},
 			},
 		}

@@ -86,7 +86,7 @@ func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
 		return "", errors.New("checkpoint limit reached")
 	}
 	for _, c := range delta.Comments {
-		if _, ok := p.paths[c.Path]; !ok || c.Line < 1 || strings.TrimSpace(c.Body) == "" || len(c.Body)+len(c.Verification) > 1200 || !slices.Contains([]string{"high", "medium", "low"}, c.Severity) {
+		if _, ok := p.paths[c.Path]; !ok || c.Line < 1 || strings.TrimSpace(c.Body) == "" || len(c.Body)+len(c.Verification)+len(c.RootCause)+len(c.Baseline) > 1200 || !slices.Contains([]string{"high", "medium", "low"}, c.Severity) {
 			return "", errors.New("invalid checkpoint comment")
 		}
 	}

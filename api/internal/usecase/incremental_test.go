@@ -43,6 +43,18 @@ func TestIncrementalReview(t *testing.T) {
 		{Path: "a", Body: "old regression", Historical: true},
 		{Path: "a", Body: "less recent", Historical: true},
 	}}
+	t.Run("legacy growth from first reviewed head", func(t *testing.T) {
+		history := github.PreviousReview{FirstHead: old, Rounds: []github.ReviewRound{{Head: old, ChangesRequested: true}}}
+		current := github.PRInfo{BaseSHA: base, HeadSHA: head, Files: []*github.FileInfo{{Path: "a", Additions: 150}}}
+		got := scopeSummary(t.Context(), root, &history, &current, false, true, nil)
+		if !strings.Contains(got, "first review (estimated)") || !strings.Contains(got, "22 to 150") {
+			t.Fatal(got)
+		}
+		history.FirstHead = strings.Repeat("0", 40)
+		if got := scopeSummary(t.Context(), root, &history, &current, false, true, nil); got != "" {
+			t.Fatal(got)
+		}
+	})
 	delta := prepareRecheck(t.Context(), root, &j, &pr, &prev, 100000)
 	if !strings.Contains(delta, "+after") || strings.Contains(delta, "original") || len(prev.Findings) != 2 || prev.Findings[1].Body != "old regression" {
 		t.Fatalf("delta %q, findings %+v", delta, prev.Findings)

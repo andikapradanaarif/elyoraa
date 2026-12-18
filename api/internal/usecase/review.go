@@ -43,10 +43,7 @@ func pendingText(j *domain.Review, budgetMinutes int) string {
 	case j.IsGate():
 		return "Sizing up this PR…"
 	case j.IsSplit():
-		return fmt.Sprintf(
-			"This PR looks too big for a single review (estimated ~%d min vs the %d min budget). Drafting a split proposal…",
-			j.SizeEstMinutes, budgetMinutes,
-		)
+		return "Drafting a split proposal…"
 	case j.IsIssue():
 		return "Analyzing issue…"
 	default:
@@ -69,10 +66,7 @@ func queuedBody(j *domain.Review, budgetMinutes int) string {
 	case j.IsGate():
 		return "Queued — I'll size up this PR when a worker frees up…\n\n" + inProgressMarker
 	case j.IsSplit():
-		return fmt.Sprintf(
-			"This PR looks too big for a single review (estimated ~%d min vs the %d min budget). Split proposal queued — I'll start when a worker frees up…\n\n%s",
-			j.SizeEstMinutes, budgetMinutes, inProgressMarker,
-		)
+		return "Split proposal queued — I’ll start when a worker frees up…\n\n" + inProgressMarker
 	case j.IsIssue():
 		return "Issue analysis queued — I'll start when a worker frees up…\n\n" + inProgressMarker
 	default:
@@ -352,7 +346,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		slog.Warn("review history unavailable before recheck deadline", "job", j.JobKey)
 	}
 	delta := prepareRecheck(priorCtx, worktree, &j, prInfo, prevReview, r.cfg.MaxPatchBytes)
-	r.reconcileFindings(priorCtx, &j, worktree, prevReview, review, delta)
+	plan := r.reconcileFindings(priorCtx, &j, worktree, prevReview, review, delta)
 	stopPrior()
 	slog.Info("review reconciliation finished", "job", j.JobKey, "elapsed_ms", time.Since(recheckStart).Milliseconds(), "delta_bytes", len(delta), "findings", len(review.PriorFindings))
 	if ctx.Err() == context.Canceled {
@@ -362,19 +356,22 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if reason := finishRecheck(prInfo, review, freshCount); reason != "" {
 		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
 	}
+	// Group only validated findings. History can suggest tests, never a verdict.
+	review.Comments = groupFindings(review.Comments)
+	advice := stabilizationAdvice(prevReview, j.HeadSHA, review.Comments, plan)
 	// Map comments to lines. Drop unmappable comments into the summary.
 	fileComments := r.gh.MapCommentsToPositions(prInfo.Files, review.Comments)
 	dropped := make([]domain.Comment, 0)
-	used := make(map[string]bool)
+	type location struct {
+		path string
+		line int
+	}
+	mapped := make(map[location]bool, len(fileComments))
+	for _, fc := range fileComments {
+		mapped[location{fc.Path, fc.Line}] = true
+	}
 	for _, c := range review.Comments {
-		k := fmt.Sprintf("%s:%d", c.Path, c.Line)
-		for _, fc := range fileComments {
-			if fmt.Sprintf("%s:%d", fc.Path, fc.Line) == k {
-				used[k] = true
-				break
-			}
-		}
-		if !used[k] {
+		if !mapped[location{c.Path, c.Line}] {
 			dropped = append(dropped, c)
 		}
 	}
@@ -428,6 +425,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		summary = sb.String()
 	}
 
+	summary += advice
+	// Growth is presentation-only. Neither model sees this comparison.
+	summary += scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, len(review.Comments) > 0, gen)
 	state := "APPROVE"
 	if len(review.Comments) > 0 {
 		state = "REQUEST_CHANGES"
@@ -783,6 +783,10 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		}
 	}
 
+	if !j.SplitCreate {
+		response = r.formatSplitProposal(j, prInfo, size, response)
+	}
+
 	// The proposal is a final answer, not a transient status — post it
 	// without the in-progress marker so later analysis can see it in the
 	// conversation thread.
@@ -798,6 +802,29 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 
 	r.markStatus(ctx, *j, "split_suggested")
 	return attempts, nil
+}
+
+// The model proposes the split. Go owns the reason and next steps since
+// only the server knows whether the file list was complete.
+func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo, size prSize, proposal string) string {
+	budget := jobBudget(r.cfg, *j)
+	limit := r.cfg.MaxChangedFiles
+	reason := "Here is a proposed split for this PR."
+	guidance := fmt.Sprintf("Reply `@%s create the issues` to file this breakdown as GitHub issues.", r.cfg.BotHandle)
+	switch {
+	case size.Truncated && limit > 0 && pr.ChangedFiles > limit:
+		reason = fmt.Sprintf("Full review skipped because this PR changes %d files and the configured limit is %d. Binary assets count toward this limit.", pr.ChangedFiles, limit)
+		guidance += fmt.Sprintf(" For a full review, split the PR or raise MAX_CHANGED_FILES to at least %d, then request `@%s /review`.", pr.ChangedFiles, r.cfg.BotHandle)
+	case size.Truncated:
+		reason = "Full review skipped because the changed-file list was incomplete."
+		guidance += " A full review requires the complete file list."
+	case !j.HasExplicitIntent() && size.tooBig(budget):
+		reason = fmt.Sprintf("Full review skipped because the estimated effort of ~%d min exceeds the %d min review budget.", size.EstMinutes, budget)
+	}
+	if !size.Truncated {
+		guidance += fmt.Sprintf(" Reply `@%s /review` to request a full review instead.", r.cfg.BotHandle)
+	}
+	return reason + "\n\n" + proposal + "\n\n> " + guidance
 }
 
 func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInfo, size prSize, createMode bool, thread []ConversationEntry) (string, error) {
@@ -1532,9 +1559,9 @@ func validateReconcileOutput(out string) error {
 // finding from the previous bot review against the current code, then merges
 // still-present findings the fresh review missed back into the output. It
 // runs AFTER the unbiased fresh review so prior findings cannot bias it.
-func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review, worktree string, prev *github.PreviousReview, review *domain.Output, delta string) {
+func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review, worktree string, prev *github.PreviousReview, review *domain.Output, delta string) *stabilizationPlan {
 	if prev == nil || len(prev.Findings) == 0 {
-		return
+		return nil
 	}
 
 	markUnclear := func() {
@@ -1547,31 +1574,38 @@ func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review,
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return
+		return nil
 	}
 
 	out, _, _, err := r.runCrush(ctx, j, worktree, prompt, validateReconcileOutput)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			return
+			return nil
 		}
 		slog.Warn("reconcile pass failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return
+		return nil
 	}
 
 	rec, err := parseReconcileOutput(out)
 	if err != nil {
 		slog.Warn("reconcile output parse failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return
+		return nil
 	}
 
 	mergeRecheck(prev, review, rec)
+	// An invalid optional suggestion must never invalidate prior statuses.
+	var plan stabilizationPlan
+	if len(rec.Plan) == 0 || json.Unmarshal(rec.Plan, &plan) != nil {
+		return nil
+	}
+	return &plan
 }
 
 // reconcileOutput is the parsed result of the reconcile pass.
 type reconcileOutput struct {
+	Plan               json.RawMessage             `json:"stabilization,omitempty"`
 	PriorFindings      []domain.PriorFindingStatus `json:"prior_findings_status"`
 	AdditionalComments []recheckedComment          `json:"additional_comments"`
 }
@@ -1600,6 +1634,8 @@ func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.Pre
 		"Title":         j.Title,
 		"HeadSHA":       j.HeadSHA,
 		"Findings":      prev.Findings,
+		"BaseSHA":       j.BaseSHA,
+		"Focus":         repeatedPath(prev, j.HeadSHA, review.Comments),
 		"Delta":         delta,
 		"FreshComments": review.Comments,
 		"SyncCmd":       r.syncCmd(),

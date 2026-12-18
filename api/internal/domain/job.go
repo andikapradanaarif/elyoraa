@@ -14,6 +14,7 @@ type Review struct {
 	Repo               string
 	PRNumber           int
 	HeadSHA            string
+	OpeningRevision    bool // queued by the original pull_request.opened event
 	BaseSHA            string
 	InstallationID     int64
 	Author             string
@@ -94,6 +95,8 @@ func (r *Review) HasExplicitIntent() bool {
 
 // Comment is a single inline review comment.
 type Comment struct {
+	RootCause    string `json:"root_cause,omitempty"`
+	Baseline     string `json:"baseline,omitempty"`
 	Verification string `json:"verification,omitempty"`
 	Path         string `json:"path"`
 	Line         int    `json:"line"`
@@ -105,7 +108,14 @@ func (c Comment) Markdown() string {
 	if c.Verification == "" {
 		return c.Body
 	}
-	return c.Body + "\n\n**Regression check** — " + c.Verification
+	text := c.Body
+	if c.RootCause != "" {
+		text += "\n\n**Cause** — " + c.RootCause
+	}
+	if c.Baseline != "" {
+		text += "\n\n**Baseline or contract** — " + c.Baseline
+	}
+	return text + "\n\n**Regression check** — " + c.Verification
 }
 
 // FollowUp is an out-of-scope improvement suggested as a separate GitHub issue.

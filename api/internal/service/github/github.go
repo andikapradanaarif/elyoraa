@@ -34,6 +34,7 @@ type PRInfo struct {
 	Body        string
 	Author      string
 	BaseSHA     string
+	BaseRef     string
 	HeadSHA     string
 	IsDraft     bool
 	Merged      bool
@@ -143,6 +144,7 @@ func (c *Client) GetPRMetadata(ctx context.Context, installationID int64, owner,
 		Body:         pr.GetBody(),
 		Author:       pr.GetUser().GetLogin(),
 		BaseSHA:      pr.GetBase().GetSHA(),
+		BaseRef:      pr.GetBase().GetRef(),
 		HeadSHA:      pr.GetHead().GetSHA(),
 		IsDraft:      pr.GetDraft(),
 		ChangedFiles: pr.GetChangedFiles(),
@@ -547,9 +549,20 @@ type PriorFinding struct {
 	Replies    []PriorReply
 }
 
+// ReviewRound records just the facts needed to detect repeated feedback.
+type ReviewRound struct {
+	Head             string
+	ChangesRequested bool
+	Paths            map[string]bool
+}
+
 // PreviousReview is the most recent bot-authored review on a PR, with its
 // inline findings and any replies from the discussion.
 type PreviousReview struct {
+	// Newest first. A missing comment page can only shorten a path streak.
+	Rounds      []ReviewRound
+	FirstHead   string // earliest bot verdict, independent of the ten-round window
+	FirstBody   string
 	CommitID    string
 	State       string
 	Body        string
@@ -576,6 +589,8 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	// GitHub lists reviews oldest first. Jump to the last page and walk
 	// backwards, retaining only a bounded history of submitted verdicts.
 	var reviews []*go_github.PullRequestReview
+	var first *go_github.PullRequestReview
+	gap := false
 	for page, requests := 1, 0; requests < 4; requests++ {
 		rv, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &go_github.ListOptions{Page: page, PerPage: 100})
 		if err != nil {
@@ -589,6 +604,15 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		if page == 1 {
 			if resp.LastPage <= 1 {
 				break
+			}
+			if resp.LastPage > 4 {
+				// Keep page one for the baseline only. Missing pages cannot
+				// establish a consecutive sequence of verdicts.
+				gap = true
+				if len(reviews) > 0 {
+					first = reviews[0]
+				}
+				reviews = nil
 			}
 			page = resp.LastPage
 		} else {
@@ -610,14 +634,23 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	})
 	latest := reviews[0]
 	out := &PreviousReview{CommitID: latest.GetCommitID(), State: latest.GetState(), Body: latest.GetBody(), SubmittedAt: latest.GetSubmittedAt().Time}
+	if !gap {
+		first = reviews[len(reviews)-1]
+	}
+	if first != nil {
+		out.FirstHead = first.GetCommitID()
+		out.FirstBody = first.GetBody()
+	}
 	if maxFindings <= 0 {
 		return out, nil
 	}
-	ids := map[int64]bool{}
+	ids := map[int64]int{}
 	for _, v := range reviews[:min(10, len(reviews))] {
-		if v.GetState() == "CHANGES_REQUESTED" {
-			ids[v.GetID()] = true
+		round := ReviewRound{Head: v.GetCommitID(), ChangesRequested: v.GetState() == "CHANGES_REQUESTED", Paths: map[string]bool{}}
+		if round.ChangesRequested {
+			ids[v.GetID()] = len(out.Rounds)
 		}
+		out.Rounds = append(out.Rounds, round)
 	}
 	if len(ids) == 0 {
 		return out, nil
@@ -653,10 +686,12 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	seen := map[int64]bool{}
 	for _, cm := range comments {
 		id := cm.GetPullRequestReviewID()
-		if cm.GetInReplyTo() != 0 || !ids[id] || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
+		round, known := ids[id]
+		if cm.GetInReplyTo() != 0 || !known || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
 			continue
 		}
 		seen[cm.GetID()] = true
+		out.Rounds[round].Paths[cm.GetPath()] = true
 		line := cm.GetLine()
 		if line == 0 {
 			line = cm.GetOriginalLine()

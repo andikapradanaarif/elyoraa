@@ -21,6 +21,9 @@ func checkFindings(pr *github.PRInfo, review *domain.Output) string {
 		if !slices.Contains([]string{"high", "medium", "low"}, c.Severity) || c.Line <= 0 || strings.TrimSpace(c.Body) == "" || strings.TrimSpace(c.Verification) == "" {
 			return "A finding lacked a valid location, severity, explanation or regression check."
 		}
+		if strings.TrimSpace(c.RootCause) == "" || strings.TrimSpace(c.Baseline) == "" {
+			return "A finding lacked a root cause or comparison with the base revision."
+		}
 		if seen[c] {
 			continue
 		}
@@ -48,18 +51,33 @@ func checkSavedFindings(review, saved *domain.Output) string {
 // malformed evidence. Never publish a clean summary after adding a blocker.
 func finishRecheck(pr *github.PRInfo, review *domain.Output, freshCount int) string {
 	if len(review.Comments) > freshCount {
+		// The normal path validates all locations against one diff index.
+		// Isolate malformed extras only when that batch failed.
+		incomplete := false
 		if reason := checkFindings(pr, review); reason != "" {
-			if freshCount == 0 {
+			valid := review.Comments[:freshCount:freshCount]
+			for _, extra := range review.Comments[freshCount:] {
+				candidate := *review
+				candidate.Comments = []domain.Comment{extra}
+				if checkFindings(pr, &candidate) == "" {
+					valid = append(valid, extra)
+				}
+			}
+			if len(valid) == 0 {
 				return reason
 			}
-			review.Comments = review.Comments[:freshCount]
-			review.Summary += "\n\nAdditional findings from the recheck could not be validated. Only fresh findings are shown."
-			return ""
+			review.Comments = valid
+			incomplete = true
 		}
-		if len(review.Comments) == 1 {
-			review.Summary = "Rechecking earlier feedback identified one blocking issue."
-		} else {
-			review.Summary = fmt.Sprintf("The combined review identified %d blocking issues, including findings from earlier feedback.", len(review.Comments))
+		if len(review.Comments) > freshCount {
+			if len(review.Comments) == 1 {
+				review.Summary = "Rechecking earlier feedback identified one blocking issue."
+			} else {
+				review.Summary = fmt.Sprintf("The combined review identified %d blocking issues, including findings from earlier feedback.", len(review.Comments))
+			}
+		}
+		if incomplete {
+			review.Summary += "\n\nSome findings from the recheck could not be validated. Only verified findings are shown."
 		}
 	}
 	if len(review.Comments) == 0 {

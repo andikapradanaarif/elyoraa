@@ -138,8 +138,8 @@ suggests a focused fix and gives a regression check. For example,
 > The current path creates two rows. Expect one row and the same order ID.
 
 This is an illustrative finding. The agent has read-only tools and cannot
-execute the suggested test. Go checks for a nonempty explanation and
-`verification`, a recognized severity, a positive line and a changed path.
+execute the suggested test. Go checks for a nonempty explanation,
+`root_cause`, `baseline` (prior behavior or new contract), `verification`, a recognized severity, a positive line and a changed path.
 When GitHub supplies a patch, the line must exist on the head side of a
 diff hunk. If the patch is unavailable, a finding on a known file can appear
 in the summary without line verification. Exact duplicate comments collapse
@@ -160,6 +160,33 @@ If the lookup fails, the fresh review stands. If the recheck fails, known
 prior findings become `unclear`. This alone does not prevent approval after
 the independent review. A finding marked still present with no current
 comments prevents a clean verdict.
+
+After validation, findings in the same file with identical root cause text
+share one comment. Each trigger, location and regression check remains visible.
+If the same file receives findings on three consecutive rejected revisions,
+the recheck can suggest one parameterized test. After five consecutive
+rejected revisions, the summary also recommends reassessing the design and
+keeping independent work separate. These suggestions are advisory. The bot
+uses up to ten previous verdicts, counts each commit once and stops at an
+approval. Missing history may shorten the streak. Discovery receives no
+review history and these checks add no extra model session.
+
+### Detect PR growth
+
+Elyoraa saves changed-line totals in a hidden footer on the first complete
+bot review. A review triggered by the opening event supplies the opening
+size. Otherwise the comparison starts at the first reviewed revision.
+For older PRs without a footer, Elyoraa estimates that revision from a
+local Git diff against its merge base with the current target. Missing
+commits, incomplete manifests and invalid baselines suppress the warning.
+
+After two consecutive rejected revisions, the summary flags growth when
+both total changed lines and lines outside recognized test paths have at
+least doubled, with at least 100 additional lines outside tests. Counts
+include additions and deletions and exclude generated and ignored files.
+Test detection uses path conventions such as `__tests__/`, `tests/`,
+`*_test.go` and `*.spec.ts`. The warning measures size only. It cannot
+change coverage, trigger a split or affect approval.
 
 ### 4. Publish a verdict or preserve progress
 
@@ -195,7 +222,7 @@ retrying. A crash or interruption before the first save can still lose work.
 See [budget and retry details](docs/plan/REVIEW_BUDGET.md).
 
 **Custom prompts** should follow the bundled JSON examples. Include
-`verification` on each blocking comment and `high_severity_sweep` on every
+`root_cause`, `baseline` and `verification` on each blocking comment and `high_severity_sweep` on every
 complete review. Return prior statuses in the supplied order with their
 original paths and lines. Each additional comment needs the zero-based
 `prior_index` from the recheck prompt.

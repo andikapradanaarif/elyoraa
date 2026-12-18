@@ -13,7 +13,7 @@ func TestFindingQuality(t *testing.T) {
 		{Path: "store.go", Patch: "@@ -8,2 +8,2 @@\n old\n-rollback()\n+commit()\n@@ -50 +50 @@\n-old\n+new"},
 		{Path: "large.go"},
 	}}
-	good := domain.Comment{Path: "store.go", Line: 9, Severity: "high", Body: "A failed write commits a partial record. Roll it back.", Verification: "Fail the second insert. Expect zero rows, currently one persists."}
+	good := domain.Comment{RootCause: "commit after error", Baseline: "The failed write previously rolled back.", Path: "store.go", Line: 9, Severity: "high", Body: "A failed write commits a partial record. Roll it back.", Verification: "Fail the second insert. Expect zero rows, currently one persists."}
 	for _, tc := range []struct {
 		name   string
 		change func(*domain.Comment)
@@ -25,6 +25,8 @@ func TestFindingQuality(t *testing.T) {
 		{"omitted patch", func(c *domain.Comment) { c.Path = "large.go" }, true},
 		{"outside hunks", func(c *domain.Comment) { c.Line = 10 }, false},
 		{"unknown path", func(c *domain.Comment) { c.Path = "other.go" }, false},
+		{"missing baseline", func(c *domain.Comment) { c.Baseline = " " }, false},
+		{"missing cause", func(c *domain.Comment) { c.RootCause = "" }, false},
 		{"missing regression check", func(c *domain.Comment) { c.Verification = " " }, false},
 		{"invalid severity", func(c *domain.Comment) { c.Severity = "maybe" }, false},
 		{"empty explanation", func(c *domain.Comment) { c.Body = "" }, false},
@@ -95,7 +97,7 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 
 func TestRecheckVerdict(t *testing.T) {
 	pr := &github.PRInfo{Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}}}
-	blocker := domain.Comment{Path: "a.go", Line: 1, Severity: "high", Body: "Lost update", Verification: "Retry the same update twice and check the balance."}
+	blocker := domain.Comment{RootCause: "stale update", Baseline: "Previously serialized.", Path: "a.go", Line: 1, Severity: "high", Body: "Lost update", Verification: "Retry the same update twice and check the balance."}
 	out := &domain.Output{Summary: "Clean", HighSeveritySweep: "Checked writes", PriorFindings: []domain.PriorFindingStatus{{Status: "still_present"}}}
 	if finishRecheck(pr, out, 0) == "" {
 		t.Fatal("approved an unresolved blocker")
@@ -107,5 +109,10 @@ func TestRecheckVerdict(t *testing.T) {
 	out.Comments = append(out.Comments, domain.Comment{Path: "unknown"})
 	if reason := finishRecheck(pr, out, 1); reason != "" || len(out.Comments) != 1 || out.Comments[0] != blocker {
 		t.Fatalf("lost fresh finding: %+v, %s", out, reason)
+	}
+
+	out.Comments = []domain.Comment{{Path: "unknown"}, blocker}
+	if reason := finishRecheck(pr, out, 0); reason != "" || len(out.Comments) != 1 || out.Comments[0] != blocker || !strings.Contains(out.Summary, "could not be validated") {
+		t.Fatalf("lost valid recheck: %+v %s", out, reason)
 	}
 }

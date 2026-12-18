@@ -382,9 +382,9 @@ func TestRenderSplitPrompt(t *testing.T) {
 		t.Fatalf("renderSplitPrompt: %v", err)
 	}
 	for _, want := range []string{
-		"Huge refactor", "~17 min", "15 min", "42", "a.go",
+		"Huge refactor", "15 min", "42", "a.go",
 		"git diff def456...abc123", "truncated",
-		"create the issues", "review anyway",
+		"File and line counts above are partial",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("split prompt missing %q:\n%s", want, out)
@@ -411,5 +411,32 @@ func TestRenderSplitPrompt(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("create-mode prompt missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestSplitProposalReason(t *testing.T) {
+	r := ReviewUsecase{cfg: &config.Config{BotHandle: "elyoraa", MaxChangedFiles: 50, PRReviewBudgetMinutes: 40}}
+	j := domain.Review{Type: "split"}
+	pr := github.PRInfo{ChangedFiles: 68}
+	size := prSize{Files: 50, EstMinutes: 13, Truncated: true}
+	if !size.tooBig(40) {
+		t.Fatal("incomplete manifest should still trigger the gate")
+	}
+	body := r.formatSplitProposal(&j, &pr, size, "proposal")
+	if !strings.Contains(body, "68 files") || !strings.Contains(body, "limit is 50") || strings.Contains(body, "13 min") || strings.Contains(body, "exceeds") || !strings.Contains(body, "MAX_CHANGED_FILES") {
+		t.Fatal(body)
+	}
+	pr.ChangedFiles = 0
+	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); !strings.Contains(body, "incomplete") || strings.Contains(body, "/review") {
+		t.Fatal(body)
+	}
+	size.Truncated = false
+	size.EstMinutes = 41
+	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); !strings.Contains(body, "41 min exceeds the 40 min") || !strings.Contains(body, "/review") {
+		t.Fatal(body)
+	}
+	j.Origin = domain.OriginDispatched
+	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); strings.Contains(body, "exceeds") {
+		t.Fatal(body)
 	}
 }
