@@ -412,10 +412,8 @@ func mayDispatch(j *domain.Review) bool {
 		strings.EqualFold(j.TriggerAuthor, j.Author)
 }
 
-// splitProposalOutstanding reports whether the newest split job for this PR
-// left an un-consumed proposal: it ran in propose mode and completed (or is
-// still running). Once a create-mode split completes, the proposal is
-// consumed — a second acceptance must not create issues again.
+// Only a completed proposal for the same comparison can be accepted.
+// Queued, failed and superseded jobs do not establish publication.
 func splitProposalOutstanding(t queue.JobTracker, ctx context.Context, j *domain.Review) bool {
 	if t == nil {
 		return false
@@ -425,12 +423,8 @@ func splitProposalOutstanding(t queue.JobTracker, ctx context.Context, j *domain
 			rec.Type != "split" {
 			continue
 		}
-		if rec.Job.SplitCreate {
-			return false // already consumed
-		}
-		return rec.Status == queue.JobStatusCompleted ||
-			rec.Status == queue.JobStatusQueued ||
-			rec.Status == queue.JobStatusProcessing
+		return rec.Status == queue.JobStatusCompleted && !rec.Job.SplitCreate &&
+			rec.Job.HeadSHA == j.HeadSHA && rec.Job.BaseSHA == j.BaseSHA
 	}
 	return false
 }
@@ -485,6 +479,16 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	}
 	if lpm <= 0 {
 		lpm = 100
+	}
+	// The journal is optional evidence. Do not block webhook intake on a
+	// slow history lookup or mutate the policy used by an in-flight review.
+	if r.Owner != "" && r.Repo != "" {
+		lookup, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		history, err := u.q.Journal().Recent(lookup, r.Owner+"/"+r.Repo, 0, calibrationWindow*2)
+		cancel()
+		if err == nil {
+			lpm = historyRate(history, lpm)
+		}
 	}
 	r.SizeRate = lpm
 	budget := budgetMinutesFor(u.cfg, rc)

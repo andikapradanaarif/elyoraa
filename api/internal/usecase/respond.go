@@ -318,7 +318,10 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 		r.markStatus(ctx, *j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
-	r.executeRespondActions(ctx, j, acts, reply)
+	if err := r.executeRespondActions(ctx, j, acts, reply); err != nil {
+		r.markFailed(ctx, *j, "respond action")
+		return attempts, err
+	}
 
 	r.markStatus(ctx, *j, "completed")
 	return attempts, nil
@@ -344,9 +347,9 @@ func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, 
 // executeRespondActions runs the declared actions against the fixed dispatch
 // table. Dispatch results and created-issue links are appended to the reply;
 // the chosen action types are annotated onto the job record for audit.
-func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Review, acts respondActions, reply string) {
+func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Review, acts respondActions, reply string) error {
 	if len(acts.Actions) == 0 {
-		return
+		return nil
 	}
 	if len(acts.Actions) > r.cfg.RespondMaxActions {
 		slog.Warn("respond: too many declared actions, truncating", "job", j.JobKey, "count", len(acts.Actions))
@@ -354,6 +357,7 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 	}
 
 	var names, notes []string
+	var proposed []domain.ProposedIssue
 	dispatched := false // request_review/request_split are mutually exclusive
 
 	for _, a := range acts.Actions {
@@ -423,36 +427,40 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 					notes = append(notes, "\n- `create_issues` skipped — no split proposal is on record for this PR.")
 					continue
 				}
+				info, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
+				if err != nil || info.IsDraft || info.Closed || info.Merged || info.HeadSHA != j.HeadSHA || info.BaseSHA != j.BaseSHA {
+					notes = append(notes, "\n- Issue creation skipped because the proposal could not be verified against the current PR.")
+					continue
+				}
 			} else if !priorBotReply(r.tracker, ctx, j) {
 				notes = append(notes, "\n- `create_issues` skipped — there's no earlier proposal from me on this issue.")
 				continue
 			}
 			names = append(names, a.Type)
-			if created := r.createIssues(ctx, j, a.Issues); len(created) > 0 {
-				var sb strings.Builder
-				sb.WriteString("\n\n**Created issues:**\n")
-				for _, ci := range created {
-					sb.WriteString(fmt.Sprintf("- %s — %s\n", ci.URL, ci.Title))
-				}
-				notes = append(notes, sb.String())
-			}
+			proposed = append(proposed, a.Issues...)
 		default:
 			slog.Warn("respond: ignoring unknown action", "job", j.JobKey, "type", a.Type)
 		}
 	}
 
-	if len(notes) > 0 && j.PendingCommentID != 0 {
-		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-		_ = r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, reply+strings.Join(notes, ""))
-		cancel()
+	var createErr error
+	if len(proposed) > 0 {
+		var note string
+		note, createErr = r.createIssues(ctx, j, proposed)
+		notes = append(notes, note)
 	}
-
+	if len(notes) > 0 {
+		if err := r.publishResult(ctx, *j, reply+strings.Join(notes, "")); err != nil {
+			return err
+		}
+	}
 	if len(names) > 0 {
 		if r.tracker != nil {
-			r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{Actions: names})
+			r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, Actions: names})
 		}
 		slog.Info("respond: actions executed", "job", j.JobKey, "actions", names)
 	}
+	return createErr
 }
 
 // dispatchJob enqueues a follow-up job declared by the respond agent. The new
@@ -511,7 +519,7 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 	// that went draft/merged/closed since the mention.
 	if job.Type != "issue" {
 		pctx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
-		info, err := r.gh.GetPR(pctx, parent.InstallationID, parent.Owner, parent.Repo, parent.PRNumber, 0, 0)
+		info, err := r.gh.GetPRMetadata(pctx, parent.InstallationID, parent.Owner, parent.Repo, parent.PRNumber)
 		cancel()
 		if err == nil {
 			if info.Merged || info.Closed {
@@ -519,6 +527,9 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 			}
 			if info.IsDraft {
 				return fmt.Sprintf("\n- `%s` skipped — the PR is currently a draft.", a.Type)
+			}
+			if job.SplitCreate && (job.HeadSHA != info.HeadSHA || job.BaseSHA != info.BaseSHA) {
+				return "\n- The PR changed. Request a fresh split proposal before accepting."
 			}
 			job.HeadSHA, job.BaseSHA = info.HeadSHA, info.BaseSHA
 			job.Title, job.Body, job.Author = info.Title, info.Body, info.Author

@@ -95,7 +95,8 @@ type JobTracker interface {
 // actions, refined size, phase transitions, attempt timing — written to the
 // record by the worker.
 type JobAnnotation struct {
-	ReviewEffort int // worker-measured equivalent lines for calibration
+	DeliveryID   string // ignore late writes from a superseded delivery sharing the same job key
+	ReviewEffort int    // worker-measured equivalent lines for calibration
 	Actions      []string
 	RefinedLines int
 	// Type updates the record's job type — a gate that triaged to "review"
@@ -136,21 +137,28 @@ func NewMemoryJobTracker(max int) *MemoryJobTracker {
 	return &MemoryJobTracker{records: make(map[string]*JobRecord), max: max}
 }
 
-func (m *MemoryJobTracker) upsert(j domain.Review, mutate func(*JobRecord)) {
+// Delivery-specific timings, actions and errors must not leak into a retry.
+func queuedRecord(j domain.Review) JobRecord {
+	return JobRecord{
+		JobKey: j.JobKey, DeliveryID: j.DeliveryID, Type: j.Type,
+		Owner: j.Owner, Repo: j.Repo, PRNumber: j.PRNumber,
+		EnqueuedAt: j.EnqueuedAt, Status: JobStatusQueued, Job: j,
+	}
+}
+
+// A review, a split and its acceptance can all use the same key. Only
+// enqueue can replace an existing delivery. Older records may lack an ID.
+func (r JobRecord) matches(id string) bool {
+	return id == "" || r.DeliveryID == "" || r.DeliveryID == id
+}
+
+func (m *MemoryJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*JobRecord)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.records[j.JobKey]
 	if !ok {
-		rec = &JobRecord{
-			JobKey:     j.JobKey,
-			DeliveryID: j.DeliveryID,
-			Type:       j.Type,
-			Owner:      j.Owner,
-			Repo:       j.Repo,
-			PRNumber:   j.PRNumber,
-			EnqueuedAt: j.EnqueuedAt,
-			Job:        j,
-		}
+		initial := queuedRecord(j)
+		rec = &initial
 		m.records[j.JobKey] = rec
 		m.order = append(m.order, j.JobKey)
 		for len(m.order) > m.max {
@@ -159,22 +167,21 @@ func (m *MemoryJobTracker) upsert(j domain.Review, mutate func(*JobRecord)) {
 			delete(m.records, oldest)
 		}
 	}
+	if !enqueue && !rec.matches(j.DeliveryID) {
+		return
+	}
 	mutate(rec)
 	rec.UpdatedAt = time.Now()
 }
 
 func (m *MemoryJobTracker) Enqueued(_ context.Context, j domain.Review) {
-	m.upsert(j, func(r *JobRecord) {
-		r.Status = JobStatusQueued
-		r.Error = ""
-		r.Job = j
-		r.DeliveryID = j.DeliveryID
-		r.Type = j.Type
+	m.upsert(j, true, func(r *JobRecord) {
+		*r = queuedRecord(j)
 	})
 }
 
 func (m *MemoryJobTracker) Started(_ context.Context, j domain.Review) {
-	m.upsert(j, func(r *JobRecord) {
+	m.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusProcessing
 		now := time.Now()
 		r.StartedAt = &now
@@ -182,7 +189,7 @@ func (m *MemoryJobTracker) Started(_ context.Context, j domain.Review) {
 }
 
 func (m *MemoryJobTracker) Completed(_ context.Context, j domain.Review, attempts int) {
-	m.upsert(j, func(r *JobRecord) {
+	m.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusCompleted
 		r.Error = ""
 		r.Attempts = attempts
@@ -195,7 +202,7 @@ func (m *MemoryJobTracker) Completed(_ context.Context, j domain.Review, attempt
 }
 
 func (m *MemoryJobTracker) Cancelled(_ context.Context, j domain.Review, attempts int) {
-	m.upsert(j, func(r *JobRecord) {
+	m.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusCancelled
 		r.Attempts = attempts
 		now := time.Now()
@@ -204,7 +211,7 @@ func (m *MemoryJobTracker) Cancelled(_ context.Context, j domain.Review, attempt
 }
 
 func (m *MemoryJobTracker) Failed(_ context.Context, j domain.Review, attempts int, err error) {
-	m.upsert(j, func(r *JobRecord) {
+	m.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusFailed
 		r.Attempts = attempts
 		if err != nil {
@@ -220,6 +227,9 @@ func (m *MemoryJobTracker) Annotate(_ context.Context, key string, a JobAnnotati
 	defer m.mu.Unlock()
 	rec, ok := m.records[key]
 	if !ok {
+		return
+	}
+	if !rec.matches(a.DeliveryID) {
 		return
 	}
 	if len(a.Actions) > 0 {
@@ -293,25 +303,19 @@ func NewBoltJobTracker(db *bolt.DB) (*BoltJobTracker, error) {
 	return &BoltJobTracker{db: db}, nil
 }
 
-func (t *BoltJobTracker) upsert(j domain.Review, mutate func(*JobRecord)) {
+func (t *BoltJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*JobRecord)) {
 	_ = t.db.Update(func(tx *bolt.Tx) error {
 		bkt := tx.Bucket([]byte(outcomesBucket))
-		rec := JobRecord{
-			JobKey:     j.JobKey,
-			DeliveryID: j.DeliveryID,
-			Type:       j.Type,
-			Owner:      j.Owner,
-			Repo:       j.Repo,
-			PRNumber:   j.PRNumber,
-			EnqueuedAt: j.EnqueuedAt,
-			Job:        j,
-		}
+		rec := queuedRecord(j)
 		if v := bkt.Get([]byte(j.JobKey)); v != nil {
 			var w jobRecordWire
 			if err := json.Unmarshal(v, &w); err == nil {
 				rec = w.JobRecord
 				rec.Job = w.Job
 			}
+		}
+		if !enqueue && !rec.matches(j.DeliveryID) {
+			return nil
 		}
 		mutate(&rec)
 		rec.UpdatedAt = time.Now()
@@ -325,17 +329,13 @@ func (t *BoltJobTracker) upsert(j domain.Review, mutate func(*JobRecord)) {
 }
 
 func (t *BoltJobTracker) Enqueued(_ context.Context, j domain.Review) {
-	t.upsert(j, func(r *JobRecord) {
-		r.Status = JobStatusQueued
-		r.Error = ""
-		r.Job = j
-		r.DeliveryID = j.DeliveryID
-		r.Type = j.Type
+	t.upsert(j, true, func(r *JobRecord) {
+		*r = queuedRecord(j)
 	})
 }
 
 func (t *BoltJobTracker) Started(_ context.Context, j domain.Review) {
-	t.upsert(j, func(r *JobRecord) {
+	t.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusProcessing
 		now := time.Now()
 		r.StartedAt = &now
@@ -343,7 +343,7 @@ func (t *BoltJobTracker) Started(_ context.Context, j domain.Review) {
 }
 
 func (t *BoltJobTracker) Completed(_ context.Context, j domain.Review, attempts int) {
-	t.upsert(j, func(r *JobRecord) {
+	t.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusCompleted
 		r.Error = ""
 		r.Attempts = attempts
@@ -356,7 +356,7 @@ func (t *BoltJobTracker) Completed(_ context.Context, j domain.Review, attempts 
 }
 
 func (t *BoltJobTracker) Cancelled(_ context.Context, j domain.Review, attempts int) {
-	t.upsert(j, func(r *JobRecord) {
+	t.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusCancelled
 		r.Attempts = attempts
 		now := time.Now()
@@ -365,7 +365,7 @@ func (t *BoltJobTracker) Cancelled(_ context.Context, j domain.Review, attempts 
 }
 
 func (t *BoltJobTracker) Failed(_ context.Context, j domain.Review, attempts int, err error) {
-	t.upsert(j, func(r *JobRecord) {
+	t.upsert(j, false, func(r *JobRecord) {
 		r.Status = JobStatusFailed
 		r.Attempts = attempts
 		if err != nil {
@@ -385,6 +385,9 @@ func (t *BoltJobTracker) Annotate(_ context.Context, key string, a JobAnnotation
 		}
 		var w jobRecordWire
 		if err := json.Unmarshal(v, &w); err != nil {
+			return nil
+		}
+		if !w.matches(a.DeliveryID) {
 			return nil
 		}
 		if len(a.Actions) > 0 {

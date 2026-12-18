@@ -102,8 +102,20 @@ reviews supply up to 30 recent samples, preferring final attempt time.
 Calibration needs five valid samples. It tries the repository, then the
 global pool, then the configured fallback. The learned median is limited
 to 30–400 equivalent lines per minute. Older records use their original
-line counts. Only the overall rate adapts. The weights are fixed, and
-successful reviews alone can underestimate the cost of difficult PRs.
+line counts. The separate attempt history retains repeated reviews of the
+same SHA. Elyoraa checks up to 60 recent runs for the repository and
+uses at most 30 eligible samples. Five completed reviews in that window
+supply the median in preference to the latest-job estimate.
+
+A timeout gives a lower bound on required time. It supplies no completed
+throughput sample. Count it as time pressure, along with partial coverage
+that used at least 80% of the configured routing budget in the last discovery
+attempt. With at least five eligible samples and at least two pressure
+events, lower the baseline rate by their percentage of eligible runs, capped
+at 25%. Keep the 30-unit floor unless the fallback is already lower.
+The thresholds are initial engineering choices. Incomplete manifests,
+provider errors, cancellations and missing evidence do not contribute.
+A history lookup failure leaves the previous estimate in place.
 
 The estimator does not infer semantic complexity or count provider tokens.
 Compare estimated and actual fresh-pass minutes across file counts, patch
@@ -132,8 +144,8 @@ The following defaults are engineering choices to evaluate locally.
 - Without saved work, skip a retry if backoff would leave less than a
   quarter of an attempt or 30 seconds, whichever is smaller. Recognized
   permanent quota and context errors stop immediately.
-- Incomplete reviews remain failed for manual retry and stay out of rate
-  calibration. Coverage is model-reported. The server checks the paths and
+- Incomplete reviews remain failed for manual retry and never count as
+  completed work. Coverage is model-reported. The server checks the paths and
   categories but cannot establish how thoroughly they were inspected.
 
 ## How to evaluate

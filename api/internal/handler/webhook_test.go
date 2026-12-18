@@ -22,7 +22,7 @@ func TestRequireAdmin_UnconfiguredTokenIs404(t *testing.T) {
 	mux := http.NewServeMux()
 	h.Register(mux)
 
-	for _, path := range []string{"/metrics", "/jobs", "/jobs/o/r/1/abc", "/jobs/retry/o/r/1/abc"} {
+	for _, path := range []string{"/metrics", "/review-attempts", "/jobs", "/jobs/o/r/1/abc", "/jobs/retry/o/r/1/abc"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if path == "/jobs/retry/o/r/1/abc" {
 			req = httptest.NewRequest(http.MethodPost, path, nil)

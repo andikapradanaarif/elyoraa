@@ -396,6 +396,11 @@ func (r *crushRepo) git(ctx context.Context, args []string) (string, error) {
 			return "", errors.New("sensitive git object path is not allowed")
 		}
 	}
+	return r.runReadOnlyGit(ctx, args)
+}
+
+// Arguments must be validated by git above or fixed by the server.
+func (r *crushRepo) runReadOnlyGit(ctx context.Context, args []string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	prefix := []string{"--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", args[0]}

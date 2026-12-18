@@ -29,3 +29,6 @@ func redactSecrets(s string) string {
 	}
 	return s
 }
+
+// RedactIssueField applies the outbound redaction rules before a plan is saved.
+func RedactIssueField(value string) string { return redactSecrets(value) }

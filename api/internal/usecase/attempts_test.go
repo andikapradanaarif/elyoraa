@@ -1,0 +1,137 @@
+package usecase
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/andikapradanaarif/elyoraa/internal/config"
+	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
+)
+
+func TestIssueReplay(t *testing.T) {
+	var mu sync.Mutex
+	var titles []string
+	var uncertain string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/labels":
+			fmt.Fprint(w, `[{"name":"bot"}]`)
+		case "/repos/o/r/issues":
+			if r.Method == "GET" {
+				fmt.Fprintf(w, `[{"user":{"login":"other"},"body":%q,"html_url":"forged"},{"user":{"login":"bot[bot]"},"body":%q,"html_url":"https://example.com/2"}]`, uncertain, uncertain)
+				return
+			}
+			var issue struct{ Title, Body string }
+			if err := json.NewDecoder(r.Body).Decode(&issue); err != nil {
+				t.Error(err)
+			}
+			titles = append(titles, issue.Title)
+			if issue.Title == "Second" {
+				uncertain = issue.Body
+				http.Error(w, "response lost", 502)
+				return
+			}
+			fmt.Fprintf(w, `{"number":%d,"html_url":"https://example.com/%d"}`, len(titles), len(titles))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "bot"}, gh: fixtureClient(t, server.URL), q: queue.New(1, nil, nil, 3)}
+	j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, DeliveryID: "event"}
+	props := []domain.ProposedIssue{{Title: "First"}, {Title: " FIRST "}, {Title: "Second"}, {Title: "Third"}}
+	if got, _ := r.createIssues(t.Context(), j, props); !strings.Contains(got, "skipped") {
+		t.Fatal(got)
+	}
+	j.TriggerAssociation = "OWNER"
+	if got, err := r.createIssues(t.Context(), j, props); err == nil || !strings.Contains(got, "paused") {
+		t.Fatal(got, err)
+	}
+	for range 2 {
+		got, err := r.createIssues(t.Context(), j, []domain.ProposedIssue{{Title: "Changed output"}})
+		if err != nil || strings.Count(got, "https://example.com/") != 3 || strings.Contains(got, "forged") {
+			t.Fatal(got, err)
+		}
+	}
+	j.DeliveryID = "next"
+	if _, err := r.createIssues(t.Context(), j, props); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(titles, ",") != "First,Second,Third" {
+		t.Fatal(titles)
+	}
+}
+
+func TestTimePressureCalibration(t *testing.T) {
+	a := queue.ReviewAttempt{Effort: 100, ModelMS: 60000, Outcome: "approved", BudgetMinutes: 1}
+	rows := []queue.ReviewAttempt{a, a, a, a, a}
+	if got := historyRate(rows, 150); got != 100 {
+		t.Fatal(got)
+	}
+	for _, v := range []string{"failed", "incomplete_manifest", "cancelled", "missing_evidence", "timeout"} {
+		a.Outcome = v
+		rows = append(rows, a)
+	}
+	if got := historyRate(rows, 150); got != 100 {
+		t.Fatal(got)
+	}
+	a.Outcome = "partial"
+	a.ModelMS = 1000
+	rows = append(rows, a)
+	if got := historyRate(rows, 150); got != 100 {
+		t.Fatal(got)
+	}
+	a.ModelMS = 55000
+	rows = append(rows, a)
+	if got := historyRate(rows, 150); got != 75 {
+		t.Fatal(got)
+	}
+	if got := historyRate(rows[5:], 100); got != 100 {
+		t.Fatal("not enough samples", got)
+	}
+}
+
+func TestAttemptReport(t *testing.T) {
+	a := queue.ReviewAttempt{Repo: "o/r", Number: 1, Outcome: "changes_requested"}
+	out := &domain.Output{Comments: []domain.Comment{{Path: "x", RootCause: "Index offset"}, {Path: "x", RootCause: "index  offset"}}, PriorFindings: []domain.PriorFindingStatus{{Status: "fixed"}, {Status: "unclear"}}}
+	reviewEvidence(&a, out, 1)
+	if len(a.Causes) != 1 || a.Fresh != 1 || a.Rechecked != 1 {
+		t.Fatal(a)
+	}
+	b := a
+	b.Number = 2
+	report := summarizeAttempts([]queue.ReviewAttempt{a, b, {Outcome: "timeout"}, {Outcome: "partial"}, a})
+	if report.Verdicts != 3 || report.RepeatedCauses != 1 || report.DistinctCauses != 2 || report.FirstObservedRound != 2 || report.Fixed != 3 || report.Unclear != 3 || report.Timeouts != 1 || report.Partials != 1 {
+		t.Fatal(report)
+	}
+}
+
+func TestSizeGateUsesPressureHistory(t *testing.T) {
+	u := testWebhookUsecase(&config.Config{PRSizeGate: true, PRLinesPerMinute: 100, PRReviewBudgetMinutes: 10})
+	for _, result := range []string{"timeout", "timeout", "approved", "approved", "approved"} {
+		if err := u.q.Journal().Record(t.Context(), queue.ReviewAttempt{Repo: "a/r", Outcome: result, Effort: 900, ModelMS: 600000}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, repo := range []string{"r", "other"} {
+		j := domain.Review{Owner: "a", Repo: repo}
+		u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, nil, sizeStats{additions: 900, changedFiles: 1})
+		if j.IsSplit() != (repo == "r") {
+			t.Fatalf("unexpected routing %+v", j)
+		}
+	}
+}

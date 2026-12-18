@@ -284,13 +284,14 @@ func TestCrushFailureStatusTimeout(t *testing.T) {
 		ReviewTimeout:         30 * time.Minute,
 		CrushAttemptTimeout:   10 * time.Minute,
 		CrushMaxRetries:       3,
+		BotHandle:             "reviewbot",
 		PRReviewBudgetMinutes: 15,
 	}}
 	j := &domain.Review{}
 
 	jobTimeoutErr := &crushRunError{cause: context.DeadlineExceeded, reason: "job timeout"}
 	status := r.crushFailureStatus(j, "Review", jobTimeoutErr, 2)
-	for _, want := range []string{"Review timed out", "30m processing budget", "attempt 2 of 4", "Nothing was posted", "stopped instead of consuming more tokens"} {
+	for _, want := range []string{"Review timed out", "30m processing budget", "attempt 2 of 4", "Nothing was posted", "stopped instead of consuming more tokens", "@reviewbot /split"} {
 		if !strings.Contains(status, want) {
 			t.Fatalf("job-timeout status missing %q: %s", want, status)
 		}
@@ -298,7 +299,7 @@ func TestCrushFailureStatusTimeout(t *testing.T) {
 
 	attemptTimeoutErr := &crushRunError{cause: context.DeadlineExceeded, reason: "attempt timeout"}
 	status = r.crushFailureStatus(j, "Review", attemptTimeoutErr, 4)
-	for _, want := range []string{"10m per-attempt timeout", "attempt 4 of 4", "Nothing was posted"} {
+	for _, want := range []string{"10m per-attempt timeout", "attempt 4 of 4", "Nothing was posted", "@reviewbot /split"} {
 		if !strings.Contains(status, want) {
 			t.Fatalf("attempt-timeout status missing %q: %s", want, status)
 		}

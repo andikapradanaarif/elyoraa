@@ -171,7 +171,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			}
 			slog.Info("skipping job: repo not registered",
 				"job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
-			return attempts, nil
+			return attempts, queue.ErrJobCancelled
 		}
 		r.updatePending(ctx, &j, "Review failed: could not fetch repository.")
 		r.markFailed(ctx, j, "cache fetch")
@@ -201,8 +201,17 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if prInfo.IsDraft || prInfo.Closed || prInfo.Merged {
 		r.updatePending(ctx, &j, "Review skipped: PR is draft or closed.")
 		r.markStatus(ctx, j, "cancelled")
-		return attempts, nil
+		return attempts, queue.ErrJobCancelled
 	}
+
+	// A queued job may have been retargeted without changing its head.
+	// Never create issues for an acceptance on a different comparison.
+	if j.SplitCreate && j.BaseSHA != prInfo.BaseSHA {
+		r.updatePending(ctx, &j, "The PR base changed. Request a new split proposal before accepting.")
+		r.markStatus(ctx, j, "cancelled")
+		return attempts, queue.ErrJobCancelled
+	}
+	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 
 	// Record the refined (generated-excluded) line count on the job record so
 	// rate calibration isn't fed by webhook counters that include generated
@@ -226,8 +235,13 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 
 	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
+	slog.Info("review sizing", "job", j.JobKey, "delivery", j.DeliveryID,
+		"type", j.Type, "origin", j.Origin, "changed_files", prInfo.ChangedFiles,
+		"listed_files", len(prInfo.Files), "truncated", size.Truncated,
+		"effort", size.Effort, "rate", j.SizeRate, "estimated_minutes", size.EstMinutes,
+		"budget_minutes", jobBudget(r.cfg, j), "job_timeout", r.jobTimeout(&j))
 	if r.tracker != nil && !size.Truncated {
-		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{RefinedLines: size.Additions + size.Deletions, ReviewEffort: size.Effort})
+		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, RefinedLines: size.Additions + size.Deletions, ReviewEffort: size.Effort})
 	}
 
 	// Gate jobs run their triage pass now: the agent judges review-vs-split
@@ -236,20 +250,15 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if j.IsGate() {
 		verdict, err := r.triageGate(ctx, &j, worktree, prInfo, size)
 		if err != nil {
-			r.updatePending(context.Background(), &j, "Sizing cancelled: superseded.")
 			r.markStatus(ctx, j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
 		if verdict == "split" {
-			j.Type = "split"
-			r.d.UpdateJob(j.JobKey, func(sj *domain.Review) { sj.Type = "split" })
-			r.annotatePhase(ctx, j.JobKey, "split")
+			r.transition(ctx, &j, "split")
 			r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
 			return r.processOversize(ctx, &j, worktree, prInfo, size)
 		}
-		j.Type = "review"
-		r.d.UpdateJob(j.JobKey, func(sj *domain.Review) { sj.Type = "review" })
-		r.annotatePhase(ctx, j.JobKey, "review")
+		r.transition(ctx, &j, "review")
 		r.updatePending(ctx, &j, "Review in progress…")
 	}
 
@@ -261,15 +270,29 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 		slog.Info("split job demoted to review: refined estimate under budget",
 			"job", j.JobKey, "files", size.Files, "est_minutes", size.EstMinutes)
-		j.Type = "review"
-		r.d.UpdateJob(j.JobKey, func(sj *domain.Review) { sj.Type = "review" })
-		r.annotatePhase(ctx, j.JobKey, "review")
+		r.transition(ctx, &j, "review")
 		r.updatePending(ctx, &j, "Review in progress…")
 	}
 
-	// Use the metadata from the same fetch as the patch, even for queued re-reviews.
-	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
+	observation := queue.ReviewAttempt{
+		ChangedLines: size.Additions + size.Deletions, Truncated: size.Truncated,
+		Repo: j.Owner + "/" + j.Repo, Number: j.PRNumber, Head: j.HeadSHA, Base: j.BaseSHA,
+		Delivery: j.DeliveryID, Started: start, Outcome: "failed", Effort: size.Effort,
+		Rate: j.SizeRate, BudgetMinutes: jobBudget(r.cfg, j), Files: max(len(prInfo.Files), prInfo.ChangedFiles),
+	}
+	if !j.EnqueuedAt.IsZero() {
+		observation.QueueMS = max(0, start.Sub(j.EnqueuedAt).Milliseconds())
+	}
+	defer func() { r.recordAttempt(observation, err) }()
+	// Overrides can bypass estimates, but fullCoverage always rejects a
+	// truncated manifest. Offer a split before spending any review tokens.
+	if body := r.incompleteManifestBody(prInfo); body != "" {
+		observation.Outcome = "incomplete_manifest"
+		return attempts, r.postIncomplete(ctx, j, body+r.stackHint(ctx, worktree, &j, prInfo), "incomplete file list")
+	}
+
 	progress := newReviewProgress(prInfo)
+	progress.observation = &observation
 	prompt, err := r.renderPrompt(&j, prInfo, progress)
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not render prompt.")
@@ -278,9 +301,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 
 	// Keep the job context alive for publishing even if Crush exhausts its time.
-	deadline, _ := ctx.Deadline()
-	reserve := min(time.Until(deadline)/10, time.Minute)
-	modelCtx, stopModel := context.WithDeadline(ctx, deadline.Add(-reserve))
+	modelCtx, stopModel := modelDeadline(ctx)
 	defer stopModel()
 	// Only read GitHub in the background. No repository or model session
 	// is shared, and the buffered send cannot block on an early return.
@@ -293,19 +314,32 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", freshStart.Sub(start).Milliseconds(), "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			r.updatePending(context.Background(), &j, "Review cancelled: a newer push replaced this one.")
 			r.markStatus(ctx, j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		if saved := progress.snapshot(); saved != nil {
-			return attempts, r.postPartial(ctx, j, prInfo, saved, "The run stopped after saving progress.")
+		if reason := crushErrorReason(err); reason == "job timeout" || reason == "attempt timeout" {
+			observation.Outcome = "timeout"
 		}
-		r.updatePending(ctx, &j, r.crushFailureStatus(&j, "Review", err, attempts))
+		if saved := progress.snapshot(); saved != nil {
+			observation.Reviewed = countReviewed(prInfo, saved)
+			return attempts, r.postPartial(ctx, j, worktree, prInfo, saved, "Progress was saved before the run stopped because "+humanCrushReason(crushErrorReason(err))+".")
+		}
+		message := r.crushFailureStatus(&j, "Review", err, attempts)
+		if reason := crushErrorReason(err); reason == "job timeout" || reason == "attempt timeout" {
+			message += r.stackHint(ctx, worktree, &j, prInfo)
+		}
+		if writeErr := r.publishResult(ctx, j, message); writeErr != nil {
+			if errors.Is(writeErr, queue.ErrJobCancelled) {
+				return attempts, writeErr
+			}
+			r.markFailed(ctx, j, "post review failure")
+			return attempts, fmt.Errorf("post review failure: %w", writeErr)
+		}
 		r.markFailed(ctx, j, crushFailureMark("run crush", err))
 		return attempts, fmt.Errorf("run crush: %w", err)
 	}
 	if r.tracker != nil && lastDur > 0 {
-		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{AttemptSeconds: int64(lastDur.Seconds())})
+		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, AttemptSeconds: int64(lastDur.Seconds())})
 	}
 
 	review, err := parseReviewOutput(out)
@@ -320,21 +354,26 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Second pass: reconcile previous-review findings against the fresh
 	// review. Merges still-present findings the fresh review missed and
 	// records each prior finding's status.
+	observation.Outcome = "invalid_output"
 	review.PriorFindings = nil
 	if reason := checkSavedFindings(review, progress.snapshot()); reason != "" {
-		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
+		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
 	}
-	if missing := progress.unseen(review); missing > 0 {
-		return attempts, r.postPartial(ctx, j, prInfo, review, fmt.Sprintf("Missing diff evidence for %d file(s). See remaining paths below.", missing))
+	missing := progress.unseen(review)
+	observation.Reviewed = countReviewed(prInfo, review)
+	if missing > 0 {
+		observation.Outcome = "missing_evidence"
+		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, fmt.Sprintf("Missing diff evidence for %d file(s). See remaining paths below.", missing))
 	}
 	if !fullCoverage(prInfo, review) {
-		return attempts, r.postPartial(ctx, j, prInfo, review, "The review ended before all checks could be confirmed.")
+		observation.Outcome = "partial"
+		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, "The review ended before all checks could be confirmed.")
 	}
 	if ctx.Err() == context.Canceled {
 		return attempts, queue.ErrJobCancelled
 	}
 	if reason := checkFindings(prInfo, review); reason != "" {
-		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
+		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
 	}
 	freshCount := len(review.Comments)
 	priorCtx, stopPrior := context.WithTimeout(modelCtx, min(3*time.Minute, r.jobTimeout(&j)/5))
@@ -348,15 +387,18 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	delta := prepareRecheck(priorCtx, worktree, &j, prInfo, prevReview, r.cfg.MaxPatchBytes)
 	plan := r.reconcileFindings(priorCtx, &j, worktree, prevReview, review, delta)
 	stopPrior()
+	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
 	slog.Info("review reconciliation finished", "job", j.JobKey, "elapsed_ms", time.Since(recheckStart).Milliseconds(), "delta_bytes", len(delta), "findings", len(review.PriorFindings))
 	if ctx.Err() == context.Canceled {
 		return attempts, queue.ErrJobCancelled
 	}
 
 	if reason := finishRecheck(prInfo, review, freshCount); reason != "" {
-		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
+		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
 	}
 	// Group only validated findings. History can suggest tests, never a verdict.
+	reviewEvidence(&observation, review, freshCount)
+	observation.Outcome = "publication_failed"
 	review.Comments = groupFindings(review.Comments)
 	advice := stabilizationAdvice(prevReview, j.HeadSHA, review.Comments, plan)
 	// Map comments to lines. Drop unmappable comments into the summary.
@@ -433,21 +475,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		state = "REQUEST_CHANGES"
 	}
 
-	// A push does not enqueue a new job. Re-read metadata before publishing
-	// so a long run cannot approve a newer head or a changed PR boundary.
-	current, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
-	if err != nil {
-		r.updatePending(ctx, &j, "Review stopped: could not verify the current PR revision. Re-mention me to retry.")
-		r.markFailed(ctx, j, "verify PR revision")
-		return attempts, fmt.Errorf("verify PR revision: %w", err)
-	}
-	if !sameReviewTarget(prInfo, current) {
-		r.updatePending(ctx, &j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
-		r.markStatus(ctx, j, "cancelled")
-		return attempts, queue.ErrJobCancelled
-	}
-	if ctx.Err() != nil {
-		return attempts, queue.ErrJobCancelled
+	if err := r.verifyTarget(ctx, &j, prInfo); err != nil {
+		return attempts, err
 	}
 
 	if err := r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state); err != nil {
@@ -456,15 +485,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if j.IsBot() && state == "APPROVE" {
 			slog.Info("cannot approve own PR, posting comment instead", "author", j.Author)
 			commentBody := "✅ **Review complete — no issues found.**\n\n" + summary
-			if j.PendingCommentID != 0 {
-				editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-				_ = r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, commentBody)
-				cancel()
-			} else {
-				postCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-				_, _ = r.gh.PostPendingComment(postCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, commentBody)
-				cancel()
+			if err := r.publishResult(ctx, j, commentBody); err != nil {
+				r.markFailed(ctx, j, "post review fallback")
+				return attempts, fmt.Errorf("post review fallback: %w", err)
 			}
+			observation.Outcome = "approved"
 			r.markStatus(ctx, j, "completed")
 			return attempts, nil
 		}
@@ -477,8 +502,39 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		_ = r.gh.DeleteComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
 	}
 
+	observation.Outcome = "approved"
+	if len(review.Comments) > 0 {
+		observation.Outcome = "changes_requested"
+	}
 	r.markStatus(ctx, j, "completed")
 	return attempts, nil
+}
+
+// A push or retarget need not enqueue a new job. Check before publishing
+// model output, including partial results and split proposals.
+func (r *ReviewUsecase) verifyTarget(ctx context.Context, j *domain.Review, prInfo *github.PRInfo) error {
+	if ctx.Err() != nil {
+		return queue.ErrJobCancelled
+	}
+	current, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
+	if ctx.Err() == context.Canceled {
+		return queue.ErrJobCancelled
+	}
+	if err != nil {
+		r.updatePending(ctx, j, "Review stopped: could not verify the current PR revision. Re-mention me to retry.")
+		r.markFailed(ctx, *j, "verify PR revision")
+		return fmt.Errorf("verify PR revision: %w", err)
+	}
+	if !sameReviewTarget(prInfo, current) {
+		r.updatePending(ctx, j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
+		r.markStatus(ctx, *j, "cancelled")
+		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return queue.ErrJobCancelled
+	}
+
+	return nil
 }
 
 func (r *ReviewUsecase) markFailed(ctx context.Context, j domain.Review, msg string) {
@@ -575,33 +631,20 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 		response = "No output from analysis."
 	}
 
-	// A superseded run must not create issues — a newer job owns the slot.
+	var createErr error
 	if ctx.Err() == nil && len(actions.CreateIssues) > 0 {
-		if !mayCreateIssues(j.TriggerAssociation) {
-			response += "\n\n_Issue creation skipped — only repository collaborators can create issues._"
-		} else if created := r.createIssues(ctx, j, actions.CreateIssues); len(created) > 0 {
-			var sb strings.Builder
-			sb.WriteString(response)
-			sb.WriteString("\n\n**Created issues:**\n")
-			for _, ci := range created {
-				sb.WriteString(fmt.Sprintf("- %s — %s\n", ci.URL, ci.Title))
-			}
-			response = sb.String()
-		}
+		var note string
+		note, createErr = r.createIssues(ctx, j, actions.CreateIssues)
+		response += note
 	}
-
-	// The analysis is a final answer, not a transient status — post it
-	// without the in-progress marker so later runs see it in the thread.
-	if j.PendingCommentID != 0 {
-		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-		_ = r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, response)
-		cancel()
-	} else {
-		postCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-		_, _ = r.gh.PostPendingComment(postCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, response)
-		cancel()
+	if err := r.publishResult(ctx, *j, response); err != nil {
+		r.markFailed(ctx, *j, "publish issue analysis")
+		return attempts, err
 	}
-
+	if createErr != nil {
+		r.markFailed(ctx, *j, "create issues")
+		return attempts, createErr
+	}
 	r.markStatus(ctx, *j, "completed")
 	return attempts, nil
 }
@@ -664,65 +707,28 @@ func parseIssueActions(out string) (issueActions, string) {
 	return acts, cleaned
 }
 
-// createIssues creates GitHub issues for an accepted breakdown proposal,
-// resolving suggested labels against the repo's label set. Final gate: the
-// trigger's author_association must be collaborator-level — every caller's
-// own check could miss a path, and on a public repo an unauthorized
-// "create the issues" must fail here if nowhere else.
-func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, props []domain.ProposedIssue) []github.CreatedIssue {
-	if !mayCreateIssues(j.TriggerAssociation) {
-		slog.Warn("issue creation blocked: trigger lacks collaborator association",
-			"job", j.JobKey, "association", j.TriggerAssociation)
-		return nil
-	}
-	if len(props) > maxCreatedIssues {
-		props = props[:maxCreatedIssues]
-	}
-
-	var suggested []string
-	for _, p := range props {
-		suggested = append(suggested, p.Labels...)
-	}
-	resolved := r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
-
-	// A hidden marker ties each created issue back to its source — future
-	// dedup ("did we already file this?") can search for it instead of
-	// trusting prompt text.
-	srcMarker := fmt.Sprintf("<!-- elyoraa:src=%s/%s#%d job=%s -->", j.Owner, j.Repo, j.PRNumber, j.JobKey)
-
-	var created []github.CreatedIssue
-	for _, p := range props {
-		title := strings.TrimSpace(p.Title)
-		if title == "" {
-			continue
+// Keep routing, retry and calibration consistent without rewriting the
+// replacement job if a newer mention superseded this one during triage.
+func (r *ReviewUsecase) transition(ctx context.Context, j *domain.Review, typ string) {
+	j.Type = typ
+	r.d.UpdateJob(j.JobKey, func(slot *domain.Review) {
+		if slot.DeliveryID == j.DeliveryID {
+			slot.Type = typ
 		}
-		var labels []string
-		if botTag, ok := resolved[strings.ToLower(r.cfg.BotHandle)]; ok {
-			labels = append(labels, botTag)
-		}
-		for _, l := range p.Labels {
-			if actual, ok := resolved[strings.ToLower(strings.TrimSpace(l))]; ok {
-				labels = append(labels, actual)
-			}
-		}
-
-		ci, err := r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, title, p.Body+"\n\n"+srcMarker, labels)
-		if err != nil {
-			slog.Warn("failed to create issue", "job", j.JobKey, "title", title, "error", err)
-			continue
-		}
-		slog.Info("created issue", "job", j.JobKey, "issue", ci.Number, "title", ci.Title)
-		created = append(created, *ci)
+	})
+	if r.tracker != nil {
+		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, Type: typ})
 	}
-	return created
 }
 
-// annotatePhase records a job's current phase on its tracker record — a gate
-// that triaged to "review" must read as a review for audit and calibration.
-func (r *ReviewUsecase) annotatePhase(ctx context.Context, key, typ string) {
-	if r.tracker != nil {
-		r.tracker.Annotate(ctx, key, queue.JobAnnotation{Type: typ})
+// Leave time for the final revision check and GitHub writes.
+func modelDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
 	}
+	reserve := min(time.Until(deadline)/10, time.Minute)
+	return context.WithDeadline(ctx, deadline.Add(-reserve))
 }
 
 // processOversize handles a PR that exceeds the review-time budget. Instead
@@ -750,14 +756,27 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		return attempts, fmt.Errorf("render split prompt: %w", err)
 	}
 
-	out, attempts, _, err := r.runCrush(ctx, j, worktree, prompt, validateSplitOutput)
+	modelCtx, stopModel := modelDeadline(ctx)
+	defer stopModel()
+	out, attempts, _, err := r.runCrush(modelCtx, j, worktree, prompt, func(out string) error {
+		if !j.SplitCreate {
+			_, out = parseIssueActions(out)
+		}
+		return validateSplitOutput(out)
+	})
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			r.updatePending(context.Background(), j, "Review cancelled: a newer push replaced this one.")
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		r.updatePending(ctx, j, r.crushFailureStatus(j, "Split analysis", err, attempts))
+		message := r.crushFailureStatus(j, "Split analysis", err, attempts)
+		if !j.SplitCreate {
+			message += r.stackHint(ctx, worktree, j, prInfo)
+		}
+		if writeErr := r.publishResult(ctx, *j, message); writeErr != nil {
+			r.markFailed(ctx, *j, "post split failure")
+			return attempts, fmt.Errorf("post split failure: %w", writeErr)
+		}
 		r.markFailed(ctx, *j, crushFailureMark("run crush split", err))
 		return attempts, fmt.Errorf("run crush split: %w", err)
 	}
@@ -768,38 +787,29 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		response = "No output from analysis."
 	}
 
-	// A superseded run must not create issues — a newer job owns the slot.
-	if ctx.Err() == nil && len(actions.CreateIssues) > 0 {
-		if !mayCreateIssues(j.TriggerAssociation) {
-			response += "\n\n_Issue creation skipped — only repository collaborators can create issues._"
-		} else if created := r.createIssues(ctx, j, actions.CreateIssues); len(created) > 0 {
-			var sb strings.Builder
-			sb.WriteString(response)
-			sb.WriteString("\n\n**Created issues:**\n")
-			for _, ci := range created {
-				sb.WriteString(fmt.Sprintf("- %s — %s\n", ci.URL, ci.Title))
-			}
-			response = sb.String()
-		}
-	}
-
 	if !j.SplitCreate {
-		response = r.formatSplitProposal(j, prInfo, size, response)
+		response = r.formatSplitProposal(j, prInfo, size, response+r.stackHint(ctx, worktree, j, prInfo))
 	}
-
-	// The proposal is a final answer, not a transient status — post it
-	// without the in-progress marker so later analysis can see it in the
-	// conversation thread.
-	if j.PendingCommentID != 0 {
-		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-		_ = r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, response)
-		cancel()
-	} else {
-		postCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-		_, _ = r.gh.PostPendingComment(postCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, response)
-		cancel()
+	if err := r.verifyTarget(ctx, j, prInfo); err != nil {
+		return attempts, err
 	}
-
+	var createErr error
+	if j.SplitCreate && ctx.Err() == nil {
+		var note string
+		note, createErr = r.createIssues(ctx, j, actions.CreateIssues)
+		response += note
+	}
+	if err := r.publishResult(ctx, *j, response); err != nil {
+		if errors.Is(err, queue.ErrJobCancelled) {
+			return attempts, err
+		}
+		r.markFailed(ctx, *j, "post split result")
+		return attempts, fmt.Errorf("post split result: %w", err)
+	}
+	if createErr != nil {
+		r.markFailed(ctx, *j, "create issues")
+		return attempts, createErr
+	}
 	r.markStatus(ctx, *j, "split_suggested")
 	return attempts, nil
 }
@@ -810,7 +820,7 @@ func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo,
 	budget := jobBudget(r.cfg, *j)
 	limit := r.cfg.MaxChangedFiles
 	reason := "Here is a proposed split for this PR."
-	guidance := fmt.Sprintf("Reply `@%s create the issues` to file this breakdown as GitHub issues.", r.cfg.BotHandle)
+	guidance := fmt.Sprintf("A collaborator can reply `@%s /accept` to create the proposed issues.", r.cfg.BotHandle)
 	switch {
 	case size.Truncated && limit > 0 && pr.ChangedFiles > limit:
 		reason = fmt.Sprintf("Full review skipped because this PR changes %d files and the configured limit is %d. Binary assets count toward this limit.", pr.ChangedFiles, limit)
@@ -869,7 +879,7 @@ func (r *ReviewUsecase) markStatus(ctx context.Context, j domain.Review, status 
 }
 
 func (r *ReviewUsecase) updatePending(ctx context.Context, j *domain.Review, body string) {
-	if j.PendingCommentID == 0 {
+	if j.PendingCommentID == 0 || ctx.Err() == context.Canceled {
 		return
 	}
 	body = body + "\n\n" + inProgressMarker
@@ -1068,6 +1078,12 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 			}
 		}
 		cancel()
+		if progress != nil && progress.observation != nil {
+			a := progress.observation
+			a.Tries = attempt
+			a.ModelMS = time.Since(attemptStart).Milliseconds()
+			a.ModelTriesMS = append(a.ModelTriesMS, a.ModelMS)
+		}
 
 		if runErr == nil {
 			return out, attempt, time.Since(attemptStart), nil
@@ -1207,16 +1223,20 @@ func (r *ReviewUsecase) crushFailureStatus(j *domain.Review, action string, err 
 	progress := fmt.Sprintf("attempt %d of %d", attempts, maxAttempts)
 	reason := crushErrorReason(err)
 
+	next := "Re-mention me to retry or increase the server timeout."
+	if j.IsReview() {
+		next = r.splitSuggestion()
+	}
 	switch reason {
 	case "job timeout":
 		return fmt.Sprintf(
-			"%s timed out: the model ran out of time within the %s processing budget during %s before a usable result was produced. Nothing was posted; the run was stopped instead of consuming more tokens. Re-mention me to retry — if this repeats, split the work or increase the server timeout.",
-			action, formatBudget(r.jobTimeout(j)), progress,
+			"%s timed out: the model ran out of time within the %s processing budget during %s before a usable result was produced. Nothing was posted; the run was stopped instead of consuming more tokens. %s",
+			action, formatBudget(r.jobTimeout(j)), progress, next,
 		)
 	case "attempt timeout":
 		return fmt.Sprintf(
-			"%s failed: the model hit the %s per-attempt timeout during %s before producing a usable result. Nothing was posted. Re-mention me to retry — if this repeats, split the work or increase the server attempt timeout.",
-			action, formatBudget(r.attemptTimeout(j)), progress,
+			"%s failed: the model hit the %s per-attempt timeout during %s before producing a usable result. Nothing was posted. %s",
+			action, formatBudget(r.attemptTimeout(j)), progress, next,
 		)
 	case "malformed output":
 		return fmt.Sprintf(

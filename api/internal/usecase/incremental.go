@@ -15,7 +15,7 @@ import (
 func sameReviewTarget(before, now *github.PRInfo) bool {
 	return now != nil && !now.IsDraft && !now.Merged && !now.Closed &&
 		now.HeadSHA != "" && now.HeadSHA == before.HeadSHA &&
-		now.BaseSHA != "" && now.BaseSHA == before.BaseSHA &&
+		now.BaseSHA != "" && now.BaseSHA == before.BaseSHA && now.BaseRef == before.BaseRef &&
 		now.Title == before.Title && now.Body == before.Body
 }
 

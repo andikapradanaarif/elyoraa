@@ -87,7 +87,15 @@ classification. Set `SIZE_GATE_MODE=agent` to let a separate Crush pass
 inspect borderline changes above budget through three times the budget.
 Truncated file lists and larger estimates go straight to a split proposal.
 **A split proposal itself uses Crush.** An explicit `/review` bypasses the
-size decision. The job timeout and verdict checks still apply.
+effort estimate. If a review request (including a re-review) reaches the
+worker with a truncated file list, Elyoraa stops before starting the review
+model, explains the file limit and offers `@elyoraa /split`. A complete list
+at exactly the limit is allowed. Partial reviews and review timeouts also
+offer the split command. For stacked PRs, Elyoraa can suggest an open
+parent PR and show the smaller file count. It leaves the actual base alone.
+Only a completed split proposal for the current head and base can be
+accepted. See the [system design review](docs/plan/REVIEW_SYSTEM_AUDIT.md)
+for failure handling, verification and remaining risks.
 
 ### 1. Find new defects independently
 
@@ -204,8 +212,8 @@ A failed metadata check fails the job. Reviews target the exact reviewed SHA.
 
 A complete review requires a full file manifest, all listed paths, all six
 checks, a summary and the high-impact check. Coverage is self-reported.
-Partial jobs remain failed and retryable. They stay out of speed calibration
-and do not replace the last formal review. Re-mention the bot for a fresh
+Partial jobs remain failed and retryable. They do not replace the last formal
+review. Repeated time pressure can lower the estimated review rate. Re-mention the bot for a fresh
 run or split the PR if the same review repeatedly runs out of time.
 
 `PR_REVIEW_BUDGET_MINUTES` estimates whether the PR fits a review.
@@ -309,7 +317,7 @@ Layered Go layout: `handler > usecase > repository`. See
   (`request_review`, `create_issues`, …) are validated server-side against
   the trigger's PR-author/COLLABORATOR association — the prompt can't
   escalate privileges.
-- **Ops endpoints are gated.** `GET /jobs*`, `POST /jobs/retry/{key}`, and
+- **Ops endpoints are gated.** `GET /review-attempts`, `GET /jobs*`, `POST /jobs/retry/{key}`, and
   `/metrics` require `Authorization: Bearer $ADMIN_TOKEN` (404 when unset).
   Webhook bodies are size-capped; everything written back to GitHub passes
   secret redaction.
@@ -392,7 +400,7 @@ list. Highlights:
 | `MENTION_ROUTER` / `SIZE_GATE_MODE` | `keywords` / `deterministic` | `agent` variants use LLM routing/triage |
 | `REVIEW_TIMEOUT` | `30m` | Whole-job budget (keep ≥ `PR_REVIEW_BUDGET_MINUTES`) |
 | `PR_REVIEW_BUDGET_MINUTES` / `PR_LINES_PER_MINUTE` | `15` / `100` | Size-gate budget and fallback rate |
-| `ADMIN_TOKEN` | unset | Required for `/jobs*` and `/metrics` |
+| `ADMIN_TOKEN` | unset | Required for `/review-attempts`, `/jobs*` and `/metrics` |
 | `ELYORAA_PAUSED` | `false` | Acknowledge-and-drop kill switch for all events |
 
 ## Operations
@@ -401,7 +409,11 @@ list. Highlights:
 - `GET /health` — liveness (stays up while paused).
 - `GET /jobs`, `GET /jobs/{key}`, `POST /jobs/retry/{key}` — job tracking
   and re-enqueue (admin-gated).
+- `GET /review-attempts?repo=owner/repo&pr=280` — admin-only review
+  history and quality counts. See [attempts and replay](docs/plan/REVIEW_SYSTEM_AUDIT.md#review-history-and-scoring)
+  for human scoring, retention and issue creation safeguards.
 - `GET /metrics` — Prometheus-style counters, including
+  `elyoraa_review_attempts_total{outcome}` and
   `elyoraa_reactions_total` for +1/-1 reactions on bot comments.
 
 Jobs are deduplicated by key, retried with backoff on transient Crush

@@ -852,3 +852,26 @@ func parseHunkNewStart(header string) (int, error) {
 	}
 	return 0, fmt.Errorf("no new hunk start")
 }
+
+// FindMarkedIssue resolves an uncertain write without issuing another POST.
+// GitHub's issue list also returns PRs. Only trust our own bot's issues.
+func (c *Client) FindMarkedIssue(ctx context.Context, installationID int64, owner, repo, handle, marker string) (string, error) {
+	client := c.installationClient(ctx, installationID)
+	for page := 1; page <= 5; page++ {
+		items, resp, err := client.Issues.ListByRepo(ctx, owner, repo, &go_github.IssueListByRepoOptions{
+			State: "all", Creator: handle + "[bot]", Sort: "created", Direction: "desc", ListOptions: go_github.ListOptions{PerPage: 100, Page: page},
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, item := range items {
+			if !item.IsPullRequest() && strings.EqualFold(item.GetUser().GetLogin(), handle+"[bot]") && strings.HasSuffix(strings.TrimSpace(item.GetBody()), marker) {
+				return item.GetHTMLURL(), nil
+			}
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+	}
+	return "", nil
+}

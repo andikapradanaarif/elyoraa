@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 	"github.com/andikapradanaarif/elyoraa/internal/usecase"
@@ -85,4 +86,23 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (h *Handler) ReviewAttempts(w http.ResponseWriter, r *http.Request) {
+	repo := r.URL.Query().Get("repo")
+	number := 0
+	if raw := r.URL.Query().Get("pr"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || repo == "" {
+			http.Error(w, "provide repo and a positive pr number", http.StatusBadRequest)
+			return
+		}
+		number = n
+	}
+	report, err := h.uc.ReviewAttempts(r.Context(), repo, number)
+	if err != nil {
+		http.Error(w, "attempt history unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }

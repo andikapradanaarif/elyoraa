@@ -174,3 +174,8 @@ func (r *Registry) Handler(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 }
+
+// IncReviewOutcome uses only server-defined outcome labels.
+func (r *Registry) IncReviewOutcome(outcome string) {
+	r.incLabeled("elyoraa_review_attempts_total", "outcome", outcome)
+}

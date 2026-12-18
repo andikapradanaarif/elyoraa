@@ -440,3 +440,31 @@ func TestSplitProposalReason(t *testing.T) {
 		t.Fatal(body)
 	}
 }
+
+func TestReviewOverrideRequiresCompleteManifest(t *testing.T) {
+	cfg := &config.Config{PRSizeGate: true, PRReviewBudgetMinutes: 40, PRLinesPerMinute: 100, MaxChangedFiles: 50, BotHandle: "reviewbot"}
+	u := testWebhookUsecase(cfg)
+	r := ReviewUsecase{cfg: cfg}
+	for _, trigger := range []string{"@reviewbot /review", "@reviewbot please re-review"} {
+		j := domain.Review{TriggerComment: trigger}
+		pr := &github.PRInfo{ChangedFiles: 59, FilesTruncated: true}
+		u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, pr, sizeStats{})
+		if !j.IsReview() {
+			t.Fatalf("expected explicit review for %s", trigger)
+		}
+		body := r.incompleteManifestBody(pr)
+		for _, want := range []string{"no verdict", "59 files", "limit is 50", "@reviewbot /split", "parent branch"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("missing %s in %s", want, body)
+			}
+		}
+		pr.ChangedFiles = 50
+		if got := r.incompleteManifestBody(pr); !strings.Contains(got, "incomplete") || strings.Contains(got, "MAX_CHANGED_FILES") {
+			t.Fatal(got)
+		}
+		pr.FilesTruncated = false
+		if got := r.incompleteManifestBody(pr); got != "" {
+			t.Fatal(got)
+		}
+	}
+}

@@ -36,6 +36,7 @@ type Queue struct {
 	processor Processor
 	metrics   *metrics.Registry
 	tracker   JobTracker
+	journal   *Journal
 	stopping  atomic.Bool
 	wg        sync.WaitGroup
 }
@@ -53,6 +54,7 @@ func NewWithBackend(workers int, p Processor, m *metrics.Registry, b Backend) *Q
 		processor: p,
 		metrics:   m,
 		tracker:   NewJobTracker(b),
+		journal:   NewJournal(b),
 	}
 }
 

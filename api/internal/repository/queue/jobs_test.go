@@ -193,3 +193,48 @@ func TestNewJobTrackerSelectsBolt(t *testing.T) {
 		t.Fatalf("NewJobTracker returned %T, want *BoltJobTracker", tr)
 	}
 }
+
+func testReplacementDelivery(t *testing.T, tr JobTracker) {
+	t.Helper()
+	ctx := t.Context()
+	old := testJob()
+	old.JobKey = "replacement"
+	tr.Enqueued(ctx, old)
+	tr.Started(ctx, old)
+	tr.Annotate(ctx, old.JobKey, JobAnnotation{DeliveryID: old.DeliveryID, AttemptSeconds: 60, RefinedLines: 300})
+	proposal := old
+	proposal.DeliveryID = "new"
+	proposal.Type = "split"
+	tr.Enqueued(ctx, proposal)
+	tr.Started(ctx, proposal)
+	tr.Annotate(ctx, old.JobKey, JobAnnotation{DeliveryID: old.DeliveryID, Type: "review", AttemptSeconds: 10})
+	tr.Completed(ctx, old, 1)
+	tr.Cancelled(ctx, old, 1)
+	tr.Failed(ctx, old, 1, errors.New("stale"))
+	rec, ok := tr.Get(ctx, proposal.JobKey)
+	if !ok || rec.Status != JobStatusProcessing || rec.Type != "split" || rec.Job.Type != "split" || rec.AttemptSeconds != 0 || rec.RefinedLines != 0 || rec.DeliveryID != "new" {
+		t.Fatalf("replacement overwritten: %+v", rec)
+	}
+	tr.Completed(ctx, proposal, 1)
+	rec, _ = tr.Get(ctx, proposal.JobKey)
+	if rec.Status != JobStatusCompleted {
+		t.Fatal("current delivery could not complete")
+	}
+}
+
+func TestReplacementDelivery(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testReplacementDelivery(t, NewMemoryJobTracker(10)) })
+	t.Run("bolt", func(t *testing.T) {
+		b, err := OpenBoltDB(filepath.Join(t.TempDir(), "jobs.db"), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		tr, err := NewBoltJobTracker(b.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testReplacementDelivery(t, tr)
+	})
+	t.Run("postgres", func(t *testing.T) { testReplacementDelivery(t, NewPostgresJobTracker(testPool(t), "test")) })
+}

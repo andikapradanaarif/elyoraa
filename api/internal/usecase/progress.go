@@ -17,14 +17,15 @@ import (
 
 // One fresh review only. Never feed checkpoints into another model session.
 type reviewProgress struct {
-	base, head string
-	patches    map[string]string // omitted PR patches, indexed by exact manifest path
-	offsets    map[string]int    // bytes served during this attempt, removed at EOF
-	mu         sync.Mutex
-	paths      map[string]bool
-	comments   []domain.Comment
-	deadline   time.Time
-	calls      int
+	observation *queue.ReviewAttempt // written by the runner only
+	base, head  string
+	patches     map[string]string // omitted PR patches, indexed by exact manifest path
+	offsets     map[string]int    // bytes served during this attempt, removed at EOF
+	mu          sync.Mutex
+	paths       map[string]bool
+	comments    []domain.Comment
+	deadline    time.Time
+	calls       int
 }
 
 func newReviewProgress(pr *github.PRInfo) *reviewProgress {
@@ -136,23 +137,55 @@ func fullCoverage(pr *github.PRInfo, review *domain.Output) bool {
 
 // Keep partial results outside the GitHub review history so they cannot
 // displace the last complete review or change its verdict.
-func (r *ReviewUsecase) postPartial(ctx context.Context, j domain.Review, pr *github.PRInfo, out *domain.Output, reason string) error {
+func (r *ReviewUsecase) postPartial(ctx context.Context, j domain.Review, worktree string, pr *github.PRInfo, out *domain.Output, reason string) error {
+	body := partialBody(pr, out, reason) + "\n\n" + r.splitSuggestion()
+	body += r.stackHint(ctx, worktree, &j, pr)
+	if err := r.verifyTarget(ctx, &j, pr); err != nil {
+		return err
+	}
+	return r.postIncomplete(ctx, j, body, "partial review posted. "+reason)
+}
+
+func (r *ReviewUsecase) splitSuggestion() string {
+	return fmt.Sprintf("Reply `@%s /split` for a proposed breakdown. For a stacked PR, check that the base is the intended parent branch before retrying.", r.cfg.BotHandle)
+}
+
+func (r *ReviewUsecase) incompleteManifestBody(pr *github.PRInfo) string {
+	if !pr.FilesTruncated {
+		return ""
+	}
+	reason := "GitHub returned an incomplete changed-file list."
+	if pr.ChangedFiles > r.cfg.MaxChangedFiles && r.cfg.MaxChangedFiles > 0 {
+		reason = fmt.Sprintf("This PR changes %d files. The server limit is %d. A full review requires a smaller diff or MAX_CHANGED_FILES of at least %d.", pr.ChangedFiles, r.cfg.MaxChangedFiles, pr.ChangedFiles)
+	}
+	return "**Review skipped — no verdict.** " + reason + "\n\n" + r.splitSuggestion()
+}
+
+func (r *ReviewUsecase) postIncomplete(ctx context.Context, j domain.Review, body, reason string) error {
+	err := r.publishResult(ctx, j, body)
+	if errors.Is(err, queue.ErrJobCancelled) {
+		return err
+	}
+	if err != nil {
+		r.markFailed(ctx, j, "post incomplete review")
+		return fmt.Errorf("post incomplete review: %w", err)
+	}
+	r.markFailed(ctx, j, reason)
+	return errors.New("no verdict: " + reason)
+}
+
+// A proposal becomes actionable only after GitHub acknowledges the write.
+func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body string) error {
 	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
 	}
-	body := partialBody(pr, out, reason)
-	var err error
+	writeCtx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
+	defer cancel()
 	if j.PendingCommentID != 0 {
-		err = r.gh.EditComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
-	} else {
-		_, err = r.gh.PostPendingComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, body)
+		return r.gh.EditComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
 	}
-	if err != nil {
-		r.markFailed(ctx, j, "post partial review")
-		return fmt.Errorf("post partial review: %w", err)
-	}
-	r.markFailed(ctx, j, "partial review posted")
-	return errors.New("partial review posted without verdict")
+	_, err := r.gh.PostPendingComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, body)
+	return err
 }
 
 func partialBody(pr *github.PRInfo, out *domain.Output, reason string) string {
@@ -185,6 +218,5 @@ func partialBody(pr *github.PRInfo, out *domain.Output, reason string) string {
 		}
 		fmt.Fprintf(&b, "\n\n- **%s** `%s:%d` — %s", c.Severity, c.Path, c.Line, c.Markdown())
 	}
-	b.WriteString("\n\nRe-mention me for a fresh review or split the PR into smaller changes.")
 	return b.String()
 }

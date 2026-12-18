@@ -36,6 +36,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/health", h.Health)
 	mux.HandleFunc(h.cfg.MetricsPath, h.requireAdmin(h.metrics.Handler))
 	mux.HandleFunc("GET /jobs", h.requireAdmin(h.ListJobs))
+	mux.HandleFunc("GET /review-attempts", h.requireAdmin(h.ReviewAttempts))
 	mux.HandleFunc("GET /jobs/{key...}", h.requireAdmin(h.GetJob))
 	mux.HandleFunc("POST /jobs/retry/{key...}", h.requireAdmin(h.RetryJob))
 }

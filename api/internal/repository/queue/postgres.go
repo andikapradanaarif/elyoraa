@@ -260,33 +260,37 @@ func marshalJob(j domain.Review) []byte {
 // upsert inserts a skeleton record when one doesn't exist (a queue row can
 // outlive its record if a replica died between Put and Enqueued), then
 // applies the lifecycle mutation.
-func (t *PostgresJobTracker) upsert(ctx context.Context, j domain.Review, set string, args ...any) {
+func (t *PostgresJobTracker) upsert(ctx context.Context, j domain.Review, enqueue bool, set string, args ...any) {
 	query := `
 		INSERT INTO job_records (job_key, delivery_id, job_type, owner, repo, pr_number,
 			status, job, enqueued_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, now(), now())
 		ON CONFLICT (job_key) DO UPDATE SET ` + set
+	if !enqueue {
+		query += ` WHERE EXCLUDED.delivery_id = '' OR COALESCE(job_records.delivery_id, '') IN ('', EXCLUDED.delivery_id)`
+	}
 	_, _ = t.pool.Exec(ctx, query,
 		append([]any{j.JobKey, j.DeliveryID, j.Type, j.Owner, j.Repo, j.PRNumber, marshalJob(j)}, args...)...)
 }
 
 func (t *PostgresJobTracker) Enqueued(ctx context.Context, j domain.Review) {
-	t.upsert(ctx, j, `delivery_id = EXCLUDED.delivery_id, job_type = EXCLUDED.job_type,
+	t.upsert(ctx, j, true, `delivery_id = EXCLUDED.delivery_id, job_type = EXCLUDED.job_type,
 		status = 'queued', error = NULL, attempts = 0, job = EXCLUDED.job,
+        refined_lines = NULL, attempt_seconds = NULL, actions = NULL,
 		enqueued_at = now(), started_at = NULL, finished_at = NULL, updated_at = now()`)
 }
 
 func (t *PostgresJobTracker) Started(ctx context.Context, j domain.Review) {
-	t.upsert(ctx, j, `status = '`+JobStatusProcessing+`', started_at = now(), instance = $8, updated_at = now()`, t.instance)
+	t.upsert(ctx, j, false, `status = '`+JobStatusProcessing+`', started_at = now(), instance = $8, updated_at = now()`, t.instance)
 }
 
 func (t *PostgresJobTracker) Completed(ctx context.Context, j domain.Review, attempts int) {
-	t.upsert(ctx, j, `status = '`+JobStatusCompleted+`', error = NULL, attempts = $8,
+	t.upsert(ctx, j, false, `status = '`+JobStatusCompleted+`', error = NULL, attempts = $8,
 		finished_at = now(), updated_at = now()`, attempts)
 }
 
 func (t *PostgresJobTracker) Cancelled(ctx context.Context, j domain.Review, attempts int) {
-	t.upsert(ctx, j, `status = '`+JobStatusCancelled+`', attempts = $8,
+	t.upsert(ctx, j, false, `status = '`+JobStatusCancelled+`', attempts = $8,
 		finished_at = now(), updated_at = now()`, attempts)
 }
 
@@ -295,29 +299,25 @@ func (t *PostgresJobTracker) Failed(ctx context.Context, j domain.Review, attemp
 	if err != nil {
 		msg = err.Error()
 	}
-	t.upsert(ctx, j, `status = '`+JobStatusFailed+`', error = $8, attempts = $9,
+	t.upsert(ctx, j, false, `status = '`+JobStatusFailed+`', error = $8, attempts = $9,
 		finished_at = now(), updated_at = now()`, msg, attempts)
 }
 
 func (t *PostgresJobTracker) Annotate(ctx context.Context, key string, a JobAnnotation) {
+	// One guarded update keeps the phase and stored retry payload together.
+	var actions []byte
 	if len(a.Actions) > 0 {
-		b, _ := json.Marshal(a.Actions)
-		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET actions = $2, updated_at = now() WHERE job_key = $1`, key, b)
+		actions, _ = json.Marshal(a.Actions)
 	}
-	if a.RefinedLines > 0 || a.ReviewEffort > 0 {
-		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET refined_lines = NULLIF($2::int,0),
- job = jsonb_set(job, '{ReviewEffort}', to_jsonb($3::int)), updated_at = now()
- WHERE job_key = $1`, key, a.RefinedLines, a.ReviewEffort)
-	}
-	if a.AttemptSeconds > 0 {
-		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET attempt_seconds = $2, updated_at = now() WHERE job_key = $1`, key, a.AttemptSeconds)
-	}
-	if a.Type != "" {
-		// Mirror the type change into the stored payload too (retry source).
-		_, _ = t.pool.Exec(ctx, `UPDATE job_records SET job_type = $2,
-			job = jsonb_set(job, '{Type}', to_jsonb($2::text)), updated_at = now()
-			WHERE job_key = $1`, key, a.Type)
-	}
+	_, _ = t.pool.Exec(ctx, `UPDATE job_records SET
+        actions = COALESCE($3::jsonb,actions),
+        refined_lines = COALESCE(NULLIF($4::int,0),refined_lines),
+        attempt_seconds = COALESCE(NULLIF($5::bigint,0),attempt_seconds),
+        job_type = COALESCE(NULLIF($6::text,''),job_type),
+        job = job || jsonb_strip_nulls(jsonb_build_object('Type',NULLIF($6::text,''),'ReviewEffort',NULLIF($7::int,0))),
+        updated_at = now()
+        WHERE job_key = $1 AND ($2::text = '' OR COALESCE(delivery_id,'') IN ('',$2))`,
+		key, a.DeliveryID, actions, a.RefinedLines, a.AttemptSeconds, a.Type, a.ReviewEffort)
 }
 
 type scanRow interface{ Scan(dest ...any) error }

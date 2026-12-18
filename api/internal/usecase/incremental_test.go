@@ -132,7 +132,7 @@ func TestReviewTarget(t *testing.T) {
 	}
 	for _, change := range []func(*github.PRInfo){
 		func(p *github.PRInfo) { p.HeadSHA = "new" }, func(p *github.PRInfo) { p.BaseSHA = "new" },
-		func(p *github.PRInfo) { p.Title = "new" }, func(p *github.PRInfo) { p.Body = "new" },
+		func(p *github.PRInfo) { p.BaseRef = "new" }, func(p *github.PRInfo) { p.Title = "new" }, func(p *github.PRInfo) { p.Body = "new" },
 		func(p *github.PRInfo) { p.IsDraft = true }, func(p *github.PRInfo) { p.Closed = true }, func(p *github.PRInfo) { p.Merged = true },
 	} {
 		current := pr

@@ -1,0 +1,253 @@
+package queue
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	bolt "go.etcd.io/bbolt"
+)
+
+// ReviewAttempt is an observation, independent of the mutable retry record.
+// Never store prompts, finding text or provider errors here.
+type ReviewAttempt struct {
+	ChangedLines  int       `json:"changed_lines"`
+	RecheckMS     int64     `json:"recheck_ms"`
+	Truncated     bool      `json:"truncated"`
+	ModelTriesMS  []int64   `json:"model_tries_ms,omitempty"`
+	Repo          string    `json:"repo"`
+	Number        int       `json:"pr"`
+	Head          string    `json:"head"`
+	Base          string    `json:"base"`
+	Delivery      string    `json:"delivery"`
+	Started       time.Time `json:"started"`
+	QueueMS       int64     `json:"queue_ms"`
+	ElapsedMS     int64     `json:"elapsed_ms"`
+	ModelMS       int64     `json:"model_ms"`
+	Tries         int       `json:"tries"`
+	Outcome       string    `json:"outcome"`
+	Effort        int       `json:"effort"`
+	Rate          int       `json:"rate"`
+	BudgetMinutes int       `json:"budget_minutes"`
+	Files         int       `json:"files"`
+	Reviewed      int       `json:"reviewed"`
+	Fresh         int       `json:"fresh"`
+	Rechecked     int       `json:"rechecked"`
+	Fixed         int       `json:"fixed"`
+	StillPresent  int       `json:"still_present"`
+	Unclear       int       `json:"unclear"`
+	Causes        []string  `json:"causes,omitempty"`
+}
+
+// Journal uses the same persistence boundary as the queue. Claims do not
+// expire with the recent job list, since an old delivery may be replayed.
+type Journal struct {
+	db         *bolt.DB
+	pool       *pgxpool.Pool
+	mu         sync.Mutex
+	operations map[string]string
+	history    []ReviewAttempt
+}
+
+func (q *Queue) Journal() *Journal { return q.journal }
+func NewJournal(b Backend) *Journal {
+	j := &Journal{}
+	switch v := b.(type) {
+	case *BoltDBBackend:
+		j.db = v.db
+	case *PostgresBackend:
+		j.pool = v.pool
+	default:
+		j.operations = map[string]string{}
+	}
+	return j
+}
+
+var operationsBucket = []byte("issue_operations")
+var historyBucket = []byte("review_attempts")
+
+// Reserve returns the original value, plus whether this caller won the insert.
+// An empty value is a pending GitHub write. Only the winner may send it.
+func (j *Journal) Reserve(ctx context.Context, key, value string) (stored string, won bool, err error) {
+	if err = ctx.Err(); err != nil {
+		return
+	}
+	switch {
+	case j.pool != nil:
+		tag, e := j.pool.Exec(ctx, "INSERT INTO issue_operations(operation_key,value) VALUES($1,$2) ON CONFLICT DO NOTHING", key, value)
+		if e != nil {
+			return "", false, e
+		}
+		if tag.RowsAffected() == 1 {
+			return value, true, nil
+		}
+		err = j.pool.QueryRow(ctx, "SELECT value FROM issue_operations WHERE operation_key=$1", key).Scan(&stored)
+	case j.db != nil:
+		err = j.db.Update(func(tx *bolt.Tx) error {
+			b, e := tx.CreateBucketIfNotExists(operationsBucket)
+			if e != nil {
+				return e
+			}
+			if v := b.Get([]byte(key)); v != nil {
+				stored = string(v)
+				return nil
+			}
+			won = true
+			stored = value
+			return b.Put([]byte(key), []byte(value))
+		})
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if v, ok := j.operations[key]; ok {
+			return v, false, nil
+		}
+		j.operations[key] = value
+		return value, true, nil
+	}
+	return
+}
+
+func (j *Journal) Confirm(ctx context.Context, key, url string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	invalid := errors.New("missing or conflicting issue operation")
+	if url == "" {
+		return invalid
+	}
+	switch {
+	case j.pool != nil:
+		tag, err := j.pool.Exec(ctx, "UPDATE issue_operations SET value=$2 WHERE operation_key=$1 AND value IN ('',$2)", key, url)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return invalid
+		}
+	case j.db != nil:
+		return j.db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket(operationsBucket)
+			if b == nil {
+				return invalid
+			}
+			v := b.Get([]byte(key))
+			if v == nil || len(v) > 0 && string(v) != url {
+				return invalid
+			}
+			return b.Put([]byte(key), []byte(url))
+		})
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if v, ok := j.operations[key]; !ok || v != "" && v != url {
+			return invalid
+		}
+		j.operations[key] = url
+	}
+	return nil
+}
+
+const maxLocalHistory = 10000
+
+func (j *Journal) Record(ctx context.Context, a ReviewAttempt) error {
+	data, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	switch {
+	case j.pool != nil:
+		_, err = j.pool.Exec(ctx, "INSERT INTO review_attempts(repo,pr_number,payload) VALUES($1,$2,$3)", a.Repo, a.Number, data)
+	case j.db != nil:
+		return j.db.Update(func(tx *bolt.Tx) error {
+			b, e := tx.CreateBucketIfNotExists(historyBucket)
+			if e != nil {
+				return e
+			}
+			id, e := b.NextSequence()
+			if e != nil {
+				return e
+			}
+			key := func(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
+			if id > maxLocalHistory {
+				if e = b.Delete(key(id - maxLocalHistory)); e != nil {
+					return e
+				}
+			}
+			return b.Put(key(id), data)
+		})
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		j.history = append(j.history, a)
+		if len(j.history) > maxLocalHistory {
+			j.history = j.history[1:]
+		}
+	}
+	return err
+}
+
+func (j *Journal) Recent(ctx context.Context, repo string, number, limit int) ([]ReviewAttempt, error) {
+	limit = min(max(1, limit), 500)
+	out := make([]ReviewAttempt, 0, limit)
+	add := func(a ReviewAttempt) {
+		if (repo == "" || a.Repo == repo) && (number == 0 || a.Number == number) {
+			out = append(out, a)
+		}
+	}
+	decode := func(data []byte) error {
+		var a ReviewAttempt
+		if err := json.Unmarshal(data, &a); err != nil {
+			return err
+		}
+		add(a)
+		return nil
+	}
+	switch {
+	case j.pool != nil:
+		rows, err := j.pool.Query(ctx, "SELECT payload FROM review_attempts WHERE ($1::text='' OR repo=$1) AND ($2::int=0 OR pr_number=$2) ORDER BY id DESC LIMIT $3", repo, number, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var data []byte
+			if err := rows.Scan(&data); err != nil {
+				return nil, err
+			}
+			if err := decode(data); err != nil {
+				return nil, err
+			}
+		}
+		return out, rows.Err()
+	case j.db != nil:
+		err := j.db.View(func(tx *bolt.Tx) error {
+			b := tx.Bucket(historyBucket)
+			if b == nil {
+				return nil
+			}
+			c := b.Cursor()
+			for k, v := c.Last(); k != nil && len(out) < limit; k, v = c.Prev() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := decode(v); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		return out, err
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		for i := len(j.history) - 1; i >= 0 && len(out) < limit; i-- {
+			add(j.history[i])
+		}
+		return out, nil
+	}
+}

@@ -59,7 +59,9 @@ The comment that triggered this run:
 
 ## Task
 
-1. **Understand the change.** Skim the diff and the commit list. Identify the distinct concerns it mixes — e.g. a refactor plus a feature, a schema change plus call-site updates, mechanical renames plus logic changes.
+1. **Check the base first.** If the PR appears stacked, check the commit list for work already covered by a parent PR. Verify ancestry and compare the remaining diff before suggesting a different base. Explain any uncertainty. Avoid proposing duplicate issues for the parent work.
+
+   **Understand the change.** Skim the diff and the commit list. Identify the distinct concerns it mixes — e.g. a refactor plus a feature, a schema change plus call-site updates, mechanical renames plus logic changes.
 
 2. **Propose a PR split.** Group the changes into 2–6 pull requests that are each:
    - Reviewable in roughly {{.BudgetMinutes}} minutes (small diff, single concern).
