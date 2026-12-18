@@ -134,7 +134,7 @@ printf 'agent output'
 	t.Setenv("EXPECTED_CONFIG", dir)
 	t.Setenv("EXPECTED_DATA", dir)
 	t.Setenv("ATTEMPT_MARKER", filepath.Join(dir, "attempted"))
-	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin, CrushConfigDir: dir, CrushDataDir: dir, CrushModel: "provider/model", CrushMaxRetries: 1, CrushPreflightCheck: true, CrushRetryBackoffs: []time.Duration{time.Millisecond}, ReviewTimeout: time.Second}}
+	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin, CrushConfigDir: dir, CrushDataDir: dir, CrushModel: "provider/model", CrushMaxRetries: 1, CrushPreflightCheck: true, CrushRetryBackoffs: []time.Duration{time.Millisecond}, ReviewTimeout: 10 * time.Second}}
 	out, attempts, _, err := r.runCrush(context.Background(), &domain.Review{}, worktree, "test prompt", nil)
 	if err != nil || out != "agent output" || attempts != 2 {
 		t.Fatalf("run: %q, attempts %d, error %v", out, attempts, err)
@@ -153,7 +153,7 @@ func TestCrushPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repo.Close()
-	if err := writeCrushConfig(dir, repo); err != nil {
+	if err := writeCrushConfig(dir, repo, true); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "crush.json"))

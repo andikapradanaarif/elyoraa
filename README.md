@@ -15,7 +15,7 @@ implemented — and enforced — in Go.
 - **Automatic PR reviews** on `opened`, `reopened`, and `ready_for_review`.
   Approves clean PRs, requests changes with inline comments otherwise.
   A verdict requires all six checks and every listed file on a complete manifest.
-- **Independent re-review.** The fresh pass has no mem0 access. Only after
+- **Independent re-review.** Both PR review sessions exclude mem0. Only after
   it finishes does a separate session recheck previous findings.
 - **Partial results.** Long reviews can save findings and coverage in memory.
   If Crush fails after a checkpoint, the bot posts that progress as a PR
@@ -44,11 +44,16 @@ implemented — and enforced — in Go.
 
 ## How Elyoraa reviews a pull request
 
-Every re-review starts from the full change between the base and head.
+Every review starts with an independent assessment of the full change.
+The server fetches review history while Crush works. Only the subsequent
+[recheck](docs/plan/REVIEW_BUDGET.md#incremental-reviews) receives previous
+findings and the recent diff. A clean fix needs just one discovery session.
+Use `@elyoraa /review` to bypass size routing.
+
 For example, suppose the first review found a missing permission check.
 A later push fixes it but introduces a retry that writes the same record
 twice. The fresh reviewer gets the opportunity to find the duplicate write
-before it sees anything about the permission check.
+without receiving the earlier finding.
 
 ### Before the model runs
 
@@ -91,9 +96,16 @@ description, base and head revisions, changed paths, and the patch when it
 fits. If the queued head no longer matches the fetched PR, the worker skips
 the stale job. Mention the bot again to review the current head.
 
-The fresh session has no mem0 tool. The server withholds the triggering
-comment, discussion and previous bot findings. This reduces anchoring.
-A PR description or repository file can still quote earlier feedback.
+The fresh session only gets scoped Git diffs and file content at the
+pinned revisions. The server withholds author attribution, the triggering
+comment, discussion and prior findings. Neither PR review phase has mem0
+access. PR text and repository content can still quote earlier feedback.
+
+If the cumulative patch exceeds the byte budget, Elyoraa uses numbered
+manifest entries to avoid repeating file paths. The reviewer must fetch
+any omitted non-generated text change in full before a verdict. Go tracks
+which diff pages it served in that attempt. This confirms availability
+of evidence. Review depth still depends on the model.
 
 The reviewer starts with risky changes such as permission checks, writes,
 retries and shared state. It considers six questions together for each
@@ -109,8 +121,8 @@ related group of changes.
 | Maintainability | Does duplicated or coupled logic cause a concrete inconsistency? |
 
 The reviewer uses the supplied diff first. It inspects callers, guards,
-tests and missing hunks to challenge a suspected defect. It looks for
-unrelated failures even after finding a blocker. Style preferences and
+tests and missing hunks to challenge a suspected defect. After confirming a bug, it
+checks related operations for the same failure and groups related findings. Style preferences and
 speculative risks should stay out of blocking comments.
 
 ### 2. Make each blocker verifiable
@@ -136,18 +148,24 @@ to one. These checks cannot establish whether the claimed behavior is real.
 ### 3. Recheck prior findings separately
 
 After the fresh review passes validation, a [separate session](api/prompts/reconcile.md)
-checks up to 30 previous inline findings against the current code. It can
-see the original feedback, replies and fresh findings. It classifies each
+checks up to 30 inline findings. The latest verdict takes priority. Up to
+five older findings from recently edited files can fill remaining slots.
+The recheck receives recent replies, fresh findings and a bounded fix diff
+when available. It classifies each
 prior issue as `fixed`, `still_present` or `unclear`. New comments from this
 step must link to a supplied finding marked `still_present`. They can add
 to the fresh result and cannot remove a fresh finding.
 
 If the lookup fails, the fresh review stands. If the recheck fails, known
-prior findings become `unclear`. An unclear status alone does not block
-approval. A finding marked still present with no current comments prevents
-a clean verdict.
+prior findings become `unclear`. This alone does not prevent approval after
+the independent review. A finding marked still present with no current
+comments prevents a clean verdict.
 
 ### 4. Publish a verdict or preserve progress
+
+Elyoraa checks the PR again before publishing. If its head, base, title or
+description changed, or it became draft or closed, the bot skips the verdict.
+A failed metadata check fails the job. Reviews target the exact reviewed SHA.
 
 | Result | What appears on GitHub |
 | --- | --- |
@@ -227,7 +245,7 @@ Worker ──► bare clone fetch (installation token, GIT_ASKPASS)
    ▼
 Per-job trusted dir: generated crush.json
    │   • all native Crush tools disabled
-   │   • PreToolUse hook limits tools by phase. Fresh reviews exclude mem0.
+   │   • PreToolUse hook limits tools by phase. PR review and recheck exclude mem0.
    ▼
 crush run --quiet (prompt on stdin, stdout = agent text only)
    │
@@ -248,7 +266,7 @@ Layered Go layout: `handler > usecase > repository`. See
 
 - **No shell, no writes, no network for the agent.** Native Crush tools are
   disabled and a `PreToolUse` hook denies anything that isn't an elyoraa
-  repository tool, the fresh review checkpoint, or mem0 in other phases.
+  repository tool, the fresh review checkpoint, or mem0 outside PR review and recheck.
 - **Read-only tools, enforced in Go.** The `git` tool takes argv (no shell)
   with a command/flag allowlist; file reads are rooted at the worktree with
   symlink, `.git`, env-file, and private-key filtering; all tool output is

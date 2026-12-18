@@ -17,15 +17,18 @@ import (
 
 // One fresh review only. Never feed checkpoints into another model session.
 type reviewProgress struct {
-	mu       sync.Mutex
-	paths    map[string]bool
-	comments []domain.Comment
-	deadline time.Time
-	calls    int
+	base, head string
+	patches    map[string]string // omitted PR patches, indexed by exact manifest path
+	offsets    map[string]int    // bytes served during this attempt, removed at EOF
+	mu         sync.Mutex
+	paths      map[string]bool
+	comments   []domain.Comment
+	deadline   time.Time
+	calls      int
 }
 
 func newReviewProgress(pr *github.PRInfo) *reviewProgress {
-	p := &reviewProgress{paths: map[string]bool{}}
+	p := &reviewProgress{paths: map[string]bool{}, base: pr.BaseSHA, head: pr.HeadSHA}
 	for _, f := range pr.Files {
 		p.paths[f.Path] = false
 	}
@@ -35,6 +38,10 @@ func newReviewProgress(pr *github.PRInfo) *reviewProgress {
 func (p *reviewProgress) start(deadline time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.offsets = make(map[string]int, len(p.patches))
+	for path := range p.patches {
+		p.offsets[path] = 0
+	}
 	p.deadline = deadline
 	p.calls = 0
 }
@@ -70,6 +77,9 @@ func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
 	for _, path := range delta.FilesReviewed {
 		if _, ok := p.paths[path]; !ok {
 			return "", errors.New("unknown changed file")
+		}
+		if _, pending := p.offsets[path]; pending {
+			return "", errors.New("retrieve the complete scoped diff before checkpointing this path")
 		}
 	}
 	if len(p.comments)+len(delta.Comments) > 30 {

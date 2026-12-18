@@ -1,0 +1,47 @@
+package github
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+
+	"testing"
+
+	gh "github.com/google/go-github/v88/github"
+)
+
+func TestReviewHistoryNewestFirst(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			if r.URL.Query().Get("page") == "1" {
+				w.Header().Set("Link", `<https://api.github.com/reviews?page=2>; rel="next", <https://api.github.com/reviews?page=2>; rel="last"`)
+				fmt.Fprint(w, `[{"id":1,"state":"CHANGES_REQUESTED","user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`)
+				return
+			}
+			fmt.Fprint(w, `[{"id":2,"commit_id":"latest","state":"CHANGES_REQUESTED","user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-02T00:00:00Z"},
+        {"id":3,"state":"APPROVED","user":{"login":"other-elyoraa[bot]"},"submitted_at":"2026-01-03T00:00:00Z"}]`)
+		case "/repos/o/r/pulls/1/comments":
+			if r.URL.Query().Get("direction") != "desc" {
+				t.Error("oldest first")
+			}
+			fmt.Fprint(w, `[{"id":12,"in_reply_to_id":11,"user":{"login":"alice"},"body":"reply"},
+        {"id":11,"pull_request_review_id":2,"user":{"login":"elyoraa[bot]"},"path":"b","line":6,"body":"new"},
+        {"id":10,"pull_request_review_id":1,"user":{"login":"elyoraa[bot]"},"path":"a","original_line":5,"body":"old"}]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil || prev.CommitID != "latest" || len(prev.Findings) != 1 || len(prev.Findings[0].Replies) != 1 || len(prev.Older) != 1 || !prev.Older[0].Historical || prev.Older[0].Line != 5 {
+		t.Fatalf("history %+v error %v", prev, err)
+	}
+}

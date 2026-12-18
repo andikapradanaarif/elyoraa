@@ -222,7 +222,7 @@ func TestRenderReconcilePrompt(t *testing.T) {
 	}
 	review := &domain.Output{Comments: []domain.Comment{{Path: "b.go", Line: 5, Severity: "medium", Body: "swallowed error"}}}
 
-	out, err := r.renderReconcilePrompt(j, prev, review)
+	out, err := r.renderReconcilePrompt(j, prev, review, "")
 	if err != nil {
 		t.Fatalf("renderReconcilePrompt: %v", err)
 	}

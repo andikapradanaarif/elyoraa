@@ -508,9 +508,9 @@ func TestReviewPromptFirewall(t *testing.T) {
 		name string
 		fn   func() (string, error)
 	}{
-		{"review.md", func() (string, error) { return r.renderPrompt(j, prInfo) }},
+		{"review.md", func() (string, error) { return r.renderPrompt(j, prInfo, newReviewProgress(prInfo)) }},
 		{"reconcile.md", func() (string, error) {
-			return r.renderReconcilePrompt(j, &github.PreviousReview{}, &domain.Output{})
+			return r.renderReconcilePrompt(j, &github.PreviousReview{}, &domain.Output{}, "")
 		}},
 	} {
 		out, err := render.fn()

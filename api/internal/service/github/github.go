@@ -44,6 +44,7 @@ type PRInfo struct {
 	// FilesTruncated is true when the changed-file list hit the maxFiles cap,
 	// so the real PR size is larger than what Files describes.
 	FilesTruncated bool
+	ChangedFiles   int
 }
 
 // FileInfo holds per-file diff data.
@@ -126,29 +127,40 @@ func (c *Client) InstallationToken(ctx context.Context, installationID int64) (s
 	return tok, nil
 }
 
-// GetPR fetches PR metadata and changed files with pagination.
-func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo string, number int, maxPatchBytes, maxFiles int) (*PRInfo, error) {
+// GetPRMetadata checks the current revision without downloading patches.
+func (c *Client) GetPRMetadata(ctx context.Context, installationID int64, owner, repo string, number int) (*PRInfo, error) {
 	client := c.installationClient(ctx, installationID)
-
 	pr, _, err := client.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
 		return nil, fmt.Errorf("get pr: %w", err)
 	}
 
 	info := &PRInfo{
-		Owner:   owner,
-		Repo:    repo,
-		Number:  number,
-		Title:   pr.GetTitle(),
-		Body:    pr.GetBody(),
-		Author:  pr.GetUser().GetLogin(),
-		BaseSHA: pr.GetBase().GetSHA(),
-		HeadSHA: pr.GetHead().GetSHA(),
-		IsDraft: pr.GetDraft(),
-		Merged:  pr.GetMerged(),
-		Closed:  pr.GetState() == "closed",
+		Owner:        owner,
+		Repo:         repo,
+		Number:       number,
+		Title:        pr.GetTitle(),
+		Body:         pr.GetBody(),
+		Author:       pr.GetUser().GetLogin(),
+		BaseSHA:      pr.GetBase().GetSHA(),
+		HeadSHA:      pr.GetHead().GetSHA(),
+		IsDraft:      pr.GetDraft(),
+		ChangedFiles: pr.GetChangedFiles(),
+		Merged:       pr.GetMerged(),
+		Closed:       pr.GetState() == "closed",
 	}
 
+	return info, nil
+}
+
+// GetPR fetches PR metadata and changed files with pagination.
+func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo string, number int, maxPatchBytes, maxFiles int) (*PRInfo, error) {
+	client := c.installationClient(ctx, installationID)
+
+	info, err := c.GetPRMetadata(ctx, installationID, owner, repo, number)
+	if err != nil {
+		return nil, err
+	}
 	var files []*go_github.CommitFile
 	page := 1
 	for {
@@ -170,6 +182,12 @@ func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo st
 	if len(files) > maxFiles {
 		files = files[:maxFiles]
 		info.PatchTooBig = true
+		info.FilesTruncated = true
+	}
+
+	// GitHub may stop paginating at its own limit, even when our
+	// configured manifest limit is larger.
+	if info.ChangedFiles > 0 && len(files) != info.ChangedFiles {
 		info.FilesTruncated = true
 	}
 
@@ -521,20 +539,23 @@ type PriorReply struct {
 
 // PriorFinding is one inline comment left by a previous bot review.
 type PriorFinding struct {
-	Path     string
-	Line     int
-	Body     string
-	Outdated bool // the diff moved since the comment was posted
-	Replies  []PriorReply
+	Historical bool
+	Path       string
+	Line       int
+	Body       string
+	Outdated   bool // the diff moved since the comment was posted
+	Replies    []PriorReply
 }
 
 // PreviousReview is the most recent bot-authored review on a PR, with its
 // inline findings and any replies from the discussion.
 type PreviousReview struct {
+	CommitID    string
 	State       string
 	Body        string
 	SubmittedAt time.Time
 	Findings    []PriorFinding
+	Older       []PriorFinding
 }
 
 // GetPreviousReview returns the most recent bot-authored review on the PR
@@ -544,59 +565,67 @@ type PreviousReview struct {
 func (c *Client) GetPreviousReview(ctx context.Context, installationID int64, owner, repo string, number int, botHandle string, maxFindings int) (*PreviousReview, error) {
 	client := c.installationClient(ctx, installationID)
 
-	isOurBot := func(login string) bool {
-		l := strings.ToLower(login)
-		if !strings.HasSuffix(l, "[bot]") {
-			return false
-		}
-		return botHandle == "" || strings.Contains(l, strings.ToLower(botHandle))
-	}
+	return previousReview(ctx, client, owner, repo, number, botHandle, maxFindings)
+}
 
+func previousReview(ctx context.Context, client *go_github.Client, owner, repo string, number int, botHandle string, maxFindings int) (*PreviousReview, error) {
+	if botHandle == "" {
+		return nil, nil
+	}
+	isOurBot := func(login string) bool { return strings.EqualFold(login, botHandle+"[bot]") }
+	// GitHub lists reviews oldest first. Jump to the last page and walk
+	// backwards, retaining only a bounded history of submitted verdicts.
 	var reviews []*go_github.PullRequestReview
-	page := 1
-	for {
+	for page, requests := 1, 0; requests < 4; requests++ {
 		rv, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &go_github.ListOptions{Page: page, PerPage: 100})
 		if err != nil {
 			return nil, fmt.Errorf("list reviews: %w", err)
 		}
-		reviews = append(reviews, rv...)
-		if resp.NextPage == 0 || len(reviews) >= 100 {
-			break
+		for _, v := range rv {
+			if isOurBot(v.GetUser().GetLogin()) && (v.GetState() == "CHANGES_REQUESTED" || v.GetState() == "APPROVED") {
+				reviews = append(reviews, v)
+			}
 		}
-		page = resp.NextPage
-	}
-
-	sort.Slice(reviews, func(i, j int) bool {
-		return reviews[i].GetSubmittedAt().Time.After(reviews[j].GetSubmittedAt().Time)
-	})
-
-	var prev *go_github.PullRequestReview
-	for _, r := range reviews {
-		if isOurBot(r.GetUser().GetLogin()) {
-			prev = r
-			break
+		if page == 1 {
+			if resp.LastPage <= 1 {
+				break
+			}
+			page = resp.LastPage
+		} else {
+			if page <= 2 {
+				break
+			}
+			page--
 		}
 	}
-	if prev == nil {
+	if len(reviews) == 0 {
 		return nil, nil
 	}
-
-	out := &PreviousReview{
-		State:       prev.GetState(),
-		Body:        prev.GetBody(),
-		SubmittedAt: prev.GetSubmittedAt().Time,
-	}
+	sort.Slice(reviews, func(i, j int) bool {
+		a, b := reviews[i], reviews[j]
+		if a.GetSubmittedAt().Time.Equal(b.GetSubmittedAt().Time) {
+			return a.GetID() > b.GetID()
+		}
+		return a.GetSubmittedAt().Time.After(b.GetSubmittedAt().Time)
+	})
+	latest := reviews[0]
+	out := &PreviousReview{CommitID: latest.GetCommitID(), State: latest.GetState(), Body: latest.GetBody(), SubmittedAt: latest.GetSubmittedAt().Time}
 	if maxFindings <= 0 {
 		return out, nil
 	}
-
+	ids := map[int64]bool{}
+	for _, v := range reviews[:min(10, len(reviews))] {
+		if v.GetState() == "CHANGES_REQUESTED" {
+			ids[v.GetID()] = true
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
 	var comments []*go_github.PullRequestComment
-	page = 1
-	for len(comments) < 300 {
+	for page := 1; page <= 3; page++ {
 		cm, resp, err := client.PullRequests.ListComments(ctx, owner, repo, number, &go_github.PullRequestListCommentsOptions{
-			Sort:        "created",
-			Direction:   "asc",
-			ListOptions: go_github.ListOptions{Page: page, PerPage: 100},
+			Sort: "created", Direction: "desc", ListOptions: go_github.ListOptions{Page: page, PerPage: 100},
 		})
 		if err != nil {
 			return nil, fmt.Errorf("list review comments: %w", err)
@@ -605,40 +634,51 @@ func (c *Client) GetPreviousReview(ctx context.Context, installationID int64, ow
 		if resp.NextPage == 0 {
 			break
 		}
-		page = resp.NextPage
-	}
-
-	reviewID := prev.GetID()
-	replies := make(map[int64][]PriorReply)
-	for _, cm := range comments {
-		if parent := cm.GetInReplyTo(); parent != 0 {
-			replies[parent] = append(replies[parent], PriorReply{
-				Author: cm.GetUser().GetLogin(),
-				Body:   cm.GetBody(),
-				IsBot:  strings.HasSuffix(strings.ToLower(cm.GetUser().GetLogin()), "[bot]"),
-			})
+		if page == 3 && latest.GetState() == "CHANGES_REQUESTED" {
+			// A long discussion can push the actual findings outside the window.
+			roots, _, err := client.PullRequests.ListReviewComments(ctx, owner, repo, number, latest.GetID(), &go_github.ListOptions{PerPage: 100})
+			if err != nil {
+				return nil, fmt.Errorf("list latest findings: %w", err)
+			}
+			comments = append(comments, roots...)
 		}
 	}
+	replies := map[int64][]PriorReply{}
 	for _, cm := range comments {
-		if len(out.Findings) >= maxFindings {
-			break
+		if parent := cm.GetInReplyTo(); parent != 0 && len(replies[parent]) < 3 {
+			author := cm.GetUser().GetLogin()
+			replies[parent] = append(replies[parent], PriorReply{Author: author, Body: boundedFeedback(cm.GetBody(), 1024), IsBot: strings.HasSuffix(strings.ToLower(author), "[bot]")})
 		}
-		if cm.GetInReplyTo() != 0 || cm.GetPullRequestReviewID() != reviewID || !isOurBot(cm.GetUser().GetLogin()) {
+	}
+	seen := map[int64]bool{}
+	for _, cm := range comments {
+		id := cm.GetPullRequestReviewID()
+		if cm.GetInReplyTo() != 0 || !ids[id] || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
 			continue
 		}
+		seen[cm.GetID()] = true
 		line := cm.GetLine()
 		if line == 0 {
 			line = cm.GetOriginalLine()
 		}
-		out.Findings = append(out.Findings, PriorFinding{
-			Path:     cm.GetPath(),
-			Line:     line,
-			Body:     cm.GetBody(),
-			Outdated: cm.Position == nil,
-			Replies:  replies[cm.GetID()],
-		})
+		finding := PriorFinding{Path: cm.GetPath(), Line: line, Body: boundedFeedback(cm.GetBody(), 4096), Outdated: cm.Position == nil, Historical: id != latest.GetID()}
+		if finding.Historical {
+			if len(out.Older) < maxFindings {
+				out.Older = append(out.Older, finding)
+			}
+		} else if len(out.Findings) < maxFindings {
+			finding.Replies = replies[cm.GetID()]
+			out.Findings = append(out.Findings, finding)
+		}
 	}
 	return out, nil
+}
+
+func boundedFeedback(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return strings.ToValidUTF8(s[:limit], "") + "… [truncated]"
 }
 
 // PostPendingComment posts a temporary "Review in progress…" issue comment.

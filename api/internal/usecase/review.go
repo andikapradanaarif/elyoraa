@@ -204,8 +204,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.markStatus(ctx, j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
-	if prInfo.IsDraft {
-		r.updatePending(ctx, &j, "Review skipped: draft PR.")
+	if prInfo.IsDraft || prInfo.Closed || prInfo.Merged {
+		r.updatePending(ctx, &j, "Review skipped: PR is draft or closed.")
 		r.markStatus(ctx, j, "cancelled")
 		return attempts, nil
 	}
@@ -275,7 +275,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	// Use the metadata from the same fetch as the patch, even for queued re-reviews.
 	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
-	prompt, err := r.renderPrompt(&j, prInfo)
+	progress := newReviewProgress(prInfo)
+	prompt, err := r.renderPrompt(&j, prInfo, progress)
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not render prompt.")
 		r.markFailed(ctx, j, "render prompt")
@@ -287,8 +288,15 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	reserve := min(time.Until(deadline)/10, time.Minute)
 	modelCtx, stopModel := context.WithDeadline(ctx, deadline.Add(-reserve))
 	defer stopModel()
-	progress := newReviewProgress(prInfo)
+	// Only read GitHub in the background. No repository or model session
+	// is shared, and the buffered send cannot block on an early return.
+	history := make(chan *github.PreviousReview, 1)
+	go func(job domain.Review) {
+		history <- r.fetchPreviousReview(modelCtx, &job)
+	}(j)
+	freshStart := time.Now()
 	out, attempts, lastDur, err := r.runCrushWithProgress(modelCtx, &j, worktree, prompt, validateReviewOutput, progress)
+	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", freshStart.Sub(start).Milliseconds(), "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			r.updatePending(context.Background(), &j, "Review cancelled: a newer push replaced this one.")
@@ -322,6 +330,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if reason := checkSavedFindings(review, progress.snapshot()); reason != "" {
 		return attempts, r.postPartial(ctx, j, prInfo, review, reason)
 	}
+	if missing := progress.unseen(review); missing > 0 {
+		return attempts, r.postPartial(ctx, j, prInfo, review, fmt.Sprintf("Missing diff evidence for %d file(s). See remaining paths below.", missing))
+	}
 	if !fullCoverage(prInfo, review) {
 		return attempts, r.postPartial(ctx, j, prInfo, review, "The review ended before all checks could be confirmed.")
 	}
@@ -333,9 +344,17 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	freshCount := len(review.Comments)
 	priorCtx, stopPrior := context.WithTimeout(modelCtx, min(3*time.Minute, r.jobTimeout(&j)/5))
-	prevReview := r.fetchPreviousReview(priorCtx, &j)
-	r.reconcileFindings(priorCtx, &j, worktree, prevReview, review)
+	recheckStart := time.Now()
+	var prevReview *github.PreviousReview
+	select {
+	case prevReview = <-history:
+	case <-priorCtx.Done():
+		slog.Warn("review history unavailable before recheck deadline", "job", j.JobKey)
+	}
+	delta := prepareRecheck(priorCtx, worktree, &j, prInfo, prevReview, r.cfg.MaxPatchBytes)
+	r.reconcileFindings(priorCtx, &j, worktree, prevReview, review, delta)
 	stopPrior()
+	slog.Info("review reconciliation finished", "job", j.JobKey, "elapsed_ms", time.Since(recheckStart).Milliseconds(), "delta_bytes", len(delta), "findings", len(review.PriorFindings))
 	if ctx.Err() == context.Canceled {
 		return attempts, queue.ErrJobCancelled
 	}
@@ -412,6 +431,23 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	state := "APPROVE"
 	if len(review.Comments) > 0 {
 		state = "REQUEST_CHANGES"
+	}
+
+	// A push does not enqueue a new job. Re-read metadata before publishing
+	// so a long run cannot approve a newer head or a changed PR boundary.
+	current, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
+	if err != nil {
+		r.updatePending(ctx, &j, "Review stopped: could not verify the current PR revision. Re-mention me to retry.")
+		r.markFailed(ctx, j, "verify PR revision")
+		return attempts, fmt.Errorf("verify PR revision: %w", err)
+	}
+	if !sameReviewTarget(prInfo, current) {
+		r.updatePending(ctx, &j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
+		r.markStatus(ctx, j, "cancelled")
+		return attempts, queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return attempts, queue.ErrJobCancelled
 	}
 
 	if err := r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state); err != nil {
@@ -873,24 +909,25 @@ func (r *ReviewUsecase) fetchPreviousReview(ctx context.Context, j *domain.Revie
 	return prev
 }
 
-func (r *ReviewUsecase) renderPrompt(j *domain.Review, prInfo *github.PRInfo) (string, error) {
+func (r *ReviewUsecase) renderPrompt(j *domain.Review, prInfo *github.PRInfo, progress *reviewProgress) (string, error) {
 	tmpl, err := template.ParseFiles(filepath.Join(r.cfg.PromptsDir, "review.md"))
 	if err != nil {
 		return "", err
 	}
 
+	patch, missing := reviewPatch(prInfo, r.cfg.MaxPatchBytes)
+	progress.requirePatches(prInfo, missing)
 	data := map[string]any{
 		"Owner":       j.Owner,
 		"Repo":        j.Repo,
 		"PRNumber":    j.PRNumber,
 		"Title":       j.Title,
 		"Body":        j.Body,
-		"Author":      j.Author,
 		"HeadSHA":     j.HeadSHA,
 		"BaseSHA":     j.BaseSHA,
 		"RepoKey":     fmt.Sprintf("%s/%s", j.Owner, j.Repo),
-		"AuthorKey":   j.Author,
-		"PatchText":   prInfo.PatchText,
+		"Missing":     missing,
+		"PatchText":   patch,
 		"PatchTooBig": prInfo.PatchTooBig,
 		"Files":       prInfo.Files,
 		"SyncCmd":     r.syncCmd(),
@@ -945,7 +982,7 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 		return "", 0, 0, err
 	}
 	defer repo.Close()
-	if err := writeCrushConfig(tmpDir, repo); err != nil {
+	if err := writeCrushConfig(tmpDir, repo, !j.IsReview()); err != nil {
 		return "", 0, 0, err
 	}
 	model := r.jobModel(j)
@@ -953,7 +990,7 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	prompt = "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, mcp__elyoraa__git (read-only argv, without a shell), and mcp__elyoraa__sync. Paths are relative to the repository worktree. Use these tools to inspect code and history. Shell execution, edits, and direct network access are unavailable.\n\n" + prompt
+	prompt = "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, mcp__elyoraa__git (read-only argv, without a shell), and mcp__elyoraa__sync. Paths are relative to the repository worktree. Use these tools to inspect code within the advertised scope. Shell execution, edits, and direct network access are unavailable.\n\n" + prompt
 
 	maxRetries := r.cfg.CrushMaxRetries
 	if maxRetries < 0 {
@@ -1495,7 +1532,7 @@ func validateReconcileOutput(out string) error {
 // finding from the previous bot review against the current code, then merges
 // still-present findings the fresh review missed back into the output. It
 // runs AFTER the unbiased fresh review so prior findings cannot bias it.
-func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review, worktree string, prev *github.PreviousReview, review *domain.Output) {
+func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review, worktree string, prev *github.PreviousReview, review *domain.Output, delta string) {
 	if prev == nil || len(prev.Findings) == 0 {
 		return
 	}
@@ -1506,7 +1543,7 @@ func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review,
 		}
 	}
 
-	prompt, err := r.renderReconcilePrompt(j, prev, review)
+	prompt, err := r.renderReconcilePrompt(j, prev, review, delta)
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
@@ -1551,7 +1588,7 @@ func parseReconcileOutput(out string) (*reconcileOutput, error) {
 	return &rec, nil
 }
 
-func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.PreviousReview, review *domain.Output) (string, error) {
+func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.PreviousReview, review *domain.Output, delta string) (string, error) {
 	tmpl, err := template.ParseFiles(filepath.Join(r.cfg.PromptsDir, "reconcile.md"))
 	if err != nil {
 		return "", err
@@ -1563,6 +1600,7 @@ func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.Pre
 		"Title":         j.Title,
 		"HeadSHA":       j.HeadSHA,
 		"Findings":      prev.Findings,
+		"Delta":         delta,
 		"FreshComments": review.Comments,
 		"SyncCmd":       r.syncCmd(),
 	}

@@ -1,0 +1,131 @@
+package usecase
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/service/github"
+)
+
+func sameReviewTarget(before, now *github.PRInfo) bool {
+	return now != nil && !now.IsDraft && !now.Merged && !now.Closed &&
+		now.HeadSHA != "" && now.HeadSHA == before.HeadSHA &&
+		now.BaseSHA != "" && now.BaseSHA == before.BaseSHA &&
+		now.Title == before.Title && now.Body == before.Body
+}
+
+// Prefer complete per-file hunks over a truncated diff. If the PR is
+// oversized, pack small patches first to minimize follow-up Git calls.
+func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
+	var missing []string
+	files := pr.Files
+	if !pr.PatchTooBig {
+		for _, f := range files {
+			if f.Patch == "" {
+				missing = append(missing, f.Path)
+			}
+		}
+		return pr.PatchText, missing
+	}
+	// Paths are already in the manifest. Reuse its stable indices instead
+	// of charging two more path copies against a nearly full byte budget.
+	type candidate struct{ index, size int }
+	var choices []candidate
+	for i, f := range files {
+		if f.Patch == "" || isGeneratedPath(f.Path) {
+			continue
+		}
+		choices = append(choices, candidate{i, len(f.Patch) + len(fmt.Sprintf("[%d]\n\n", i))})
+	}
+	slices.SortStableFunc(choices, func(a, b candidate) int { return a.size - b.size })
+	included := make([]bool, len(files))
+	for _, c := range choices {
+		if c.size > limit {
+			break
+		}
+		included[c.index] = true
+		limit -= c.size
+	}
+	var buf strings.Builder
+	for i, f := range files {
+		if !included[i] {
+			missing = append(missing, f.Path)
+			continue
+		}
+		fmt.Fprintf(&buf, "[%d]\n%s\n", i, f.Patch)
+	}
+	return buf.String(), missing
+}
+
+var reviewSHA = regexp.MustCompile("^[0-9a-f]{40}$")
+
+// Only the recheck consumes history. A missing delta must never shrink the
+// fresh review or prevent verification of the latest review's findings.
+func prepareRecheck(ctx context.Context, root string, j *domain.Review, pr *github.PRInfo, prev *github.PreviousReview, limit int) string {
+	if prev == nil || len(prev.Findings)+len(prev.Older) == 0 || !reviewSHA.MatchString(prev.CommitID) ||
+		!reviewSHA.MatchString(j.HeadSHA) || prev.CommitID == j.HeadSHA {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	repo := crushRepo{root: root}
+	ancestor, err := repo.git(ctx, []string{"merge-base", prev.CommitID, j.HeadSHA})
+	if err != nil || strings.TrimSpace(ancestor) != prev.CommitID {
+		return ""
+	}
+	status, err := repo.git(ctx, []string{"diff", "--name-status", prev.CommitID, j.HeadSHA, "--"})
+	if err != nil || len(status) >= 128<<10 {
+		return ""
+	}
+	manifest := map[string]bool{}
+	for _, f := range pr.Files {
+		manifest[f.Path] = true
+	}
+	touched := map[string]bool{}
+	safePatch := true
+	for row := range strings.SplitSeq(strings.TrimSuffix(status, "\n"), "\n") {
+		path, ok := strings.CutPrefix(row, "M\t")
+		if !ok || !manifest[path] || crushSensitivePath(path) {
+			safePatch = false
+			continue
+		}
+		touched[path] = true
+	}
+	addRegressionChecks(prev, touched)
+	if !safePatch || len(prev.Findings) == 0 || len(touched) == 0 || limit <= 0 {
+		return ""
+	}
+	patch, err := repo.git(ctx, []string{"diff", "--patch", prev.CommitID, j.HeadSHA, "--"})
+	if err != nil || len(patch) > min(limit, 32<<10) || !strings.Contains(patch, "\n@@ ") {
+		return ""
+	}
+	return patch
+}
+
+// Older claims are regression hypotheses only. Keep the latest findings
+// first, with at most one extra example per recently modified path.
+func addRegressionChecks(prev *github.PreviousReview, touched map[string]bool) {
+	remaining := min(5, priorFindingsCap-len(prev.Findings))
+	used := map[string]bool{}
+	for _, old := range prev.Older {
+		if remaining <= 0 {
+			break
+		}
+		if used[old.Path] || !touched[old.Path] {
+			continue
+		}
+		if slices.ContainsFunc(prev.Findings, func(f github.PriorFinding) bool {
+			return f.Path == old.Path && f.Body == old.Body
+		}) {
+			continue
+		}
+		used[old.Path] = true
+		prev.Findings = append(prev.Findings, old)
+		remaining--
+	}
+}

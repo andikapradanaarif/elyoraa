@@ -31,7 +31,7 @@ var crushDisabledTools = []string{
 	"read_mcp_resource", "map", "recall", "notebook_recall", "notebook_search",
 }
 
-func writeCrushConfig(dir string, repo *crushRepo) error {
+func writeCrushConfig(dir string, repo *crushRepo, allowMemory bool) error {
 	settings := map[string]any{}
 	settings["options"] = map[string]any{
 		"disabled_tools": crushDisabledTools,
@@ -47,11 +47,12 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 	allowed := []string{
 		"mcp__elyoraa__read_file", "mcp__elyoraa__list_files", "mcp__elyoraa__search", "mcp__elyoraa__git", "mcp__elyoraa__sync",
 	}
-	extra := "mcp__mem0__*"
+	extra := ""
 	if repo.progress != nil {
-		extra = "mcp__elyoraa__checkpoint"
-		allowed = append(allowed, extra)
-	} else {
+		extra = "|mcp__elyoraa__checkpoint"
+		allowed = append(allowed, "mcp__elyoraa__checkpoint")
+	} else if allowMemory {
+		extra = "|mcp__mem0__*"
 		allowed = append(allowed, "mcp__mem0__search", "mcp__mem0__add")
 	}
 	settings["permissions"] = map[string]any{"allowed_tools": allowed}
@@ -59,7 +60,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 		"type": "http", "url": repo.url, "sessionless": true,
 		"headers": map[string]string{"Authorization": "Bearer " + repo.token},
 	}}
-	if key := os.Getenv("MEM0_API_KEY"); key != "" && repo.progress == nil {
+	if key := os.Getenv("MEM0_API_KEY"); key != "" && allowMemory && repo.progress == nil {
 		mcp["mem0"] = map[string]any{"type": "http", "url": "https://mcp.mem0.ai/mcp", "headers": map[string]string{"Authorization": "Bearer $MEM0_API_KEY"}}
 	}
 	settings["mcp"] = mcp
@@ -67,7 +68,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 	// and additional MCP servers in the user's trusted global configuration.
 	settings["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{
 		"name": "elyoraa-repository-only", "timeout": 5,
-		"command": `case "$CRUSH_TOOL_NAME" in mcp__elyoraa__read_file|mcp__elyoraa__list_files|mcp__elyoraa__search|mcp__elyoraa__git|mcp__elyoraa__sync|` + extra + `) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
+		"command": `case "$CRUSH_TOOL_NAME" in mcp__elyoraa__read_file|mcp__elyoraa__list_files|mcp__elyoraa__search|mcp__elyoraa__git|mcp__elyoraa__sync` + extra + `) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
 	}}}
 
 	b, err := json.MarshalIndent(settings, "", "  ")
@@ -190,6 +191,10 @@ func (r *crushRepo) crushRepoTools() []any {
 	}
 	var tools []any
 	for _, d := range definitions {
+		if d.name == "git" && r.progress != nil {
+			d.description = "Only pinned PR content: [diff, BASE...HEAD, --, path] or [show, SHA:path] with the supplied base or head SHA. Optional offset continues a paginated diff."
+			d.properties["offset"] = map[string]string{"type": "integer"}
+		}
 		tools = append(tools, map[string]any{"name": d.name, "description": d.description, "inputSchema": map[string]any{"type": "object", "properties": d.properties, "additionalProperties": false}})
 	}
 	if r.progress != nil {
@@ -291,6 +296,9 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 		}
 		return "Repository refs refreshed.", nil
 	case "git":
+		if r.progress != nil {
+			return r.reviewGit(ctx, p.Args, p.Offset)
+		}
 		return r.git(ctx, p.Args)
 	case "list_files", "search":
 		if crushSensitivePath(p.Path) {
@@ -394,7 +402,7 @@ func (r *crushRepo) git(ctx context.Context, args []string) (string, error) {
 	}
 	cmd := exec.CommandContext(ctx, "git", append(prefix, args[1:]...)...)
 	cmd.Dir = r.root
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_OPTIONAL_LOCKS=0"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1"}
 	cmd.WaitDelay = time.Second
 	// Bound memory while still draining stdout/stderr so Git cannot block.
 	out := &crushOutput{}
