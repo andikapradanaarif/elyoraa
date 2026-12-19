@@ -158,10 +158,6 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 	}
 
 	pr := prEvent.GetPullRequest()
-	if pr.GetDraft() {
-		_ = u.store.Record(ctx, u.prWebhookEvent(deliveryID, prEvent, body, "ignored", ""))
-		return domain.Review{}, nil
-	}
 
 	repo := prEvent.GetRepo()
 	if repo == nil || repo.GetFullName() == "" {
@@ -195,6 +191,17 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 		PRLabels:          labelNames(pr.Labels),
 		WebhookReceivedAt: time.Now(),
 		EnqueuedAt:        time.Now(),
+	}
+
+	// Drafts are skipped, but the skip is told apart from a silent drop: the
+	// notice only posts for repos we actually serve, so an unregistered or
+	// disabled repo never promises a review that can't happen.
+	if pr.GetDraft() {
+		_ = u.store.Record(ctx, u.prWebhookEvent(deliveryID, prEvent, body, "ignored", ""))
+		if u.repoDropReason(owner, repoName, rc) == "" {
+			u.postAutoSkipNotice(review, "This PR is a draft — skipping automated review. I'll pick it up when it's marked ready for review.")
+		}
+		return domain.Review{}, nil
 	}
 
 	// The pull_request payload already carries the size counters — the gate
@@ -659,6 +666,24 @@ func (u *WebhookUsecase) gatePRInfo(ctx context.Context, r *domain.Review) *gith
 	return info
 }
 
+// postAutoSkipNotice leaves a one-off thread comment explaining why an
+// automatic review didn't happen, so authors can tell a skip apart from a
+// review in progress. Gated on REVIEW_THREAD_ACK — forks that prefer silent
+// automation can turn the whole thread-ack surface off. The comment carries
+// the in-progress marker so discussion merges filter it out of agent context;
+// no job tracks it, so it is never edited or deleted.
+func (u *WebhookUsecase) postAutoSkipNotice(review domain.Review, body string) {
+	if !u.cfg.ReviewThreadAck || !review.IsPR() {
+		return
+	}
+	postCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
+	defer cancel()
+	if _, err := u.gh.PostPendingComment(postCtx, review.InstallationID, review.Owner, review.Repo, review.PRNumber,
+		body+"\n\n"+inProgressMarker); err != nil {
+		slog.Warn("failed to post skip notice", "error", err, "repo", review.Owner+"/"+review.Repo, "pr", review.PRNumber)
+	}
+}
+
 func (u *WebhookUsecase) repoDropReason(owner, repo string, rc domain.RepoConfig) string {
 	if u.cache != nil && !u.cache.Registered(owner, repo) {
 		return "repo not registered"
@@ -718,6 +743,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 			}
 			_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", "skip label "+lbl)
 			slog.Info("dropping job: skip label", "repo", review.Owner+"/"+review.Repo, "pr", review.PRNumber, "label", lbl)
+			u.postAutoSkipNotice(review, "Skipping automated review — this PR is labeled `"+lbl+"`. Remove the label or mention me to review it anyway.")
 			return domain.Review{}, nil
 		}
 	}
@@ -827,12 +853,13 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 	ctx = jobCtx
 
-	// Post the queued comment if we don't already have one and Check Runs are
-	// unavailable. Automatic reviews stay quiet when Check Runs are enabled;
-	// explicit human mentions receive a lightweight 👀 reaction after durable
-	// queue admission.
+	// Post the transient queued comment when the job has none yet. Automatic
+	// reviews get one whenever thread ack is on (the default) — the Check Run
+	// alone is invisible in the conversation timeline — or as the only signal
+	// when Check Runs are unavailable. Mention-triggered jobs rely on the
+	// mention ack instead, except when it's disabled and no Check Run exists.
 	hasCheck := queueStatus(ctx, u.gh, u.cfg, job)
-	if !hasCheck && job.PendingCommentID == 0 && (job.TriggerKind == "" || u.cfg.MentionAckMode == "disabled") {
+	if job.PendingCommentID == 0 && wantQueuedComment(u.cfg, job, hasCheck) {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
 		id, err := u.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
 			queuedBody(job, jobBudget(u.cfg, *job)))
@@ -1439,6 +1466,18 @@ func (u *WebhookUsecase) RetryJob(ctx context.Context, key string) (domain.Revie
 		"pr", job.PRNumber,
 	)
 	return *newJob, nil
+}
+
+// wantQueuedComment decides whether the transient "queued" comment is posted
+// at enqueue. Automatic jobs (no mention trigger) get one whenever thread ack
+// is enabled, or as a fallback when no Check Run was created. Mention-triggered
+// jobs are already acknowledged via the mention ack, so they only fall back to
+// the comment when that ack is disabled and no Check Run exists.
+func wantQueuedComment(cfg *config.Config, j *domain.Review, hasCheck bool) bool {
+	if j.TriggerKind == "" {
+		return cfg.ReviewThreadAck || !hasCheck
+	}
+	return !hasCheck && cfg.MentionAckMode == "disabled"
 }
 
 func queueStatus(ctx context.Context, gh *github.Client, cfg *config.Config, j *domain.Review) bool {
