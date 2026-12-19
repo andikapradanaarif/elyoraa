@@ -1,6 +1,7 @@
 import { useLocation, useNavigate } from "@solidjs/router";
 import type { ParentProps } from "solid-js";
 import { For, onSettled, Show } from "solid-js";
+import { Button } from "@/components";
 import { authApi, onAuthExpired } from "@/services/api";
 import { clearSession, getMember, hasSession } from "@/services/session";
 
@@ -38,11 +39,11 @@ export default function AppShell(props: ParentProps) {
 	}
 
 	return (
-		<div class="min-h-screen">
-			<header class="border-b border-neutral-200 bg-white">
+		<div class="min-h-screen bg-paper">
+			<header class="border-b border-line bg-paper-card">
 				<div class="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
 					<div class="flex items-center gap-6">
-						<span class="font-semibold tracking-tight">elyoraa console</span>
+						<span class="font-semibold tracking-tight text-ink">elyoraa console</span>
 						<nav class="flex items-center gap-1 text-sm">
 							<For each={NAV}>
 								{(item) => (
@@ -62,15 +63,11 @@ export default function AppShell(props: ParentProps) {
 					</div>
 					<div class="flex items-center gap-3 text-sm">
 						<Show when={getMember()}>
-							{(member) => <span class="text-neutral-500">{member().email}</span>}
+							{(member) => <span class="text-ink-3">{member().email}</span>}
 						</Show>
-						<button
-							type="button"
-							onClick={logout}
-							class="rounded border border-neutral-300 px-2.5 py-1.5 text-neutral-600 hover:bg-neutral-100"
-						>
+						<Button variant="outlined" size="sm" onClick={logout}>
 							Sign out
-						</button>
+						</Button>
 					</div>
 				</div>
 			</header>

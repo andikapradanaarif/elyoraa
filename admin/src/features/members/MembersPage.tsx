@@ -1,24 +1,32 @@
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createSignal, onSettled, Show } from "solid-js";
+import { Alert, Button, Chip, Input, Table, type TableColumn } from "@/components";
 import { ApiError, membersApi } from "@/services/api";
 import { getMember, type Member } from "@/services/session";
 import { timeAgo } from "@/services/format";
 
+interface MemberRow extends Member {
+	key: number;
+}
+
 /** Member management — invites and removals are master-admin only. */
 export default function MembersPage() {
-	const [members, setMembers] = createSignal<Member[]>([]);
+	const [members, setMembers] = createSignal<MemberRow[]>([]);
 	const [email, setEmail] = createSignal("");
 	const [error, setError] = createSignal("");
 	const [notice, setNotice] = createSignal("");
 	const [busy, setBusy] = createSignal(false);
+	const [loading, setLoading] = createSignal(true);
 
 	const isMaster = () => getMember()?.role === "admin";
 
 	async function load() {
 		try {
 			const res = await membersApi.list();
-			setMembers(res.members);
+			setMembers(res.members.map((m) => ({ ...m, key: m.id })));
 		} catch {
 			setError("failed to load members");
+		} finally {
+			setLoading(false);
 		}
 	}
 
@@ -57,86 +65,88 @@ export default function MembersPage() {
 		}
 	}
 
+	const columns: TableColumn<MemberRow>[] = [
+		{
+			label: "Email",
+			class: "min-w-[220px]",
+			fnDataIndex: (m) => m.email,
+			render: (m) => <span class="font-medium text-ink">{m.email}</span>,
+		},
+		{
+			label: "Role",
+			fnDataIndex: (m) => m.role,
+			render: (m) => (
+				<Chip size="sm" color={m.role === "admin" ? "indigo" : "grey"}>
+					{m.role}
+				</Chip>
+			),
+		},
+		{
+			label: "PIN",
+			fnDataIndex: (m) => (m.pin_set ? "set" : "pending"),
+			render: (m) => (
+				<span class={m.pin_set ? "text-ink-2" : "text-warning-600"}>{m.pin_set ? "set" : "not set yet"}</span>
+			),
+		},
+		{
+			label: "Invited by",
+			fnDataIndex: (m) => m.invited_by || "",
+			render: (m) => <span class="text-ink-2">{m.invited_by || "—"}</span>,
+		},
+		{
+			label: "Joined",
+			fnDataIndex: (m) => m.created_at,
+			render: (m) => <span class="whitespace-nowrap text-ink-2">{timeAgo(m.created_at)}</span>,
+		},
+		{
+			label: "",
+			class: "text-right",
+			fnDataIndex: () => "",
+			render: (m) => (
+				<Show when={isMaster() && m.role !== "admin" && m.id !== getMember()?.id}>
+					<Button variant="outlined" color="danger" size="sm" onClick={() => void remove(m)}>
+						Remove
+					</Button>
+				</Show>
+			),
+		},
+	];
+
 	return (
-		<div>
-			<h1 class="mb-4 text-lg font-semibold">Members</h1>
+		<div class="flex flex-col gap-4">
+			<h1 class="text-lg font-semibold text-ink">Members</h1>
 
 			<Show when={notice()}>
-				<p class="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">{notice()}</p>
+				<Alert severity="info">{notice()}</Alert>
 			</Show>
 			<Show when={error()}>
-				<p class="mb-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{error()}</p>
+				<Alert severity="error">{error()}</Alert>
 			</Show>
 
 			<Show when={isMaster()}>
-				<form onSubmit={invite} class="mb-4 flex items-end gap-2 text-sm">
-					<label class="flex flex-col gap-1">
-						<span class="text-xs text-neutral-500">Invite by email</span>
-						<input
-							type="email"
-							required
-							value={email()}
-							onInput={(e) => setEmail(e.currentTarget.value)}
-							placeholder="teammate@example.com"
-							class="w-72 rounded border border-neutral-300 px-2 py-1.5"
-						/>
-					</label>
-					<button
-						type="submit"
-						disabled={busy()}
-						class="rounded bg-neutral-900 px-3 py-1.5 text-white hover:bg-neutral-700 disabled:opacity-50"
-					>
-						{busy() ? "Inviting…" : "Invite"}
-					</button>
+				<form onSubmit={invite} class="flex items-end gap-3">
+					<Input
+						label="Invite by email"
+						type="email"
+						required
+						value={email()}
+						onInput={(e) => setEmail(e.currentTarget.value)}
+						placeholder="teammate@example.com"
+						wrapperClass="w-80"
+					/>
+					<Button type="submit" isLoading={busy()}>
+						Invite
+					</Button>
 				</form>
 			</Show>
 
-			<div class="overflow-x-auto rounded-lg border border-neutral-200 bg-white">
-				<table class="w-full text-sm">
-					<thead>
-						<tr class="border-b border-neutral-200 text-left text-xs text-neutral-500">
-							<th class="px-3 py-2 font-medium">Email</th>
-							<th class="px-3 py-2 font-medium">Role</th>
-							<th class="px-3 py-2 font-medium">PIN</th>
-							<th class="px-3 py-2 font-medium">Invited by</th>
-							<th class="px-3 py-2 font-medium">Joined</th>
-							<th class="px-3 py-2 font-medium" />
-						</tr>
-					</thead>
-					<tbody>
-						<For each={members()}>
-							{(m) => (
-								<tr class="border-b border-neutral-100 last:border-0">
-									<td class="px-3 py-2 font-medium">{m.email}</td>
-									<td class="px-3 py-2">
-										<span
-											class={`rounded px-1.5 py-0.5 text-xs font-medium ${
-												m.role === "admin" ? "bg-purple-100 text-purple-800" : "bg-neutral-100 text-neutral-700"
-											}`}
-										>
-											{m.role}
-										</span>
-									</td>
-									<td class="px-3 py-2 text-neutral-600">{m.pin_set ? "set" : "not set yet"}</td>
-									<td class="px-3 py-2 text-neutral-600">{m.invited_by || "—"}</td>
-									<td class="px-3 py-2 text-neutral-600">{timeAgo(m.created_at)}</td>
-									<td class="px-3 py-2 text-right">
-										<Show when={isMaster() && m.role !== "admin" && m.id !== getMember()?.id}>
-											<button
-												type="button"
-												onClick={() => void remove(m)}
-												class="rounded border border-red-300 px-2 py-1 text-xs text-red-700 hover:bg-red-50"
-											>
-												Remove
-											</button>
-										</Show>
-									</td>
-								</tr>
-							)}
-						</For>
-					</tbody>
-				</table>
-			</div>
+			<Table
+				tableId="members"
+				columns={columns}
+				dataSource={members()}
+				isLoading={loading()}
+				emptyText="No members yet."
+			/>
 		</div>
 	);
 }

@@ -1,0 +1,285 @@
+/* @story/ui — Paper & Ink Monochrome theme tokens + component animation styles.
+ *
+ * Aligned with @web/ (arfw.dev): ultra-light warm alabaster paper (#f6f6f4 /
+ * #fafaf8) paired with deep carbon reading ink (#111110 / #1b1b19) and sharp
+ * architectural hairlines (#e3e3de / #c9c9c2).
+ *
+ * Light is the default; a `.dark` class anywhere up the tree flips the role
+ * tokens so components stay theme-agnostic.
+ */
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+	/* Brand — monochrome carbon / graphite ink ramp */
+	--color-primary-50: #f6f6f4;
+	--color-primary-100: #efefec;
+	--color-primary-200: #e3e3de;
+	--color-primary-300: #c9c9c2;
+	--color-primary-400: #9a9a92;
+	--color-primary-500: #111110;
+	--color-primary-600: #242422;
+	--color-primary-700: #1b1b19;
+	--color-primary-800: #141413;
+	--color-primary-900: #0d0d0c;
+	--color-primary-950: #070706;
+
+	--color-secondary-50: #fafaf8;
+	--color-secondary-100: #f6f6f4;
+	--color-secondary-200: #efefec;
+	--color-secondary-300: #e3e3de;
+	--color-secondary-400: #c9c9c2;
+	--color-secondary-500: #7a7a74;
+	--color-secondary-600: #63635d;
+	--color-secondary-700: #4a4a45;
+	--color-secondary-800: #242422;
+	--color-secondary-900: #1b1b19;
+	--color-secondary-950: #111110;
+
+	/* Neutral — warm alabaster paper to deep carbon ink */
+	--color-neutral-50: #fafaf8;
+	--color-neutral-100: #f6f6f4;
+	--color-neutral-200: #efefec;
+	--color-neutral-300: #e3e3de;
+	--color-neutral-400: #c9c9c2;
+	--color-neutral-500: #7a7a74;
+	--color-neutral-600: #63635d;
+	--color-neutral-700: #4a4a45;
+	--color-neutral-800: #242422;
+	--color-neutral-900: #1b1b19;
+	--color-neutral-950: #111110;
+
+	/* Status — restrained editorial inks */
+	--color-danger-50: #fdf4f3;
+	--color-danger-100: #fbe4e1;
+	--color-danger-200: #f5c6c0;
+	--color-danger-300: #ea9c93;
+	--color-danger-400: #d96b5f;
+	--color-danger-500: #b42318;
+	--color-danger-600: #991b1b;
+	--color-danger-700: #7f1d1d;
+	--color-danger-800: #671818;
+	--color-danger-900: #521414;
+	--color-danger-950: #330b0b;
+
+	--color-success-50: #f3f7f4;
+	--color-success-100: #e1ece4;
+	--color-success-200: #c3d9c9;
+	--color-success-300: #99bfa5;
+	--color-success-400: #699c7a;
+	--color-success-500: #2f6b47;
+	--color-success-600: #235437;
+	--color-success-700: #1b432b;
+	--color-success-800: #163623;
+	--color-success-900: #122c1d;
+	--color-success-950: #0a1a11;
+
+	--color-warning-50: #faf7ef;
+	--color-warning-100: #f3ebd6;
+	--color-warning-200: #e4d4ad;
+	--color-warning-300: #d1b77c;
+	--color-warning-400: #b89448;
+	--color-warning-500: #9a7428;
+	--color-warning-600: #7f5d1e;
+	--color-warning-700: #664919;
+	--color-warning-800: #523b16;
+	--color-warning-900: #423014;
+	--color-warning-950: #291c0a;
+
+	--color-info-50: #f4f6f8;
+	--color-info-100: #e5eaef;
+	--color-info-200: #cbd5df;
+	--color-info-300: #a5b7c8;
+	--color-info-400: #7691aa;
+	--color-info-500: #4c6c8a;
+	--color-info-600: #3b5670;
+	--color-info-700: #2f465c;
+	--color-info-800: #273a4c;
+	--color-info-900: #21303f;
+	--color-info-950: #151f29;
+
+	/* Pink — chip palette slot */
+	--color-pink-50: #faf4f6;
+	--color-pink-100: #f4e6eb;
+	--color-pink-200: #e8cdd7;
+	--color-pink-300: #d6a9ba;
+	--color-pink-400: #bc7b94;
+	--color-pink-500: #9f5270;
+	--color-pink-600: #85405b;
+	--color-pink-700: #6e344b;
+	--color-pink-800: #5a2b3e;
+	--color-pink-900: #4a2434;
+	--color-pink-950: #2c131d;
+
+	/* Paper & Ink semantic roles (mirrors @web/ tokens) */
+	--color-paper: #f6f6f4;
+	--color-paper-subtle: #efefec;
+	--color-paper-card: #fafaf8;
+	--color-hairline: #e3e3de;
+	--color-hairline-strong: #c9c9c2;
+
+	/* Surface / line / text roles consumed by @story/ui components */
+	--color-primary: var(--color-primary-500);
+	--color-surface: #fafaf8;
+	--color-surface-alt: #f6f6f4;
+	--color-line: #e3e3de;
+	--color-line-strong: #c9c9c2;
+	--color-ink: #111110;
+	--color-ink-body: #1b1b19;
+	--color-ink-2: #4a4a45;
+	--color-ink-3: #63635d;
+	--color-on-primary: #fafaf8;
+
+	/* Editorial typography stack */
+	--font-serif: "Newsreader Variable", Georgia, "Times New Roman", serif;
+	--font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+	--font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+	--ease-editorial: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Dark theme — role tokens flip under a `.dark` class on any ancestor. */
+.dark {
+	--color-paper: #111110;
+	--color-paper-subtle: #1b1b19;
+	--color-paper-card: #161614;
+	--color-hairline: #2d2d2a;
+	--color-hairline-strong: #3f3f3b;
+	--color-surface: #161614;
+	--color-surface-alt: #111110;
+	--color-line: #2d2d2a;
+	--color-line-strong: #3f3f3b;
+	--color-ink: #f6f6f4;
+	--color-ink-body: #e3e3de;
+	--color-ink-2: #b5b5ae;
+	--color-ink-3: #8a8a82;
+	--color-primary: #f6f6f4;
+	--color-on-primary: #111110;
+}
+
+/* ── Ripple (Button, PaginationItem) ───────────────────────────────── */
+@keyframes shared-ripple {
+	from {
+		transform: translate(-50%, -50%) scale(0);
+		opacity: 0.2;
+	}
+	to {
+		transform: translate(-50%, -50%) scale(1);
+		opacity: 0;
+	}
+}
+
+.shared-ripple {
+	position: absolute;
+	pointer-events: none;
+	border-radius: 9999px;
+	background-color: currentColor;
+	opacity: 0.2;
+	width: var(--shared-ripple-size, 0px);
+	height: var(--shared-ripple-size, 0px);
+	left: var(--shared-ripple-x, 0px);
+	top: var(--shared-ripple-y, 0px);
+	transform: translate(-50%, -50%) scale(0);
+	animation: shared-ripple 650ms ease-out;
+}
+
+/* ── Dialog ────────────────────────────────────────────────────────── */
+:root {
+	--shared-dialog-duration: 80ms;
+}
+
+@keyframes sharedDialogBackdropIn {
+	from { opacity: 0; }
+	to { opacity: 0.35; }
+}
+@keyframes sharedDialogBackdropOut {
+	from { opacity: 0.35; }
+	to { opacity: 0; }
+}
+@keyframes sharedDialogPanelIn {
+	from {
+		opacity: 0;
+		transform: translateY(4px) scale(0.98);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+@keyframes sharedDialogPanelOut {
+	from {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+	to {
+		opacity: 0;
+		transform: translateY(4px) scale(0.98);
+	}
+}
+
+.shared-dialog-backdrop {
+	opacity: 0;
+	will-change: opacity;
+	animation: sharedDialogBackdropIn var(--shared-dialog-duration, 80ms) ease-out forwards;
+}
+.shared-dialog-panel {
+	opacity: 0;
+	transform: translateY(4px) scale(0.98);
+	will-change: opacity, transform;
+	animation: sharedDialogPanelIn var(--shared-dialog-duration, 80ms) ease-out forwards;
+}
+.shared-dialog-backdrop-out {
+	opacity: 0.35;
+	will-change: opacity;
+	animation: sharedDialogBackdropOut 80ms ease-out forwards;
+}
+.shared-dialog-panel-out {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+	will-change: opacity, transform;
+	animation: sharedDialogPanelOut 80ms ease-out forwards;
+}
+
+/* Table — expanded row panel */
+:root {
+	--shared-expanded-row-duration: 150ms;
+}
+
+@keyframes sharedExpandedRowIn {
+	from {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+@keyframes sharedExpandedRowOut {
+	from {
+		opacity: 1;
+		transform: translateY(0);
+	}
+	to {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
+}
+
+.shared-expanded-row-panel {
+	opacity: 0;
+	transform: translateY(-4px);
+	will-change: opacity, transform;
+	animation-name: sharedExpandedRowIn;
+	animation-duration: var(--shared-expanded-row-duration, 150ms);
+	animation-timing-function: ease-out;
+	animation-fill-mode: forwards;
+}
+
+.shared-expanded-row-panel-out {
+	animation-name: sharedExpandedRowOut;
+	animation-duration: var(--shared-expanded-row-duration, 150ms);
+	animation-timing-function: ease-out;
+	animation-fill-mode: forwards;
+}

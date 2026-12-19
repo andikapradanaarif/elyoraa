@@ -1,5 +1,6 @@
 import { useNavigate } from "@solidjs/router";
 import { createSignal, onSettled, Show } from "solid-js";
+import { Alert, Button, Input } from "@/components";
 import { ApiError, authApi } from "@/services/api";
 import { hasSession, setSession } from "@/services/session";
 
@@ -62,65 +63,56 @@ export default function LoginPage() {
 	}
 
 	return (
-		<div class="flex min-h-screen items-center justify-center bg-neutral-50 px-4">
-			<div class="w-full max-w-sm rounded-lg border border-neutral-200 bg-white p-6 shadow-sm">
-				<h1 class="mb-1 text-lg font-semibold tracking-tight">elyoraa console</h1>
-				<p class="mb-5 text-sm text-neutral-500">
+		<div class="flex min-h-screen items-center justify-center bg-paper px-4">
+			<div class="w-full max-w-sm rounded-[2px] border border-line bg-paper-card p-6 shadow-sm">
+				<h1 class="mb-1 text-lg font-semibold tracking-tight text-ink">elyoraa console</h1>
+				<p class="mb-5 text-sm text-ink-2">
 					{mode() === "setup" ? "Choose your PIN to finish setting up the account." : "Sign in with your email and PIN."}
 				</p>
 				<Show when={notice()}>
-					<p class="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">{notice()}</p>
+					<div class="mb-3">
+						<Alert severity="info">{notice()}</Alert>
+					</div>
 				</Show>
 				<Show when={error()}>
-					<p class="mb-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{error()}</p>
+					<div class="mb-3">
+						<Alert severity="error">{error()}</Alert>
+					</div>
 				</Show>
-				<form onSubmit={submit} class="flex flex-col gap-3">
-					<label class="flex flex-col gap-1 text-sm">
-						<span class="text-neutral-600">Email</span>
-						<input
-							type="email"
-							required
-							autocomplete="username"
-							value={email()}
-							onInput={(e) => setEmail(e.currentTarget.value)}
-							class="rounded border border-neutral-300 px-3 py-2 outline-none focus:border-neutral-900"
-						/>
-					</label>
-					<label class="flex flex-col gap-1 text-sm">
-						<span class="text-neutral-600">PIN</span>
-						<input
+				<form onSubmit={submit} class="flex flex-col gap-4">
+					<Input
+						label="Email"
+						type="email"
+						required
+						autoComplete="username"
+						value={email()}
+						onInput={(e) => setEmail(e.currentTarget.value)}
+					/>
+					<Input
+						label="PIN"
+						type="password"
+						required
+						inputMode="numeric"
+						maxLength={6}
+						autoComplete={mode() === "setup" ? "new-password" : "current-password"}
+						value={pin()}
+						onInput={(e) => setPin(e.currentTarget.value)}
+					/>
+					<Show when={mode() === "setup"}>
+						<Input
+							label="Confirm PIN"
 							type="password"
 							required
-							inputmode="numeric"
-							maxlength={6}
-							autocomplete={mode() === "setup" ? "new-password" : "current-password"}
-							value={pin()}
-							onInput={(e) => setPin(e.currentTarget.value)}
-							class="rounded border border-neutral-300 px-3 py-2 outline-none focus:border-neutral-900"
+							inputMode="numeric"
+							maxLength={6}
+							autoComplete="new-password"
+							value={confirm()}
+							onInput={(e) => setConfirm(e.currentTarget.value)}
 						/>
-					</label>
-					<Show when={mode() === "setup"}>
-						<label class="flex flex-col gap-1 text-sm">
-							<span class="text-neutral-600">Confirm PIN</span>
-							<input
-								type="password"
-								required
-								inputmode="numeric"
-								maxlength={6}
-								autocomplete="new-password"
-								value={confirm()}
-								onInput={(e) => setConfirm(e.currentTarget.value)}
-								class="rounded border border-neutral-300 px-3 py-2 outline-none focus:border-neutral-900"
-							/>
-						</label>
 					</Show>
-					<button
-						type="submit"
-						disabled={busy()}
-						class="mt-1 rounded bg-neutral-900 px-3 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
-					>
-						{busy() ? "Signing in…" : mode() === "setup" ? "Set PIN and sign in" : "Sign in"}
-					</button>
+					<Button type="submit" isLoading={busy()} class="mt-1">
+						{mode() === "setup" ? "Set PIN and sign in" : "Sign in"}
+					</Button>
 				</form>
 			</div>
 		</div>

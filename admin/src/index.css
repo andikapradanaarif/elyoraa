@@ -1,10 +1,20 @@
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
 
-:root {
-	font-family: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-}
+/* Paper & Ink monochrome tokens + component animation styles */
+@import "./components/styles.css";
 
-body {
-	@apply bg-neutral-50 text-neutral-900 antialiased;
+@layer base {
+	html {
+		background-color: var(--color-paper);
+		color: var(--color-ink);
+		font-family: var(--font-sans);
+		text-rendering: optimizeLegibility;
+		font-feature-settings: "kern" 1, "liga" 1;
+	}
+
+	a,
+	button {
+		cursor: pointer;
+	}
 }
