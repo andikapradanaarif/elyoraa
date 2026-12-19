@@ -117,6 +117,24 @@ func main() {
 	webhookUC := usecase.NewWebhookUsecase(cfg, githubClient, d, q, store, c, m)
 	h := handler.New(cfg, webhookUC, m)
 
+	// Web console: members and sessions live in Postgres, so the whole
+	// console is absent without DATABASE_URL. The master admin row is
+	// upserted at boot so the env-configured email can always complete
+	// first-login PIN setup.
+	var adminUC *usecase.AdminUsecase
+	var adminH *handler.AdminHandler
+	if db != nil {
+		adminStore := repository.NewAdminStore(db)
+		if cfg.MasterAdminEmail != "" {
+			if err := adminStore.EnsureMaster(ctx, cfg.MasterAdminEmail); err != nil {
+				slog.Warn("master admin bootstrap failed", "error", err)
+			}
+		}
+		registrar := usecase.NewProjectRegistrar(c, githubClient)
+		adminUC = usecase.NewAdminUsecase(cfg, adminStore, registrar)
+		adminH = handler.NewAdmin(adminUC, registrar, store, cfg.RegisteredRepos != "")
+	}
+
 	// Jobs recorded as "processing" at boot were killed mid-flight by the
 	// last shutdown — mark them failed (retryable via POST /jobs/retry) and
 	// fix their pending comments.
@@ -135,6 +153,9 @@ func main() {
 
 	mux := http.NewServeMux()
 	h.Register(mux)
+	if adminH != nil {
+		adminH.RegisterConsole(mux, h.FilterJobs)
+	}
 	handler := middleware.RequestID(mux)
 
 	srv := &http.Server{

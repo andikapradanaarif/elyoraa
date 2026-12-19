@@ -139,6 +139,29 @@ func (c *Client) InstallationToken(ctx context.Context, installationID int64) (s
 	return tok, nil
 }
 
+// FindInstallationID resolves the App's installation on a repository, using
+// the App-level (JWT) transport — the console needs this before the first
+// clone, when no per-repo installation ID is known yet.
+func (c *Client) FindInstallationID(ctx context.Context, owner, repo string) (int64, error) {
+	httpClient := &http.Client{Transport: c.apps, Timeout: 30 * time.Second}
+	opts := []go_github.ClientOptionsFunc{go_github.WithHTTPClient(httpClient)}
+	if c.baseURL != "" {
+		opts = append(opts, go_github.WithEnterpriseURLs(c.baseURL, c.baseURL+"/uploads"))
+	}
+	client, err := go_github.NewClient(opts...)
+	if err != nil {
+		return 0, err
+	}
+	inst, resp, err := client.Apps.GetRepositoryInstallation(ctx, owner, repo)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return 0, fmt.Errorf("the GitHub App is not installed on %s/%s", owner, repo)
+		}
+		return 0, fmt.Errorf("find installation: %w", err)
+	}
+	return inst.GetID(), nil
+}
+
 // GetPRMetadata checks the current revision without downloading patches.
 func (c *Client) GetPRMetadata(ctx context.Context, installationID int64, owner, repo string, number int) (*PRInfo, error) {
 	client := c.installationClient(ctx, installationID)

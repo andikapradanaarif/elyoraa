@@ -97,3 +97,50 @@ func (s *PostgresWebhookStore) DeleteOlderThan(ctx context.Context, cutoff time.
 	}
 	return tag.RowsAffected(), nil
 }
+
+// ActivityEntry is one webhook-audit row for the console activity feed.
+type ActivityEntry struct {
+	DeliveryID string    `json:"delivery_id"`
+	EventType  string    `json:"event_type"`
+	Action     string    `json:"action"`
+	Owner      string    `json:"owner"`
+	Repo       string    `json:"repo"`
+	PRNumber   int       `json:"pr_number"`
+	Status     string    `json:"status"`
+	Error      string    `json:"error"`
+	ReceivedAt time.Time `json:"received_at"`
+}
+
+// ListRecent returns audit rows newest-first, optionally filtered by repo
+// (owner/repo) and event type. Implemented only by the Postgres store — the
+// console feed is unavailable without DATABASE_URL.
+func (s *PostgresWebhookStore) ListRecent(ctx context.Context, limit int, repo, eventType string) ([]ActivityEntry, error) {
+	if s.pool == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT delivery_id, event_type, coalesce(action,''), coalesce(owner,''), coalesce(repo,''),
+			coalesce(pr_number,0), coalesce(status,''), coalesce(error,''), received_at
+		FROM webhook_events
+		WHERE ($1 = '' OR owner || '/' || repo = $1)
+		  AND ($2 = '' OR event_type = $2)
+		ORDER BY received_at DESC
+		LIMIT $3`, repo, eventType, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ActivityEntry{}
+	for rows.Next() {
+		var e ActivityEntry
+		if err := rows.Scan(&e.DeliveryID, &e.EventType, &e.Action, &e.Owner, &e.Repo,
+			&e.PRNumber, &e.Status, &e.Error, &e.ReceivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}

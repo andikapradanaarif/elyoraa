@@ -106,3 +106,26 @@ func (h *Handler) ReviewAttempts(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, report)
 }
+
+// FilterJobs projects tracked jobs with console filters: status, job type,
+// owner/repo, and PR number. Shared by the operator and console routes.
+func (h *Handler) FilterJobs(r *http.Request, status, jobType, repo string, pr int) []map[string]any {
+	jobs := h.uc.ListJobs(r.Context())
+	out := make([]map[string]any, 0, len(jobs))
+	for _, j := range jobs {
+		if status != "" && j.Status != status {
+			continue
+		}
+		if jobType != "" && j.Type != jobType {
+			continue
+		}
+		if repo != "" && j.Owner+"/"+j.Repo != repo {
+			continue
+		}
+		if pr != 0 && j.PRNumber != pr {
+			continue
+		}
+		out = append(out, jobRecordJSON(j))
+	}
+	return out
+}

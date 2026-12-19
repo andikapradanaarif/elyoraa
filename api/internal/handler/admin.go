@@ -1,0 +1,300 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/andikapradanaarif/elyoraa/internal/repository"
+	"github.com/andikapradanaarif/elyoraa/internal/usecase"
+)
+
+// AdminHandler exposes the web console API. Every route except login and
+// PIN setup requires a member session; member management additionally
+// requires the master admin role.
+type AdminHandler struct {
+	uc               *usecase.AdminUsecase
+	registrar        *usecase.ProjectRegistrar
+	store            repository.WebhookStore
+	explicitRegistry bool
+	listJobsFn       func(r *http.Request, status, jobType, repo string, pr int) []map[string]any
+}
+
+// NewAdmin creates the console handler. A nil usecase means DATABASE_URL is
+// unset and every console route answers 404.
+func NewAdmin(uc *usecase.AdminUsecase, registrar *usecase.ProjectRegistrar, store repository.WebhookStore, explicitRegistry bool) *AdminHandler {
+	return &AdminHandler{uc: uc, registrar: registrar, store: store, explicitRegistry: explicitRegistry}
+}
+
+// RegisterConsole adds the console routes to the mux. listJobs adapts the
+// operator job query so the console can filter by status, type, repo and PR.
+func (a *AdminHandler) RegisterConsole(mux *http.ServeMux, listJobs func(r *http.Request, status, jobType, repo string, pr int) []map[string]any) {
+	a.listJobsFn = listJobs
+	mux.HandleFunc("POST /admin/api/auth/login", a.login)
+	mux.HandleFunc("POST /admin/api/auth/setup-pin", a.setupPIN)
+	mux.HandleFunc("POST /admin/api/auth/logout", a.requireMember(a.logout))
+	mux.HandleFunc("GET /admin/api/auth/me", a.requireMember(a.me))
+	mux.HandleFunc("GET /admin/api/members", a.requireMember(a.listMembers))
+	mux.HandleFunc("POST /admin/api/members", a.requireMaster(a.inviteMember))
+	mux.HandleFunc("DELETE /admin/api/members/{id}", a.requireMaster(a.removeMember))
+	mux.HandleFunc("GET /admin/api/projects", a.requireMember(a.listProjects))
+	mux.HandleFunc("POST /admin/api/projects", a.requireMember(a.addProject))
+	mux.HandleFunc("DELETE /admin/api/projects/{owner}/{repo}", a.requireMember(a.removeProject))
+	mux.HandleFunc("GET /admin/api/jobs", a.requireMember(a.listJobs))
+	mux.HandleFunc("GET /admin/api/activities", a.requireMember(a.activities))
+}
+
+type ctxKey string
+
+const (
+	memberKey ctxKey = "admin-member"
+	tokenKey  ctxKey = "admin-token"
+)
+
+func (a *AdminHandler) available(w http.ResponseWriter, r *http.Request) bool {
+	if a.uc == nil {
+		http.NotFound(w, r)
+		return false
+	}
+	return true
+}
+
+func bearerToken(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	return ""
+}
+
+func (a *AdminHandler) requireMember(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.available(w, r) {
+			return
+		}
+		token := bearerToken(r)
+		m, err := a.uc.Authenticate(r.Context(), token)
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="elyoraa-console"`)
+			writeErr(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		ctx := context.WithValue(r.Context(), memberKey, m)
+		ctx = context.WithValue(ctx, tokenKey, token)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+func (a *AdminHandler) requireMaster(next http.HandlerFunc) http.HandlerFunc {
+	return a.requireMember(func(w http.ResponseWriter, r *http.Request) {
+		if memberOf(r).Role != "admin" {
+			writeErr(w, http.StatusForbidden, "master admin only")
+			return
+		}
+		next(w, r)
+	})
+}
+
+func memberOf(r *http.Request) repository.AdminMember {
+	m, _ := r.Context().Value(memberKey).(repository.AdminMember)
+	return m
+}
+
+func sessionTokenOf(r *http.Request) string {
+	t, _ := r.Context().Value(tokenKey).(string)
+	return t
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func memberJSON(m repository.AdminMember) map[string]any {
+	return map[string]any{
+		"id":         m.ID,
+		"email":      m.Email,
+		"role":       m.Role,
+		"invited_by": m.InvitedBy,
+		"created_at": m.CreatedAt,
+		"pin_set":    m.PinHash != "",
+	}
+}
+
+type loginRequest struct {
+	Email string `json:"email"`
+	PIN   string `json:"pin"`
+}
+
+func (a *AdminHandler) login(w http.ResponseWriter, r *http.Request) {
+	if !a.available(w, r) {
+		return
+	}
+	var req loginRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	token, m, err := a.uc.Login(r.Context(), strings.TrimSpace(req.Email), req.PIN)
+	switch {
+	case errors.Is(err, usecase.ErrPINSetupNeeded):
+		writeErr(w, http.StatusConflict, "pin setup required")
+	case errors.Is(err, usecase.ErrLoginLocked):
+		writeErr(w, http.StatusTooManyRequests, "too many failed attempts — try again later")
+	case err != nil:
+		writeErr(w, http.StatusUnauthorized, "unknown email or wrong pin")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"token": token, "member": memberJSON(m)})
+	}
+}
+
+func (a *AdminHandler) setupPIN(w http.ResponseWriter, r *http.Request) {
+	if !a.available(w, r) {
+		return
+	}
+	var req loginRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	token, m, err := a.uc.SetupPIN(r.Context(), strings.TrimSpace(req.Email), req.PIN)
+	switch {
+	case errors.Is(err, usecase.ErrInvalidPIN):
+		writeErr(w, http.StatusBadRequest, "pin must be exactly 6 digits")
+	case errors.Is(err, usecase.ErrPINAlreadySet):
+		writeErr(w, http.StatusConflict, "pin already set — log in instead")
+	case err != nil:
+		writeErr(w, http.StatusUnauthorized, "unknown email")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"token": token, "member": memberJSON(m)})
+	}
+}
+
+func (a *AdminHandler) logout(w http.ResponseWriter, r *http.Request) {
+	_ = a.uc.Logout(r.Context(), sessionTokenOf(r))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *AdminHandler) me(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"member": memberJSON(memberOf(r))})
+}
+
+func (a *AdminHandler) listMembers(w http.ResponseWriter, r *http.Request) {
+	members, err := a.uc.Members(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list failed")
+		return
+	}
+	out := make([]map[string]any, 0, len(members))
+	for _, m := range members {
+		out = append(out, memberJSON(m))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"members": out})
+}
+
+func (a *AdminHandler) inviteMember(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	m, err := a.uc.Invite(r.Context(), strings.TrimSpace(req.Email), memberOf(r).Email)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"member": memberJSON(m)})
+}
+
+func (a *AdminHandler) removeMember(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	if id == memberOf(r).ID {
+		writeErr(w, http.StatusBadRequest, "cannot remove yourself")
+		return
+	}
+	if err := a.uc.RemoveMember(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "remove failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *AdminHandler) listProjects(w http.ResponseWriter, r *http.Request) {
+	projects, err := a.registrar.List(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": projects, "explicit_registry": a.explicitRegistry})
+}
+
+func (a *AdminHandler) addProject(w http.ResponseWriter, r *http.Request) {
+	if a.explicitRegistry {
+		writeErr(w, http.StatusConflict, "REGISTERED_REPOS is set — manage the registry in the environment instead")
+		return
+	}
+	var req struct {
+		Owner string `json:"owner"`
+		Repo  string `json:"repo"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	req.Owner, req.Repo = strings.TrimSpace(req.Owner), strings.TrimSpace(req.Repo)
+	if err := a.registrar.Register(r.Context(), req.Owner, req.Repo); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"cloning": true, "repo": req.Owner + "/" + req.Repo})
+}
+
+func (a *AdminHandler) removeProject(w http.ResponseWriter, r *http.Request) {
+	owner, repo := r.PathValue("owner"), r.PathValue("repo")
+	if err := a.registrar.Remove(owner, repo); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	a.registrar.ClearFailed(owner + "/" + repo)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listJobs serves the console's filtered job query.
+func (a *AdminHandler) listJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	pr, _ := strconv.Atoi(q.Get("pr"))
+	jobs := a.listJobsFn(r, q.Get("status"), q.Get("type"), q.Get("repo"), pr)
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+// activityLister is implemented by the Postgres webhook store — the console
+// feed is unavailable without DATABASE_URL.
+type activityLister interface {
+	ListRecent(ctx context.Context, limit int, repo, eventType string) ([]repository.ActivityEntry, error)
+}
+
+func (a *AdminHandler) activities(w http.ResponseWriter, r *http.Request) {
+	l, ok := a.store.(activityLister)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, "activity feed requires DATABASE_URL")
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	entries, err := l.ListRecent(r.Context(), limit, q.Get("repo"), q.Get("type"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"activities": entries})
+}
