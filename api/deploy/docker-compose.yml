@@ -38,6 +38,23 @@ services:
     tmpfs:
       - /tmp/elyoraa
 
+  # Web console (admin SPA): Solid app served by nginx, proxying /admin/api
+  # to elyoraa. Requires DATABASE_URL (members live in Postgres) and
+  # MASTER_ADMIN_EMAIL for the bootstrap account. Deploy the registry image
+  # with ELYORAA_ADMIN_IMAGE=ghcr.io/<owner>/elyoraa-admin:<sha>.
+  admin:
+    build:
+      context: ../../admin
+    image: ${ELYORAA_ADMIN_IMAGE:-elyoraa-admin}
+    container_name: elyoraa-admin
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    environment:
+      API_UPSTREAM: http://elyoraa:8080
+    depends_on:
+      - elyoraa
+
   # Optional Postgres for QUEUE_BACKEND=postgres (multi-replica / HA mode).
   # Enable with: docker compose --profile db up -d
   # and set DATABASE_URL=postgres://elyoraa:${POSTGRES_PASSWORD:-changeme}@db:5432/elyoraa
