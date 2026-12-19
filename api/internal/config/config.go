@@ -15,6 +15,7 @@ import (
 type Config struct {
 	CheckRuns             bool
 	ReviewThreadAck       bool          // post thread-visible lifecycle comments for auto-reviews (default true)
+	MasterAdminEmail      string        // console bootstrap account — first login sets the PIN
 	MentionAckMode        string        // "reaction" (default), "comment", or "disabled"
 	MentionBareCommands   bool          // opt-in strict leading bare-handle commands (default false)
 	CheckProgressInterval time.Duration // minimum interval between in-progress Check Run updates (default 2m; 0 disables)
@@ -117,6 +118,7 @@ func Load() (*Config, error) {
 		WorkspaceBase:         getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
 		CheckRuns:             getBool("GITHUB_CHECK_RUNS", false),
 		ReviewThreadAck:       getBool("REVIEW_THREAD_ACK", true),
+		MasterAdminEmail:      os.Getenv("MASTER_ADMIN_EMAIL"),
 		MentionAckMode:        strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
 		MentionBareCommands:   getBool("MENTION_BARE_COMMANDS", false),
 		CheckProgressInterval: getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
