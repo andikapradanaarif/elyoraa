@@ -49,7 +49,7 @@ flowchart TD
   marker is needed on older PRs.
 - Omitted text changes require a scoped diff. Serve cached GitHub hunks or
   request the pinned Git diff when hunks are absent. Track contiguous
-  64 KiB pages per attempt. A skipped page, failed read or truncated local
+  64 KiB pages per attempt. Cache the most recent scoped local diff up to 1 MiB. Larger local diffs stay incomplete. A skipped page, failed read or truncated local
   Git result leaves coverage incomplete. Generated paths and zero-churn
   entries without hunks still require the manifest audit. The six checks
   and depth of reasoning are self-reported. The receipt records bytes served.
@@ -97,15 +97,14 @@ studies do not establish their numerical values.
   most 10 changed lines costs at most 20 for each subsequent copy.
 
 Divide total effort by the calibrated rate and round up to whole minutes.
-The worker keeps the enqueue rate so rounding cannot compound. Completed
-reviews supply up to 30 recent samples, preferring final attempt time.
-Calibration needs five valid samples. It tries the repository, then the
-global pool, then the configured fallback. The learned median is limited
-to 30–400 equivalent lines per minute. Older records use their original
-line counts. The separate attempt history retains repeated reviews of the
-same SHA. Elyoraa checks up to 60 recent runs for the repository and
-uses at most 30 eligible samples. Five completed reviews in that window
-supply the median in preference to the latest-job estimate.
+The worker keeps the enqueue rate so rounding cannot compound. Only the
+attempt journal supplies calibration samples. Filter by repository and
+configured model, then try the same model globally, then the configured
+rate. Pin `CRUSH_MODEL` when switching providers. With an implicit model
+the latest available reported model is a hint until another run completes.
+Read at most 60 records per lookup and use at most 30 eligible samples.
+Five completed reviews supply a median clamped to 30–400 equivalent lines
+per minute. Repeated reviews of one revision are independent observations.
 
 A timeout gives a lower bound on required time. It supplies no completed
 throughput sample. Count it as time pressure, along with partial coverage

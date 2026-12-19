@@ -1,10 +1,14 @@
 package queue
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/andikapradanaarif/elyoraa/internal/domain"
 )
 
 func checkJournal(t *testing.T, j *Journal) {
@@ -80,4 +84,128 @@ func TestJournal(t *testing.T) {
 		checkJournal(t, &Journal{pool: pool})
 		checkReplay(t, &Journal{pool: pool})
 	})
+}
+
+func TestBoltDoneOnlyRemovesItsOwnDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	db, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a := domain.Review{JobKey: "same", DeliveryID: "a"}
+	b := a
+	b.DeliveryID = "b"
+	for _, j := range []domain.Review{a, b} {
+		if !db.Put(ctx, j) {
+			t.Fatal("put failed")
+		}
+		if _, ok := db.Next(ctx); !ok {
+			t.Fatal("claim failed")
+		}
+	}
+	db.MarkDone(ctx, a)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if j, ok := db.Next(ctx); !ok || j.DeliveryID != "b" {
+		t.Fatalf("recovered %v %v", j, ok)
+	}
+}
+
+func TestSharedMentionLimit(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, "TRUNCATE mention_hits"); err != nil {
+		t.Fatal(err)
+	}
+	a, b := NewPostgresBackend(pool, "a", time.Minute), NewPostgresBackend(pool, "b", time.Minute)
+	defer a.Close()
+	defer b.Close()
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	for i := range 12 {
+		worker := []*PostgresBackend{a, b}[i%2]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := worker.AllowMention(ctx, "user@repo", 3, time.Hour)
+			if err != nil {
+				t.Error(err)
+			} else if ok {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 3 {
+		t.Fatalf("accepted %d mentions", wins.Load())
+	}
+	if _, err := pool.Exec(ctx, "UPDATE mention_hits SET hit_at=now()-interval '2 hours'"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := b.AllowMention(ctx, "user@repo", 3, time.Hour); err != nil || !ok {
+		t.Fatalf("expired: %v %v", ok, err)
+	}
+}
+
+func TestProposalAndInteractiveLanes(t *testing.T) {
+	for _, kind := range []string{"memory", "file", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var b Backend
+			switch kind {
+			case "memory":
+				b = NewMemoryBackend(5)
+			case "file":
+				db, err := OpenBoltDB(filepath.Join(t.TempDir(), "q"), 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b = db
+			case "postgres":
+				pool := testPool(t)
+				if _, err := pool.Exec(ctx, "TRUNCATE split_proposals"); err != nil {
+					t.Fatal(err)
+				}
+				b = NewPostgresBackend(pool, "lane", time.Minute)
+			}
+			defer b.Close()
+			q := NewWithBackend(1, nil, nil, b)
+			q.SetRespondWorkers(1)
+			if !q.Submit(ctx, domain.Review{JobKey: "o/r/1/head", Type: "review"}) || !q.Submit(ctx, domain.Review{JobKey: "respond/o/r/1/3", Type: "respond"}) {
+				t.Fatal("enqueue")
+			}
+			if j, ok := b.(laneBackend).nextRespond(ctx); !ok || !j.IsRespond() {
+				t.Fatal("interactive worker claimed review")
+			}
+			if j, ok := b.Next(ctx); !ok || !j.IsReview() {
+				t.Fatal("review worker blocked")
+			}
+			p := Proposal{ID: "v1", Status: "open", Head: "head", Base: "base", Issues: []domain.ProposedIssue{{Title: "visible"}}}
+			store := q.Journal()
+			if err := store.ReplaceProposal(ctx, "o/r#1", Proposal{}, p); err != nil {
+				t.Fatal(err)
+			}
+			next := p
+			next.Status = "accepted"
+			if err := store.ReplaceProposal(ctx, "o/r#1", p, next); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.ReplaceProposal(ctx, "o/r#1", p, next); err != ErrProposalChanged {
+				t.Fatal("stale update", err)
+			}
+			got, err := store.Proposal(ctx, "o/r#1")
+			if err != nil || got.Status != "accepted" || got.Issues[0].Title != "visible" {
+				t.Fatal(err)
+			}
+		})
+	}
 }

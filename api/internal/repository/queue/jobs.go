@@ -30,31 +30,24 @@ const (
 // JobRecord is a persisted record of a review job's lifecycle. The full job
 // payload is stored so a failed job can be retried without a new webhook.
 type JobRecord struct {
-	JobKey     string   `json:"job_key"`
-	DeliveryID string   `json:"delivery_id,omitempty"`
-	Type       string   `json:"type,omitempty"`
-	Owner      string   `json:"owner"`
-	Repo       string   `json:"repo"`
-	PRNumber   int      `json:"pr_number"`
-	Status     string   `json:"status"`
-	Error      string   `json:"error,omitempty"`
-	Attempts   int      `json:"attempts"`
-	Actions    []string `json:"actions,omitempty"` // respond job: action types the agent declared
-	// RefinedLines is the generated-excluded line count measured after GetPR.
-	// Kept separate from Job.SizeLines (the enqueue-time payload estimate) so
-	// a manual retry rescales from the same base the webhook recorded.
-	RefinedLines int           `json:"refined_lines,omitempty"`
-	Job          domain.Review `json:"-"` // stored for manual retry
-	EnqueuedAt   time.Time     `json:"enqueued_at"`
-	StartedAt    *time.Time    `json:"started_at,omitempty"`
-	FinishedAt   *time.Time    `json:"finished_at,omitempty"`
+	JobKey     string        `json:"job_key"`
+	DeliveryID string        `json:"delivery_id,omitempty"`
+	Type       string        `json:"type,omitempty"`
+	Owner      string        `json:"owner"`
+	Repo       string        `json:"repo"`
+	PRNumber   int           `json:"pr_number"`
+	Status     string        `json:"status"`
+	Error      string        `json:"error,omitempty"`
+	Attempts   int           `json:"attempts"`
+	Actions    []string      `json:"actions,omitempty"` // respond job: action types the agent declared
+	Job        domain.Review `json:"-"`                 // stored for manual retry
+	EnqueuedAt time.Time     `json:"enqueued_at"`
+	StartedAt  *time.Time    `json:"started_at,omitempty"`
+	FinishedAt *time.Time    `json:"finished_at,omitempty"`
 	// DurationSeconds is execution time (pickup → finish), excluding queue
 	// wait. Populated on completion for rate calibration.
-	DurationSeconds int64 `json:"duration_seconds,omitempty"`
-	// AttemptSeconds is the duration of the final successful Crush attempt —
-	// retry backoff excluded. Calibration prefers it over DurationSeconds.
-	AttemptSeconds int64     `json:"attempt_seconds,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	DurationSeconds int64     `json:"duration_seconds,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // jobRecordWire is the on-disk representation including the full job payload.
@@ -95,16 +88,13 @@ type JobTracker interface {
 // actions, refined size, phase transitions, attempt timing — written to the
 // record by the worker.
 type JobAnnotation struct {
-	DeliveryID   string // ignore late writes from a superseded delivery sharing the same job key
-	ReviewEffort int    // worker-measured equivalent lines for calibration
-	Actions      []string
-	RefinedLines int
+	DeliveryID string // ignore late writes from a superseded delivery sharing the same job key
+
+	Actions []string
+
 	// Type updates the record's job type — a gate that triaged to "review"
 	// must read as a review for audit and rate calibration.
 	Type string
-	// AttemptSeconds records the final successful Crush attempt duration so
-	// calibration measures work time, not retry/backoff wall time.
-	AttemptSeconds int64
 }
 
 // NewJobTracker returns a persistent tracker when the backend is BoltDB-backed,
@@ -235,18 +225,9 @@ func (m *MemoryJobTracker) Annotate(_ context.Context, key string, a JobAnnotati
 	if len(a.Actions) > 0 {
 		rec.Actions = a.Actions
 	}
-	if a.ReviewEffort > 0 {
-		rec.Job.ReviewEffort = a.ReviewEffort
-	}
-	if a.RefinedLines > 0 {
-		rec.RefinedLines = a.RefinedLines
-	}
 	if a.Type != "" {
 		rec.Type = a.Type
 		rec.Job.Type = a.Type
-	}
-	if a.AttemptSeconds > 0 {
-		rec.AttemptSeconds = a.AttemptSeconds
 	}
 	rec.UpdatedAt = time.Now()
 }
@@ -393,18 +374,9 @@ func (t *BoltJobTracker) Annotate(_ context.Context, key string, a JobAnnotation
 		if len(a.Actions) > 0 {
 			w.Actions = a.Actions
 		}
-		if a.ReviewEffort > 0 {
-			w.Job.ReviewEffort = a.ReviewEffort
-		}
-		if a.RefinedLines > 0 {
-			w.RefinedLines = a.RefinedLines
-		}
 		if a.Type != "" {
 			w.Type = a.Type
 			w.Job.Type = a.Type
-		}
-		if a.AttemptSeconds > 0 {
-			w.AttemptSeconds = a.AttemptSeconds
 		}
 		w.UpdatedAt = time.Now()
 		data, err := json.Marshal(w)

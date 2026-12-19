@@ -1,11 +1,11 @@
 package startup
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 )
@@ -79,11 +79,14 @@ func checkWritableDir(name, path string) CheckResult {
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		return CheckResult{Name: name, OK: false, Message: err.Error()}
 	}
-	tmp := filepath.Join(path, ".elyoraa-write-test")
-	if err := os.WriteFile(tmp, []byte("ok"), 0o600); err != nil {
-		return CheckResult{Name: name, OK: false, Message: err.Error()}
+	tmp, err := os.CreateTemp(path, ".elyoraa-write-test-*")
+	if err != nil {
+		return CheckResult{Name: name, Message: err.Error()}
 	}
-	_ = os.Remove(tmp)
+	_, err = tmp.WriteString("ok")
+	if err = errors.Join(err, tmp.Close(), os.Remove(tmp.Name())); err != nil {
+		return CheckResult{Name: name, Message: err.Error()}
+	}
 	return CheckResult{Name: name, OK: true, Message: path}
 }
 

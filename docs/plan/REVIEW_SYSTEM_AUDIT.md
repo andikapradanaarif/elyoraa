@@ -57,6 +57,15 @@ appear in `model_tries_ms`. The last try supplies `model_ms`. Queue wait,
 elapsed worker time, recheck duration, file coverage, outcome, changed
 lines, calibrated rate and effort are separate fields. The manifest can
 be truncated, in which case changed lines cover only listed files.
+The discovery record includes model, review ID, severity by cause, prompt
+revision, tool calls and retractions. The pinned Crush fork writes
+`CRUSH_EVAL_TELEMETRY` into a private temporary directory. The journal
+sums discovery token counts across reported attempts. Check `usage_reports`
+against `tries` before interpreting zeros or comparing costs. Interrupted
+attempts may have no report. Reaction events on verified bot comments use
+`reaction:<delivery>` keys in the operations journal. Join on review ID
+when the event provides it. No reaction changes the verdict.
+
 Setup failures before the review stage, split-only jobs and crashes before
 the final journal write have no entry. Recording failures are logged.
 
@@ -92,7 +101,29 @@ the number introduced later and the false share of distinct reported
 causes. Undefined ratios return null. Labels stay local. The measurement
 does not affect discovery or approval.
 
+## Review and routing safeguards
+
+- A mention requires a standalone `@handle`. An acceptance without permission
+  or a matching split proposal goes through normal budget routing.
+- With the PostgreSQL queue, migration `004` adds a shared sliding window
+  for mentions. Use the same limit and window on all replicas. Failure to
+  reserve capacity stops the mention. File and memory queues count locally.
+- The server excludes application secrets from Crush and passes the mem0
+  credential only to memory-enabled runs. Provider configuration remains
+  trusted. Git content requests require one file. Non-review sessions can
+  also inspect summary statistics and commit history without patches.
+- A saved blocker followed by an empty final verdict records
+  `checkpoint_conflict` and produces a partial report. This signal includes
+  legitimate corrections. It needs human evaluation before changing the
+  approval rule.
+
 ## Issue write recovery
+
+On a non-PR issue, both routers require collaborator permissions and an
+earlier completed conversation before creating issues. Keyword jobs
+capture this evidence before the next job overwrites the same tracker
+key. This check establishes prior conversation only. The model still
+interprets the proposal and acceptance.
 
 After authorization, freeze the first redacted issue batch per delivery.
 Reserve a separate key per source repository, source number and normalized
@@ -108,9 +139,15 @@ If there is no verified match, the operation stays pending and the batch
 stops. Inspect GitHub and the operation ID in server logs. This deliberately
 avoids a second write after a lost response. A crash before the request or
 a definitive rejection can also leave a pending key requiring manual
-reconciliation. The initial proposal remains conversational. The journal
-freezes the first authorized creation batch, which may differ from that
-proposal.
+reconciliation.
+
+Migration 005 stores an active proposal per PR. Its version binds the
+head, base, delivery and rendered issue list. Publication moves through
+`publishing` to `open` only after GitHub acknowledges the comment. A new
+version supersedes that slot. Acceptance atomically marks the version
+`accepted` and the same delivery can resume through the write journal.
+Request a fresh split if publication was interrupted. The issue-thread
+analysis workflow still uses conversational proposals.
 
 The file backend keeps both journals in BoltDB. PostgreSQL uses migration
 003. The memory backend loses both journals on restart. Memory and BoltDB

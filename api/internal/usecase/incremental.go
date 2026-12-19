@@ -19,12 +19,22 @@ func sameReviewTarget(before, now *github.PRInfo) bool {
 		now.Title == before.Title && now.Body == before.Body
 }
 
+func protectedPatch(f *github.FileInfo) bool {
+	return crushSensitivePath(f.Path) || crushSensitivePath(f.PreviousPath)
+}
+func omitPatch(f *github.FileInfo) bool {
+	return f.MetadataOnly || isGeneratedPath(f.Path) || protectedPatch(f)
+}
+func compactPatch(pr *github.PRInfo) bool {
+	return pr.PatchTooBig || slices.ContainsFunc(pr.Files, omitPatch)
+}
+
 // Prefer complete per-file hunks over a truncated diff. If the PR is
-// oversized, pack small patches first to minimize follow-up Git calls.
+// oversized, pack small patches first to maximize the number of complete patches.
 func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
 	var missing []string
 	files := pr.Files
-	if !pr.PatchTooBig {
+	if !compactPatch(pr) {
 		for _, f := range files {
 			if f.Patch == "" {
 				missing = append(missing, f.Path)
@@ -37,7 +47,7 @@ func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
 	type candidate struct{ index, size int }
 	var choices []candidate
 	for i, f := range files {
-		if f.Patch == "" || isGeneratedPath(f.Path) {
+		if f.Patch == "" || omitPatch(f) {
 			continue
 		}
 		choices = append(choices, candidate{i, len(f.Patch) + len(fmt.Sprintf("[%d]\n\n", i))})
@@ -53,6 +63,9 @@ func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
 	}
 	var buf strings.Builder
 	for i, f := range files {
+		if omitPatch(f) {
+			continue
+		}
 		if !included[i] {
 			missing = append(missing, f.Path)
 			continue
@@ -84,7 +97,7 @@ func prepareRecheck(ctx context.Context, root string, j *domain.Review, pr *gith
 	}
 	manifest := map[string]bool{}
 	for _, f := range pr.Files {
-		manifest[f.Path] = true
+		manifest[f.Path] = !omitPatch(f)
 	}
 	touched := map[string]bool{}
 	safePatch := true

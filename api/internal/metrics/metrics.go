@@ -74,6 +74,11 @@ func (r *Registry) IncJobOutcome(jobType, outcome string) {
 // IncRespondAction records a respond-agent declared action:
 // elyoraa_respond_actions_total{action="request_review"}.
 func (r *Registry) IncRespondAction(action string) {
+	switch action {
+	case "request_review", "request_split", "request_issue_analysis", "create_issues":
+	default:
+		action = "unknown"
+	}
 	r.incLabeled("elyoraa_respond_actions_total", "action", action)
 }
 

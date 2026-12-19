@@ -1,5 +1,12 @@
 > Runtime update: elyoraa now uses the installed [Crush fork](https://github.com/andikapradanaarif/crush). The historical Devin CLI/config/sandbox details below are superseded by [the current runtime notes](../../api/README.md#crush-runtime).
 
+> **Implementation update.** The design below describes the original routing
+> protocol. Current PR issue creation uses a saved proposal and a matching
+> head and base. Model-declared PR creation actions are rejected. A
+> collaborator can use `@elyoraa /accept`. Review calibration uses the
+> attempt journal. See the [current safeguards](REVIEW_SYSTEM_AUDIT.md).
+
+
 # Mention router — conversational front door
 
 > **Status: implemented.** Phase A deterministic fixes, the `respond` mention

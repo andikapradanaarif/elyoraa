@@ -17,15 +17,19 @@ import (
 
 // One fresh review only. Never feed checkpoints into another model session.
 type reviewProgress struct {
-	observation *queue.ReviewAttempt // written by the runner only
-	base, head  string
-	patches     map[string]string // omitted PR patches, indexed by exact manifest path
-	offsets     map[string]int    // bytes served during this attempt, removed at EOF
-	mu          sync.Mutex
-	paths       map[string]bool
-	comments    []domain.Comment
-	deadline    time.Time
-	calls       int
+	intent                  string
+	guidelines              string
+	totalCalls, retractions int
+	cachedPath, cachedDiff  string
+	observation             *queue.ReviewAttempt // written by the runner only
+	base, head              string
+	patches                 map[string]string // omitted PR patches, indexed by exact manifest path
+	offsets                 map[string]int    // bytes served during this attempt, removed at EOF
+	mu                      sync.Mutex
+	paths                   map[string]bool
+	comments                []domain.Comment
+	deadline                time.Time
+	calls                   int
 }
 
 func newReviewProgress(pr *github.PRInfo) *reviewProgress {
@@ -52,6 +56,7 @@ func (p *reviewProgress) reminder() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls++
+
 	left := time.Until(p.deadline)
 	if left <= 30*time.Second {
 		return "Review time nearly exhausted. Return final JSON now, marked partial if incomplete."
@@ -63,7 +68,15 @@ func (p *reviewProgress) reminder() string {
 }
 
 func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
-	var delta domain.Output
+	var delta struct {
+		domain.Output
+		Retract *struct {
+			Path      string
+			Line      int
+			Body      string
+			Rationale string
+		} `json:"retract"`
+	}
 	if err := json.Unmarshal(raw, &delta); err != nil {
 		return "", err
 	}
@@ -71,6 +84,27 @@ func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
 	defer p.mu.Unlock()
 	if time.Until(p.deadline) <= 0 {
 		return "", errors.New("attempt expired")
+	}
+	if x := delta.Retract; x != nil {
+		reason := strings.TrimSpace(x.Rationale)
+		if len(reason) < 20 || len(reason) > 1200 || len(delta.FilesReviewed)+len(delta.Comments) != 0 {
+			return "", errors.New("send one retraction with a specific disproof rationale (20–1200 bytes)")
+		}
+		match := -1
+		for i, c := range p.comments {
+			if c.Path == x.Path && c.Line == x.Line && c.Body == x.Body {
+				if match >= 0 {
+					return "", errors.New("ambiguous checkpoint")
+				}
+				match = i
+			}
+		}
+		if match < 0 {
+			return "", errors.New("no matching saved finding")
+		}
+		p.comments = slices.Delete(p.comments, match, match+1)
+		p.retractions++
+		return "Retracted the disproven finding. Continue the independent review.", nil
 	}
 	if len(delta.FilesReviewed)+len(delta.Comments) == 0 {
 		return "", errors.New("empty checkpoint")
@@ -155,8 +189,8 @@ func (r *ReviewUsecase) incompleteManifestBody(pr *github.PRInfo) string {
 		return ""
 	}
 	reason := "GitHub returned an incomplete changed-file list."
-	if pr.ChangedFiles > r.cfg.MaxChangedFiles && r.cfg.MaxChangedFiles > 0 {
-		reason = fmt.Sprintf("This PR changes %d files. The server limit is %d. A full review requires a smaller diff or MAX_CHANGED_FILES of at least %d.", pr.ChangedFiles, r.cfg.MaxChangedFiles, pr.ChangedFiles)
+	if pr.ReviewableFiles > r.cfg.MaxChangedFiles && r.cfg.MaxChangedFiles > 0 {
+		reason = fmt.Sprintf("This PR changes %d files. The server limit is %d. A full review requires a smaller diff or MAX_CHANGED_FILES of at least %d.", pr.ReviewableFiles, r.cfg.MaxChangedFiles, pr.ReviewableFiles)
 	}
 	return "**Review skipped — no verdict.** " + reason + "\n\n" + r.splitSuggestion()
 }
@@ -181,6 +215,9 @@ func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
 	defer cancel()
+	if j.TriggerCommentID != 0 && j.IsRespond() {
+		return r.gh.ReplyInline(writeCtx, j, body)
+	}
 	if j.PendingCommentID != 0 {
 		return r.gh.EditComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
 	}

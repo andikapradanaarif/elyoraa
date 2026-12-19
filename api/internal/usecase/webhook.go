@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -173,7 +174,10 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 		return domain.Review{}, fmt.Errorf("invalid repository")
 	}
 	owner, repoName := ownerRepo[0], ownerRepo[1]
-	rc := loadRepoConfig(ctx, u.cache, owner, repoName)
+	rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), owner, repoName)
+	if err != nil {
+		return domain.Review{}, err
+	}
 
 	review := domain.Review{
 		DeliveryID:      deliveryID,
@@ -293,13 +297,20 @@ func (u *WebhookUsecase) handleIssueComment(ctx context.Context, deliveryID stri
 
 	issueNumber := issue.GetNumber()
 	instID := cmEvent.GetInstallation().GetID()
-	rc := loadRepoConfig(ctx, u.cache, owner, repoName)
+	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
+	if err != nil {
+		return domain.Review{}, err
+	}
 	labels := labelNames(issue.Labels)
 
+	if reason := u.repoDropReason(owner, repoName, rc); reason != "" {
+		_ = u.store.Record(ctx, u.commentWebhookEvent(deliveryID, cmEvent, body, "dropped", reason))
+		return domain.Review{}, nil
+	}
 	// If the comment is on a PR, trigger a rereview.
 	if issue.IsPullRequest() {
 		prCtx, cancel := context.WithTimeout(ctx, u.cfg.CommentTimeout)
-		prInfo, err := u.gh.GetPR(prCtx, instID, owner, repoName, issueNumber, 0, u.cfg.MaxChangedFiles)
+		prInfo, err := u.gh.GetPR(prCtx, instID, owner, repoName, issueNumber, 0, manifestLimit(u.cfg.MaxChangedFiles))
 		cancel()
 		if err != nil {
 			_ = u.store.Record(ctx, u.commentWebhookEvent(deliveryID, cmEvent, body, "failed", fmt.Sprintf("get pr: %v", err)))
@@ -368,9 +379,11 @@ func (u *WebhookUsecase) handleIssueComment(ctx context.Context, deliveryID stri
 
 // isBotMentioned reports whether a comment body mentions the bot handle.
 func (u *WebhookUsecase) isBotMentioned(body string) bool {
-	body = strings.ToLower(body)
-	handle := strings.ToLower(u.cfg.BotHandle)
-	return strings.Contains(body, "@"+handle) || strings.Contains(body, handle)
+	handle := strings.TrimPrefix(u.cfg.BotHandle, "@")
+	if handle == "" {
+		return false
+	}
+	return regexp.MustCompile(`(?i)(^|[[:space:](>\[,;:])@` + regexp.QuoteMeta(handle) + `($|[[:space:]),.!?:;\]])`).MatchString(body)
 }
 
 // mentionCommand parses exact slash commands that bypass both the keyword
@@ -412,23 +425,6 @@ func mayDispatch(j *domain.Review) bool {
 		strings.EqualFold(j.TriggerAuthor, j.Author)
 }
 
-// Only a completed proposal for the same comparison can be accepted.
-// Queued, failed and superseded jobs do not establish publication.
-func splitProposalOutstanding(t queue.JobTracker, ctx context.Context, j *domain.Review) bool {
-	if t == nil {
-		return false
-	}
-	for _, rec := range t.List(ctx) { // most recently updated first
-		if rec.Owner != j.Owner || rec.Repo != j.Repo || rec.PRNumber != j.PRNumber ||
-			rec.Type != "split" {
-			continue
-		}
-		return rec.Status == queue.JobStatusCompleted && !rec.Job.SplitCreate &&
-			rec.Job.HeadSHA == j.HeadSHA && rec.Job.BaseSHA == j.BaseSHA
-	}
-	return false
-}
-
 // priorBotReply reports whether a conversational bot job (issue analysis or
 // respond) previously completed on this issue — the "proposal" for an issue
 // thread is a breakdown inside that reply, so a completed conversational job
@@ -438,9 +434,10 @@ func priorBotReply(t queue.JobTracker, ctx context.Context, j *domain.Review) bo
 	if t == nil {
 		return false
 	}
-	for _, rec := range t.List(ctx) {
+	for _, rec := range queue.ThreadRecords(ctx, t, j.Owner, j.Repo, j.PRNumber) {
 		if rec.Owner == j.Owner && rec.Repo == j.Repo && rec.PRNumber == j.PRNumber &&
-			rec.Status == queue.JobStatusCompleted && rec.JobKey != j.JobKey &&
+			rec.Status == queue.JobStatusCompleted && (rec.JobKey != j.JobKey || j.IsIssue()) &&
+			(j.DeliveryID == "" || rec.DeliveryID != j.DeliveryID) &&
 			(rec.Type == "issue" || rec.Type == "respond") {
 			return true
 		}
@@ -466,7 +463,7 @@ type sizeStats struct {
 // count generated files (bun.lock, *.pb.*), so an oversize nomination from
 // counters is re-measured with per-file data before the job is typed.
 func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc domain.RepoConfig, prInfo *github.PRInfo, st sizeStats) {
-	if r.IsIssue() {
+	if r.IsIssue() || u.repoDropReason(r.Owner, r.Repo, rc) != "" {
 		return
 	}
 
@@ -474,9 +471,6 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	// tracks real execution time; it falls back to config until then. A
 	// repo-level lines_per_minute overrides the config fallback.
 	lpm := linesPerMinuteFor(u.cfg, rc)
-	if t := u.q.Tracker(); t != nil {
-		lpm = calibratedLinesPerMinute(t.List(ctx), lpm, r.Owner, r.Repo)
-	}
 	if lpm <= 0 {
 		lpm = 100
 	}
@@ -484,27 +478,23 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	// slow history lookup or mutate the policy used by an in-flight review.
 	if r.Owner != "" && r.Repo != "" {
 		lookup, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		history, err := u.q.Journal().Recent(lookup, r.Owner+"/"+r.Repo, 0, calibrationWindow*2)
+		lpm = calibrationRate(lookup, u.q.Journal(), r.Owner+"/"+r.Repo, u.cfg.CrushModel, lpm)
 		cancel()
-		if err == nil {
-			lpm = historyRate(history, lpm)
-		}
 	}
 	r.SizeRate = lpm
 	budget := budgetMinutesFor(u.cfg, rc)
 
-	// ignored_paths from .elyoraa.yml joins the generated-file heuristics —
-	// it needs the per-file list, so it applies only when stats are present.
-	var gen func(string) bool
-	if len(rc.IgnoredPaths) > 0 {
-		gen = func(p string) bool { return ignoredPath(rc.IgnoredPaths, p) }
+	// Only read attributes when a manifest actually needs measuring.
+	measure := func(info *github.PRInfo) prSize {
+		s := estimatePRSizeWith(info, lpm, reviewExclusions(ctx, u.cache, r.Owner, r.Repo, rc.IgnoredPaths))
+		applyFileLimit(info, &s, u.cfg.MaxChangedFiles)
+		return s
 	}
-
 	var size prSize
 	var counterBased bool
 	switch {
 	case prInfo != nil:
-		size = estimatePRSizeWith(prInfo, lpm, gen)
+		size = measure(prInfo)
 	case st.additions+st.deletions+st.changedFiles > 0:
 		size = estimateFromCounts(st.additions, st.deletions, st.changedFiles, lpm, u.cfg.MaxChangedFiles)
 		counterBased = true
@@ -513,7 +503,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		if info == nil {
 			return
 		}
-		size = estimatePRSizeWith(info, lpm, gen)
+		size = measure(info)
 	}
 
 	// The estimate is recorded on every non-issue job — respond jobs consume
@@ -531,7 +521,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 
 	// Slash commands are exact user intent — they bypass the gate entirely.
 	// `/accept` still requires an outstanding proposal and collaborator
-	// permissions; without them it degrades to a plain mention (review).
+	// permissions. Otherwise normal budget routing applies.
 	switch mentionCommand(r.TriggerComment) {
 	case "review":
 		r.Origin = domain.OriginDispatched
@@ -541,14 +531,13 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		r.Origin = domain.OriginDispatched
 		return
 	case "accept":
-		if mayCreateIssues(r.TriggerAssociation) && splitProposalOutstanding(u.q.Tracker(), ctx, r) {
+		if mayCreateIssues(r.TriggerAssociation) && bindProposal(u.q.Journal(), ctx, r) {
 			r.Type = "split"
 			r.SplitCreate = true
 			r.Origin = domain.OriginAccepted
-		} else {
-			r.Origin = domain.OriginDispatched
+			return
 		}
-		return
+		r.Origin = domain.OriginDispatched
 	}
 
 	if !u.cfg.PRSizeGate {
@@ -566,20 +555,20 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		r.Origin = domain.OriginMentionKeyword
 		return
 	case oversizeCreate:
-		if mayCreateIssues(r.TriggerAssociation) && splitProposalOutstanding(u.q.Tracker(), ctx, r) {
+		if mayCreateIssues(r.TriggerAssociation) && bindProposal(u.q.Journal(), ctx, r) {
 			r.Type = "split"
 			r.SplitCreate = true
 			r.Origin = domain.OriginAccepted
+			return
 		}
-		return
 	}
 
 	// Fetch once only if the maximum per-file overhead could cross the
 	// budget. If the lookup fails near the boundary, nominate using the
 	// upper bound. The worker rechecks the actual files before using Crush.
-	if counterBased && !size.Truncated && size.mayExceedBudget(lpm, budget) {
+	if counterBased && st.changedFiles <= manifestLimit(u.cfg.MaxChangedFiles) && size.mayExceedBudget(lpm, budget) {
 		if info := u.gatePRInfo(ctx, r); info != nil {
-			size = estimatePRSizeWith(info, lpm, gen)
+			size = measure(info)
 		} else if !r.SizeOversize {
 			size.Effort += size.Files * maxFileOverhead
 			size.EstMinutes = (size.Effort + lpm - 1) / lpm
@@ -623,7 +612,7 @@ func (u *WebhookUsecase) gatePRInfo(ctx context.Context, r *domain.Review) *gith
 	}
 	gctx, cancel := context.WithTimeout(ctx, u.cfg.CommentTimeout)
 	defer cancel()
-	info, err := u.getPRStats(gctx, r.InstallationID, r.Owner, r.Repo, r.PRNumber, 0, u.cfg.MaxChangedFiles)
+	info, err := u.getPRStats(gctx, r.InstallationID, r.Owner, r.Repo, r.PRNumber, 0, manifestLimit(u.cfg.MaxChangedFiles))
 	if err != nil {
 		slog.Warn("size gate: could not fetch PR stats",
 			"owner", r.Owner, "repo", r.Repo, "pr", r.PRNumber, "error", err)
@@ -632,17 +621,40 @@ func (u *WebhookUsecase) gatePRInfo(ctx context.Context, r *domain.Review) *gith
 	return info
 }
 
+func (u *WebhookUsecase) repoDropReason(owner, repo string, rc domain.RepoConfig) string {
+	if u.cache != nil && !u.cache.Registered(owner, repo) {
+		return "repo not registered"
+	}
+	if !repoEnabled(rc) {
+		return "repo disabled in " + repoConfigFile
+	}
+	return ""
+}
+
+func (u *WebhookUsecase) allowMention(ctx context.Context, review domain.Review) (bool, error) {
+	if review.TriggerAuthor == "" || u.limiter == nil || u.limiter.limit <= 0 {
+		return true, nil
+	}
+	key := strings.ToLower(review.TriggerAuthor + "@" + review.Owner + "/" + review.Repo)
+	if shared := u.q.MentionLimiter(); shared != nil {
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return shared.AllowMention(bounded, key, u.limiter.limit, u.limiter.window)
+	}
+	return u.limiter.allow(key, time.Now()), nil
+}
+
 func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review, evt *domain.WebhookEvent, rc domain.RepoConfig) (domain.Review, error) {
 	// WORKSPACE_BASE is the repo registry: only pre-cloned repos are served.
 	// Webhooks for anything else are acknowledged and dropped silently —
 	// no pending comment, no queue slot. Registration is a manual
 	// `git clone --bare` on the server.
-	if u.cache != nil && !u.cache.IsCloned(review.Owner, review.Repo) {
+	if reason := u.repoDropReason(review.Owner, review.Repo, rc); reason != "" {
 		if evt != nil {
 			_ = u.store.Record(ctx, evt)
 		}
-		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", "repo not registered")
-		slog.Info("dropping job: repo not registered", "repo", review.Owner+"/"+review.Repo)
+		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", reason)
+		slog.Info("dropping job", "reason", reason, "repo", review.Owner+"/"+review.Repo)
 		return domain.Review{}, nil
 	}
 
@@ -653,17 +665,6 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 			_ = u.store.Record(ctx, evt)
 		}
 		slog.Info("skipping bot-authored PR (auto-review)", "author", review.Author)
-		return domain.Review{}, nil
-	}
-
-	// .elyoraa.yml `enabled: false` opts the repo out entirely — drop
-	// silently (a visible "I'm disabled" reply per mention is spam).
-	if !repoEnabled(rc) {
-		if evt != nil {
-			_ = u.store.Record(ctx, evt)
-		}
-		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", "repo disabled in "+repoConfigFile)
-		slog.Info("dropping job: repo disabled", "repo", review.Owner+"/"+review.Repo)
 		return domain.Review{}, nil
 	}
 
@@ -688,7 +689,15 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 
 	// Mention-triggered jobs are rate-limited per author per repo — every
 	// mention costs a Crush run. Auto-reviews carry no TriggerAuthor.
-	if review.TriggerAuthor != "" && !u.limiter.allow(review.TriggerAuthor+"@"+review.Owner+"/"+review.Repo, time.Now()) {
+	allowed, err := u.allowMention(ctx, review)
+	if err != nil {
+		if evt != nil {
+			_ = u.store.Record(ctx, evt)
+		}
+		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "failed", "mention limiter unavailable")
+		return domain.Review{}, fmt.Errorf("mention limiter: %w", err)
+	}
+	if !allowed {
 		if evt != nil {
 			_ = u.store.Record(ctx, evt)
 		}
@@ -709,6 +718,11 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		return domain.Review{}, ErrCapped
 	}
 
+	// Issue analyses share one tracker key. Snapshot before enqueue replaces
+	// the earlier completed reply, and persist this decision through retries.
+	if review.IsIssue() {
+		review.PriorBotReply = priorBotReply(u.q.Tracker(), ctx, &review)
+	}
 	// Respond jobs arrive with their own trigger-keyed JobKey; everything
 	// else keys on owner/repo/pr/sha.
 	if review.JobKey == "" {
@@ -747,7 +761,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	// "queued", not "in progress" — the job may wait behind running work
 	// for a while, and that wait should be visible. Process flips it to
 	// the running state on pickup.
-	if job.PendingCommentID == 0 {
+	if !queueStatus(ctx, u.gh, u.cfg, job) && job.PendingCommentID == 0 {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
 		id, err := u.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
 			queuedBody(job, jobBudget(u.cfg, *job)))
@@ -760,6 +774,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 
 	if !u.q.Submit(ctx, *job) {
+		u.gh.UpdateCheck(*job, "cancelled", queueFullBody)
 		slog.Warn("queue full, dropping job", "job", job.JobKey)
 		if job.PendingCommentID != 0 {
 			editCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
@@ -775,20 +790,11 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	return *job, nil
 }
 
-// jobsToday counts tracker records for the repo started today (UTC). The
-// tracker is bounded (~1000 records memory / persistent for BoltDB), so a
-// full scan per enqueue is cheap relative to a Crush run.
 func (u *WebhookUsecase) jobsToday(ctx context.Context, owner, repo string) int {
-	t := u.q.Tracker()
-	if t == nil {
-		return 0
-	}
-	dayStart := time.Now().UTC().Truncate(24 * time.Hour)
-	n := 0
-	for _, rec := range t.List(ctx) {
-		if rec.Owner == owner && rec.Repo == repo && rec.StartedAt != nil && !rec.StartedAt.Before(dayStart) {
-			n++
-		}
+	n, err := queue.CountStartedSince(ctx, u.q.Tracker(), owner, repo, time.Now().UTC().Truncate(24*time.Hour))
+	if err != nil {
+		slog.Warn("daily count unavailable", "error", err)
+		return u.cfg.DailyJobCapPerRepo
 	}
 	return n
 }
@@ -905,7 +911,10 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 	ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2)
 	owner, repoName := ownerRepo[0], ownerRepo[1]
 	instID := rvEvent.GetInstallation().GetID()
-	rc := loadRepoConfig(ctx, u.cache, owner, repoName)
+	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
+	if err != nil {
+		return domain.Review{}, err
+	}
 
 	if pr.GetDraft() {
 		return domain.Review{}, nil
@@ -1000,6 +1009,9 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 		return domain.Review{}, nil
 	}
 
+	if strings.EqualFold(strings.TrimSpace(comment.GetBody()), "@"+u.cfg.BotHandle+" /dismiss") {
+		return domain.Review{}, nil
+	}
 	pr := rcEvent.GetPullRequest()
 	repo := rcEvent.GetRepo()
 	if pr == nil || repo == nil || repo.GetFullName() == "" {
@@ -1009,7 +1021,10 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 	ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2)
 	owner, repoName := ownerRepo[0], ownerRepo[1]
 	instID := rcEvent.GetInstallation().GetID()
-	rc := loadRepoConfig(ctx, u.cache, owner, repoName)
+	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
+	if err != nil {
+		return domain.Review{}, err
+	}
 
 	if pr.GetDraft() {
 		return domain.Review{}, nil
@@ -1032,6 +1047,10 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 		Origin:             domain.OriginMentionKeyword,
 		PRLabels:           labelNames(pr.Labels),
 		EnqueuedAt:         time.Now(),
+	}
+	r.TriggerCommentID = comment.GetInReplyTo()
+	if r.TriggerCommentID == 0 {
+		r.TriggerCommentID = comment.GetID()
 	}
 	if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(comment.GetBody()) == "" {
 		r.Type = "respond"
@@ -1097,7 +1116,10 @@ func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, bo
 	ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2)
 	owner, repoName := ownerRepo[0], ownerRepo[1]
 	instID := isEvent.GetInstallation().GetID()
-	rc := loadRepoConfig(ctx, u.cache, owner, repoName)
+	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
+	if err != nil {
+		return domain.Review{}, err
+	}
 
 	r := domain.Review{
 		DeliveryID:         deliveryID,
@@ -1141,7 +1163,9 @@ func (u *WebhookUsecase) handleReaction(ctx context.Context, deliveryID string, 
 	// (comment, pull_request_review_comment, pull_request_review, …) — parse
 	// the shared shape instead of the typed event.
 	var ev struct {
-		Action   string `json:"action"`
+		Action   string               `json:"action"`
+		PR       struct{ Number int } `json:"pull_request"`
+		Issue    struct{ Number int } `json:"issue"`
 		Reaction struct {
 			Content string `json:"content"`
 			User    struct {
@@ -1155,40 +1179,39 @@ func (u *WebhookUsecase) handleReaction(ctx context.Context, deliveryID string, 
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return domain.Review{}, fmt.Errorf("parse reaction: %w", err)
 	}
-	// Subject comment payloads: any of these keys may carry the reacted-on
-	// object — collect whichever author/body pairs are present.
-	var subjects []struct {
-		Body string `json:"body"`
-		User struct {
+	type subject struct {
+		ID       int64  `json:"id"`
+		ReviewID int64  `json:"pull_request_review_id"`
+		Body     string `json:"body"`
+		User     struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(body, &raw)
+	botSubject := false
 	for _, key := range []string{"comment", "pull_request_review_comment", "pull_request_review", "issue", "discussion"} {
-		var s struct {
-			Body string `json:"body"`
-			User struct {
-				Login string `json:"login"`
-			} `json:"user"`
+		var s subject
+		if json.Unmarshal(raw[key], &s) != nil || s.User.Login == "" {
+			continue
 		}
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(body, &raw); err == nil {
-			if sub, ok := raw[key]; ok {
-				if json.Unmarshal(sub, &s) == nil && s.User.Login != "" {
-					subjects = append(subjects, s)
+		if strings.EqualFold(s.User.Login, u.cfg.BotHandle+"[bot]") {
+			botSubject = true
+			if key == "pull_request_review" {
+				s.ReviewID = s.ID
+			}
+			if s.ID != 0 && u.q != nil && deliveryID != "" {
+				event, _ := json.Marshal(map[string]any{"repo": ev.Repository.FullName, "pr": max(ev.PR.Number, ev.Issue.Number), "comment_id": s.ID, "review_id": s.ReviewID, "reaction": ev.Reaction.Content, "action": ev.Action})
+				if _, _, e := u.q.Journal().Reserve(ctx, "reaction:"+deliveryID, string(event)); e != nil {
+					slog.Warn("reaction journal unavailable", "error", e)
 				}
 			}
-		}
-	}
-
-	botLogin := strings.ToLower(u.cfg.BotHandle) + "[bot]"
-	botSubject := false
-	for _, s := range subjects {
-		if strings.EqualFold(s.User.Login, botLogin) || strings.Contains(s.Body, "<!-- elyoraa") {
-			botSubject = true
 			break
 		}
+		if strings.Contains(s.Body, "<!-- elyoraa") {
+			botSubject = true
+		}
 	}
-
 	status := "ignored"
 	err := ""
 	if !botSubject {
@@ -1239,6 +1262,10 @@ func (u *WebhookUsecase) RetryJob(ctx context.Context, key string) (domain.Revie
 	}
 
 	job := rec.Job
+	job.CheckRunID = 0
+	if job.IsSplit() && !job.SplitCreate {
+		job.PendingCommentID = 0
+	}
 	job.EnqueuedAt = time.Now()
 
 	newCtx, newJob, ok := u.d.TryStart(ctx, job)
@@ -1258,7 +1285,7 @@ func (u *WebhookUsecase) RetryJob(ctx context.Context, key string) (domain.Revie
 			newJob.PendingCommentID = 0
 		}
 	}
-	if newJob.PendingCommentID == 0 {
+	if !queueStatus(newCtx, u.gh, u.cfg, newJob) && newJob.PendingCommentID == 0 {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
 		id, err := u.gh.PostPendingComment(pendingCtx, newJob.InstallationID, newJob.Owner, newJob.Repo, newJob.PRNumber,
 			queuedBody(newJob, jobBudget(u.cfg, *newJob)))
@@ -1269,6 +1296,7 @@ func (u *WebhookUsecase) RetryJob(ctx context.Context, key string) (domain.Revie
 	}
 
 	if !u.q.Submit(newCtx, *newJob) {
+		u.gh.UpdateCheck(*newJob, "cancelled", queueFullBody)
 		u.d.Done(*newJob)
 		if newJob.PendingCommentID != 0 {
 			editCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
@@ -1285,4 +1313,22 @@ func (u *WebhookUsecase) RetryJob(ctx context.Context, key string) (domain.Revie
 		"pr", job.PRNumber,
 	)
 	return *newJob, nil
+}
+
+func queueStatus(ctx context.Context, gh *github.Client, cfg *config.Config, j *domain.Review) bool {
+	if j.IsRespond() && j.TriggerCommentID != 0 {
+		return true
+	}
+	if !cfg.CheckRuns || !j.IsPR() || j.PendingCommentID != 0 {
+		return false
+	}
+	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	id, err := gh.QueueCheck(bounded, *j)
+	if err != nil {
+		slog.Warn("check creation failed, using comment", "error", err)
+		return false
+	}
+	j.CheckRunID = id
+	return id != 0
 }

@@ -15,32 +15,43 @@ import (
 // ReviewAttempt is an observation, independent of the mutable retry record.
 // Never store prompts, finding text or provider errors here.
 type ReviewAttempt struct {
-	ChangedLines  int       `json:"changed_lines"`
-	RecheckMS     int64     `json:"recheck_ms"`
-	Truncated     bool      `json:"truncated"`
-	ModelTriesMS  []int64   `json:"model_tries_ms,omitempty"`
-	Repo          string    `json:"repo"`
-	Number        int       `json:"pr"`
-	Head          string    `json:"head"`
-	Base          string    `json:"base"`
-	Delivery      string    `json:"delivery"`
-	Started       time.Time `json:"started"`
-	QueueMS       int64     `json:"queue_ms"`
-	ElapsedMS     int64     `json:"elapsed_ms"`
-	ModelMS       int64     `json:"model_ms"`
-	Tries         int       `json:"tries"`
-	Outcome       string    `json:"outcome"`
-	Effort        int       `json:"effort"`
-	Rate          int       `json:"rate"`
-	BudgetMinutes int       `json:"budget_minutes"`
-	Files         int       `json:"files"`
-	Reviewed      int       `json:"reviewed"`
-	Fresh         int       `json:"fresh"`
-	Rechecked     int       `json:"rechecked"`
-	Fixed         int       `json:"fixed"`
-	StillPresent  int       `json:"still_present"`
-	Unclear       int       `json:"unclear"`
-	Causes        []string  `json:"causes,omitempty"`
+	ResolvedModel  string    `json:"resolved_model,omitempty"`
+	InputTokens    int64     `json:"input_tokens"`
+	OutputTokens   int64     `json:"output_tokens"`
+	CachedTokens   int64     `json:"cached_tokens"`
+	UsageReports   int       `json:"usage_reports"`
+	PromptRevision string    `json:"prompt_revision,omitempty"`
+	Model          string    `json:"model"`
+	ReviewID       int64     `json:"review_id,omitempty"`
+	ToolCalls      int       `json:"tool_calls"`
+	Retractions    int       `json:"retractions"`
+	Severities     []string  `json:"severities,omitempty"`
+	ChangedLines   int       `json:"changed_lines"`
+	RecheckMS      int64     `json:"recheck_ms"`
+	Truncated      bool      `json:"truncated"`
+	ModelTriesMS   []int64   `json:"model_tries_ms,omitempty"`
+	Repo           string    `json:"repo"`
+	Number         int       `json:"pr"`
+	Head           string    `json:"head"`
+	Base           string    `json:"base"`
+	Delivery       string    `json:"delivery"`
+	Started        time.Time `json:"started"`
+	QueueMS        int64     `json:"queue_ms"`
+	ElapsedMS      int64     `json:"elapsed_ms"`
+	ModelMS        int64     `json:"model_ms"`
+	Tries          int       `json:"tries"`
+	Outcome        string    `json:"outcome"`
+	Effort         int       `json:"effort"`
+	Rate           int       `json:"rate"`
+	BudgetMinutes  int       `json:"budget_minutes"`
+	Files          int       `json:"files"`
+	Reviewed       int       `json:"reviewed"`
+	Fresh          int       `json:"fresh"`
+	Rechecked      int       `json:"rechecked"`
+	Fixed          int       `json:"fixed"`
+	StillPresent   int       `json:"still_present"`
+	Unclear        int       `json:"unclear"`
+	Causes         []string  `json:"causes,omitempty"`
 }
 
 // Journal uses the same persistence boundary as the queue. Claims do not
@@ -192,10 +203,17 @@ func (j *Journal) Record(ctx context.Context, a ReviewAttempt) error {
 }
 
 func (j *Journal) Recent(ctx context.Context, repo string, number, limit int) ([]ReviewAttempt, error) {
+	return j.recent(ctx, repo, number, limit, nil)
+}
+
+func (j *Journal) ForModel(ctx context.Context, repo, model string, limit int) ([]ReviewAttempt, error) {
+	return j.recent(ctx, repo, 0, limit, &model)
+}
+func (j *Journal) recent(ctx context.Context, repo string, number, limit int, model *string) ([]ReviewAttempt, error) {
 	limit = min(max(1, limit), 500)
 	out := make([]ReviewAttempt, 0, limit)
 	add := func(a ReviewAttempt) {
-		if (repo == "" || a.Repo == repo) && (number == 0 || a.Number == number) {
+		if (model == nil || a.Model == *model) && (repo == "" || a.Repo == repo) && (number == 0 || a.Number == number) {
 			out = append(out, a)
 		}
 	}
@@ -209,7 +227,7 @@ func (j *Journal) Recent(ctx context.Context, repo string, number, limit int) ([
 	}
 	switch {
 	case j.pool != nil:
-		rows, err := j.pool.Query(ctx, "SELECT payload FROM review_attempts WHERE ($1::text='' OR repo=$1) AND ($2::int=0 OR pr_number=$2) ORDER BY id DESC LIMIT $3", repo, number, limit)
+		rows, err := j.pool.Query(ctx, "SELECT payload FROM review_attempts WHERE ($1::text='' OR repo=$1) AND ($2::int=0 OR pr_number=$2) AND ($4::text IS NULL OR coalesce(payload->>'model','')=$4) ORDER BY id DESC LIMIT $3", repo, number, limit, model)
 		if err != nil {
 			return nil, err
 		}

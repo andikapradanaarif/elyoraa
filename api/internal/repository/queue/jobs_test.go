@@ -57,11 +57,11 @@ func testTracker(t *testing.T, tr JobTracker) {
 		t.Fatal("stored job missing, cannot retry")
 	}
 	tr.Enqueued(ctx, rec.Job)
-	tr.Annotate(ctx, j.JobKey, JobAnnotation{ReviewEffort: 120, RefinedLines: 54})
+	tr.Annotate(ctx, j.JobKey, JobAnnotation{Actions: []string{"request_review"}})
 	tr.Completed(ctx, rec.Job, 2)
 	rec, _ = tr.Get(ctx, j.JobKey)
-	if rec.Job.ReviewEffort != 120 || rec.RefinedLines != 54 {
-		t.Fatalf("lost effort or raw count: %+v", rec)
+	if len(rec.Actions) != 1 {
+		t.Fatalf("lost actions: %+v", rec)
 	}
 	if rec.Status != JobStatusCompleted || rec.Attempts != 2 || rec.Error != "" {
 		t.Fatalf("bad completed record: %+v", rec)
@@ -201,18 +201,18 @@ func testReplacementDelivery(t *testing.T, tr JobTracker) {
 	old.JobKey = "replacement"
 	tr.Enqueued(ctx, old)
 	tr.Started(ctx, old)
-	tr.Annotate(ctx, old.JobKey, JobAnnotation{DeliveryID: old.DeliveryID, AttemptSeconds: 60, RefinedLines: 300})
+	tr.Annotate(ctx, old.JobKey, JobAnnotation{DeliveryID: old.DeliveryID, Actions: []string{"request_review"}})
 	proposal := old
 	proposal.DeliveryID = "new"
 	proposal.Type = "split"
 	tr.Enqueued(ctx, proposal)
 	tr.Started(ctx, proposal)
-	tr.Annotate(ctx, old.JobKey, JobAnnotation{DeliveryID: old.DeliveryID, Type: "review", AttemptSeconds: 10})
+	tr.Annotate(ctx, old.JobKey, JobAnnotation{DeliveryID: old.DeliveryID, Type: "review", Actions: []string{"request_review"}})
 	tr.Completed(ctx, old, 1)
 	tr.Cancelled(ctx, old, 1)
 	tr.Failed(ctx, old, 1, errors.New("stale"))
 	rec, ok := tr.Get(ctx, proposal.JobKey)
-	if !ok || rec.Status != JobStatusProcessing || rec.Type != "split" || rec.Job.Type != "split" || rec.AttemptSeconds != 0 || rec.RefinedLines != 0 || rec.DeliveryID != "new" {
+	if !ok || rec.Status != JobStatusProcessing || rec.Type != "split" || rec.Job.Type != "split" || len(rec.Actions) != 0 || rec.DeliveryID != "new" {
 		t.Fatalf("replacement overwritten: %+v", rec)
 	}
 	tr.Completed(ctx, proposal, 1)

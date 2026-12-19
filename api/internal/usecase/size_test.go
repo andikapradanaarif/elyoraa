@@ -3,11 +3,10 @@ package usecase
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
-	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
+
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
@@ -109,134 +108,6 @@ func TestClassifyOversize(t *testing.T) {
 				t.Fatalf("classifyOversize(%q) = %v, want %v", tc.trigger, got, tc.want)
 			}
 		})
-	}
-}
-
-func TestCalibratedLinesPerMinute(t *testing.T) {
-	doneAt := time.Now()
-	rec := func(lines int, secs int64, status, typ string) queue.JobRecord {
-		st := doneAt.Add(-time.Duration(secs) * time.Second)
-		return queue.JobRecord{
-			Status:          status,
-			Type:            typ,
-			Owner:           "o",
-			Repo:            "r",
-			DurationSeconds: secs,
-			StartedAt:       &st,
-			FinishedAt:      &doneAt,
-			Job:             domain.Review{SizeLines: lines},
-		}
-	}
-
-	// No history → fallback.
-	if got := calibratedLinesPerMinute(nil, 100, "o", "r"); got != 100 {
-		t.Fatalf("empty history should use fallback, got %d", got)
-	}
-	if got := calibratedLinesPerMinute(nil, 0, "o", "r"); got != 100 {
-		t.Fatalf("empty history with zero fallback should use default, got %d", got)
-	}
-
-	// Fewer than calibrationMinJobs samples → fallback even with data.
-	few := []queue.JobRecord{rec(1000, 600, queue.JobStatusCompleted, "")}
-	if got := calibratedLinesPerMinute(few, 100, "o", "r"); got != 100 {
-		t.Fatalf("too few samples should use fallback, got %d", got)
-	}
-
-	// 5 completed reviews at 100 lines/min → calibrated rate 100.
-	var recs []queue.JobRecord
-	for i := 0; i < 6; i++ {
-		recs = append(recs, rec(1000, 600, queue.JobStatusCompleted, ""))
-	}
-	if got := calibratedLinesPerMinute(recs, 5, "o", "r"); got != 100 {
-		t.Fatalf("calibrated rate = %d, want 100", got)
-	}
-
-	// Slow deployment: 1000 lines in 20 min → 50 lpm.
-	recs = nil
-	for i := 0; i < 6; i++ {
-		recs = append(recs, rec(1000, 1200, queue.JobStatusCompleted, ""))
-	}
-	if got := calibratedLinesPerMinute(recs, 100, "o", "r"); got != 50 {
-		t.Fatalf("calibrated rate = %d, want 50", got)
-	}
-
-	// Noise is filtered: split/issue/failed jobs and zero-line payloads.
-	recs = nil
-	for i := 0; i < 6; i++ {
-		recs = append(recs, rec(1000, 600, queue.JobStatusCompleted, ""))
-	}
-	recs = append(recs,
-		rec(9000, 30, queue.JobStatusCompleted, "split"),
-		rec(9000, 30, queue.JobStatusCompleted, "issue"),
-		rec(9000, 30, queue.JobStatusFailed, ""),
-		rec(0, 600, queue.JobStatusCompleted, ""),
-	)
-	if got := calibratedLinesPerMinute(recs, 5, "o", "r"); got != 100 {
-		t.Fatalf("noise should be filtered, got %d", got)
-	}
-
-	// Outlier clamp: insanely fast samples clamp to the ceiling.
-	recs = nil
-	for i := 0; i < 6; i++ {
-		recs = append(recs, rec(100000, 1, queue.JobStatusCompleted, ""))
-	}
-	if got := calibratedLinesPerMinute(recs, 100, "o", "r"); got != calibrationMaxRate {
-		t.Fatalf("should clamp to %d, got %d", calibrationMaxRate, got)
-	}
-}
-
-// The rate is per-repository: a codegen-heavy repo shouldn't skew a normal
-// repo's estimate. With too few local samples the global pool is the fallback.
-func TestCalibratedLinesPerMinute_PerRepo(t *testing.T) {
-	doneAt := time.Now()
-	rec := func(owner, repo string, lines int, secs int64) queue.JobRecord {
-		st := doneAt.Add(-time.Duration(secs) * time.Second)
-		return queue.JobRecord{
-			Status: queue.JobStatusCompleted, Type: "review",
-			Owner: owner, Repo: repo,
-			DurationSeconds: secs, StartedAt: &st, FinishedAt: &doneAt,
-			Job: domain.Review{SizeLines: lines},
-		}
-	}
-
-	var recs []queue.JobRecord
-	for i := 0; i < 6; i++ {
-		recs = append(recs, rec("o", "gen-repo", 100000, 60)) // codegen repo: ~1667 lpm → clamps at 400
-	}
-	for i := 0; i < 6; i++ {
-		recs = append(recs, rec("o", "app-repo", 1000, 1200)) // normal repo: 50 lpm
-	}
-
-	if got := calibratedLinesPerMinute(recs, 100, "o", "app-repo"); got != 50 {
-		t.Fatalf("app-repo rate should be 50 lpm, got %d", got)
-	}
-	if got := calibratedLinesPerMinute(recs, 100, "o", "gen-repo"); got != calibrationMaxRate {
-		t.Fatalf("gen-repo rate should clamp to %d, got %d", calibrationMaxRate, got)
-	}
-	// An unseen repo falls back to the global pool (median of all samples).
-	if got := calibratedLinesPerMinute(recs, 100, "o", "new-repo"); got == 0 {
-		t.Fatal("unseen repo should fall back to the global pool")
-	}
-}
-
-// AttemptSeconds — the final successful attempt — is preferred over
-// pickup→finish duration so retry backoff doesn't depress the rate.
-func TestCalibratedLinesPerMinute_AttemptPreferred(t *testing.T) {
-	doneAt := time.Now()
-	var recs []queue.JobRecord
-	for i := 0; i < 6; i++ {
-		st := doneAt.Add(-30 * time.Minute)
-		recs = append(recs, queue.JobRecord{
-			Status: queue.JobStatusCompleted, Type: "review", Owner: "o", Repo: "r",
-			DurationSeconds: 1800, // 30 min wall incl. retry backoff
-			AttemptSeconds:  600,  // the successful attempt took 10 min
-			StartedAt:       &st, FinishedAt: &doneAt,
-			Job: domain.Review{SizeLines: 1000},
-		})
-	}
-	// 1000 lines / 10min attempt = 100 lpm — not 1000/30 = 33.
-	if got := calibratedLinesPerMinute(recs, 100, "o", "r"); got != 100 {
-		t.Fatalf("should calibrate on attempt time (100), got %d", got)
 	}
 }
 
@@ -342,6 +213,7 @@ func TestIsGeneratedPath(t *testing.T) {
 		"internal/usecase/review.go",
 		"README.md",
 		"go.mod",
+		"file.lock.go", "pkg/go.sum.go", "ungenerated/bar.go", "redistribution/foo.go",
 		"docs/deadlock.md",  // "lock" alone is not a lockfile
 		"src/blocklist.go",  // idem
 		"scripts/gen.ts",    // *.gen.* needs a leading dot segment
@@ -377,7 +249,7 @@ func TestRenderSplitPrompt(t *testing.T) {
 	}
 	size := prSize{Files: 42, Additions: 800, Deletions: 900, EstMinutes: 17, Truncated: true}
 
-	out, err := r.renderSplitPrompt(j, prInfo, size, false, nil)
+	out, err := r.renderSplitPrompt(j, prInfo, size)
 	if err != nil {
 		t.Fatalf("renderSplitPrompt: %v", err)
 	}
@@ -398,26 +270,15 @@ func TestRenderSplitPrompt(t *testing.T) {
 		t.Fatal("propose mode should not mention create_issues block")
 	}
 
-	// Create mode: thread + create_issues instructions present.
-	thread := []ConversationEntry{
-		{Author: "elyoraa[bot]", Body: "proposed split into 3 PRs", IsBot: true, Kind: "comment"},
-		{Author: "alice", Body: "@elyoraa create the issues", Kind: "comment"},
-	}
-	out, err = r.renderSplitPrompt(j, prInfo, size, true, thread)
-	if err != nil {
-		t.Fatalf("renderSplitPrompt create mode: %v", err)
-	}
-	for _, want := range []string{"create_issues", "accepted", "proposed split into 3 PRs"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("create-mode prompt missing %q:\n%s", want, out)
-		}
+	if !strings.Contains(out, "proposal_markdown") {
+		t.Fatal("missing proposal schema")
 	}
 }
 
 func TestSplitProposalReason(t *testing.T) {
 	r := ReviewUsecase{cfg: &config.Config{BotHandle: "elyoraa", MaxChangedFiles: 50, PRReviewBudgetMinutes: 40}}
 	j := domain.Review{Type: "split"}
-	pr := github.PRInfo{ChangedFiles: 68}
+	pr := github.PRInfo{ChangedFiles: 68, ReviewableFiles: 68}
 	size := prSize{Files: 50, EstMinutes: 13, Truncated: true}
 	if !size.tooBig(40) {
 		t.Fatal("incomplete manifest should still trigger the gate")
@@ -427,6 +288,7 @@ func TestSplitProposalReason(t *testing.T) {
 		t.Fatal(body)
 	}
 	pr.ChangedFiles = 0
+	pr.ReviewableFiles = 0
 	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); !strings.Contains(body, "incomplete") || strings.Contains(body, "/review") {
 		t.Fatal(body)
 	}
@@ -447,7 +309,7 @@ func TestReviewOverrideRequiresCompleteManifest(t *testing.T) {
 	r := ReviewUsecase{cfg: cfg}
 	for _, trigger := range []string{"@reviewbot /review", "@reviewbot please re-review"} {
 		j := domain.Review{TriggerComment: trigger}
-		pr := &github.PRInfo{ChangedFiles: 59, FilesTruncated: true}
+		pr := &github.PRInfo{ChangedFiles: 59, ReviewableFiles: 59, FilesTruncated: true}
 		u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, pr, sizeStats{})
 		if !j.IsReview() {
 			t.Fatalf("expected explicit review for %s", trigger)
@@ -459,6 +321,7 @@ func TestReviewOverrideRequiresCompleteManifest(t *testing.T) {
 			}
 		}
 		pr.ChangedFiles = 50
+		pr.ReviewableFiles = 50
 		if got := r.incompleteManifestBody(pr); !strings.Contains(got, "incomplete") || strings.Contains(got, "MAX_CHANGED_FILES") {
 			t.Fatal(got)
 		}

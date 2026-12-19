@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/metrics"
@@ -33,6 +34,7 @@ func (f ProcessorFunc) Process(ctx context.Context, job domain.Review) (int, err
 type Queue struct {
 	backend   Backend
 	workers   int
+	responds  int
 	processor Processor
 	metrics   *metrics.Registry
 	tracker   JobTracker
@@ -95,10 +97,27 @@ func (q *Queue) Submit(ctx context.Context, j domain.Review) bool {
 	return true
 }
 
+// SetRespondWorkers reserves workers for interactive jobs. Gate jobs stay
+// in the review pool because they can transition into full reviews.
+func (q *Queue) SetRespondWorkers(n int) {
+	if n <= 0 {
+		return
+	}
+	if b, ok := q.backend.(laneBackend); ok {
+		b.enableLanes()
+		q.responds = n
+	}
+}
+
+type laneBackend interface {
+	enableLanes()
+	nextRespond(context.Context) (domain.Review, bool)
+}
+
 // Start launches the worker pool. It blocks until the context is cancelled,
 // waits for workers to unwind, then releases the backend.
 func (q *Queue) Start(ctx context.Context) {
-	for i := 0; i < q.workers; i++ {
+	for i := 0; i < q.workers+q.responds; i++ {
 		q.wg.Add(1)
 		go q.worker(ctx, i)
 	}
@@ -139,8 +158,12 @@ func (q *Queue) Stop(ctx context.Context) {
 
 func (q *Queue) worker(ctx context.Context, id int) {
 	defer q.wg.Done()
+	next := q.backend.Next
+	if id >= q.workers {
+		next = q.backend.(laneBackend).nextRespond
+	}
 	for {
-		j, ok := q.backend.Next(ctx)
+		j, ok := next(ctx)
 		if !ok {
 			return
 		}
@@ -217,4 +240,14 @@ func (q *Queue) worker(ctx context.Context, id int) {
 			}
 		}()
 	}
+}
+
+// MentionLimiter is available when replicas share a queue.
+type MentionLimiter interface {
+	AllowMention(context.Context, string, int, time.Duration) (bool, error)
+}
+
+func (q *Queue) MentionLimiter() MentionLimiter {
+	l, _ := q.backend.(MentionLimiter)
+	return l
 }

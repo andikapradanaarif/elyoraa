@@ -52,6 +52,8 @@ var fetchRacePatterns = []string{
 
 // Cache manages bare clones and per-review worktrees.
 type Cache struct {
+	allowed     map[string]bool
+	baseURL     string
 	base        string
 	askpassPath string
 	tokenDir    string
@@ -83,7 +85,7 @@ func New(base, askpassPath, tokenDir, gitBaseURL string) *Cache {
 		gitBaseURL = "https://github.com"
 	}
 	return &Cache{
-		base:        base,
+		base: base, baseURL: gitBaseURL,
 		askpassPath: askpassPath,
 		tokenDir:    tokenDir,
 		gitHost:     GitHost(gitBaseURL),
@@ -103,7 +105,7 @@ func (c *Cache) IsCloned(owner, repo string) bool {
 // before the fetch, so a plain manual `git clone --bare` is enough to
 // register a repo.
 func (c *Cache) Fetch(ctx context.Context, owner, repo, token string) error {
-	if !c.IsCloned(owner, repo) {
+	if !c.Registered(owner, repo) {
 		return ErrRepoNotCloned
 	}
 	bare := c.barePath(owner, repo)
@@ -114,16 +116,24 @@ func (c *Cache) Fetch(ctx context.Context, owner, repo, token string) error {
 	unlock := c.lockFetch(bare)
 	defer unlock()
 
-	if err := c.ensureFetchRefspecs(ctx, bare); err != nil {
-		return fmt.Errorf("configure fetch refspecs: %w", err)
+	release, err := c.repoLock(ctx, bare)
+	if err != nil {
+		return err
 	}
-
+	defer release()
 	tokenFile, cleanup, err := c.writeToken(token)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-
+	if !c.IsCloned(owner, repo) {
+		if err := c.cloneAllowed(ctx, owner, repo, tokenFile); err != nil {
+			return err
+		}
+	}
+	if err := c.ensureFetchRefspecs(ctx, bare); err != nil {
+		return fmt.Errorf("configure fetch refspecs: %w", err)
+	}
 	if err := c.updateLastReviewed(bare); err != nil {
 		// non-fatal
 	}
@@ -193,22 +203,27 @@ func isFetchRace(out []byte) bool {
 
 // AddWorktree creates a detached-HEAD worktree at the given SHA.
 func (c *Cache) AddWorktree(ctx context.Context, owner, repo string, prNumber int, sha string) (string, func(), error) {
-	if len(sha) >= 12 {
-		sha = sha[:12]
-	}
+	shortSHA := sha[:min(12, len(sha))]
 	nonce, err := randomNonce()
 	if err != nil {
 		return "", nil, fmt.Errorf("nonce: %w", err)
 	}
 
-	worktreeName := fmt.Sprintf("wt-%d-%s-%s", prNumber, sha, nonce)
+	worktreeName := fmt.Sprintf("wt-%d-%s-%s", prNumber, shortSHA, nonce)
 	worktreePath := filepath.Join(c.worktreeBase(owner, repo), worktreeName)
 	if err := os.MkdirAll(c.worktreeBase(owner, repo), 0o755); err != nil {
 		return "", nil, fmt.Errorf("mkdir worktree base: %w", err)
 	}
 
 	bare := c.barePath(owner, repo)
-	cmd := exec.CommandContext(ctx, "git", "-C", bare, "worktree", "add", worktreePath, sha)
+	unlock := c.lockFetch(bare)
+	defer unlock()
+	release, err := c.repoLock(ctx, bare)
+	if err != nil {
+		return "", nil, err
+	}
+	defer release()
+	cmd := exec.CommandContext(ctx, "git", "-C", bare, "worktree", "add", "--detach", worktreePath, sha)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", nil, fmt.Errorf("git worktree add: %w\n%s", err, out)
 	}
@@ -235,23 +250,37 @@ func (c *Cache) Sweep(ctx context.Context, ttl time.Duration) error {
 		if !info.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(info.Name(), ".tmp-clone") {
+		rel, err := filepath.Rel(c.base, path)
+		if err != nil {
+			return err
+		}
+		depth := strings.Count(filepath.ToSlash(rel), "/")
+		if depth == 1 && strings.HasSuffix(info.Name(), ".git") {
+			return filepath.SkipDir
+		}
+		if depth == 1 && strings.HasSuffix(info.Name(), ".tmp-clone") {
 			// A clone temp dir abandoned by a crash — older versions cloned
 			// on demand into .tmp-clone dirs; sweep just bounds the window.
 			if time.Since(info.ModTime()) >= ttl {
 				_ = os.RemoveAll(path)
 			}
-			return nil
+			return filepath.SkipDir
 		}
-		if strings.HasPrefix(info.Name(), "wt-") {
-			if time.Since(info.ModTime()) < ttl {
-				return nil
+		if depth == 2 {
+			if strings.HasPrefix(info.Name(), "wt-") && time.Since(info.ModTime()) >= ttl {
+				bare := filepath.Dir(path) + ".git"
+				unlock := c.lockFetch(bare)
+				defer unlock()
+				release, err := c.repoLock(ctx, bare)
+				if err != nil {
+					return err
+				}
+				defer release()
+				if !c.isActiveWorktree(bare, path) {
+					c.removeWorktree(path, bare)
+				}
 			}
-			bare := filepath.Dir(filepath.Dir(path))
-			if c.isActiveWorktree(bare, path) {
-				return nil
-			}
-			c.removeWorktree(path, bare)
+			return filepath.SkipDir
 		}
 		return nil
 	})
@@ -271,21 +300,31 @@ func (c *Cache) EvictLRU(ctx context.Context, budgetGB int) error {
 		if err != nil || !info.IsDir() {
 			return nil
 		}
-		if !strings.HasSuffix(info.Name(), ".git") {
+		rel, err := filepath.Rel(c.base, path)
+		if err != nil {
+			return err
+		}
+		if strings.Count(filepath.ToSlash(rel), "/") != 1 {
 			return nil
 		}
+		if !strings.HasSuffix(info.Name(), ".git") {
+			return filepath.SkipDir
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if c.hasActiveWorktrees(path) {
-			return nil
+			return filepath.SkipDir
 		}
 		ts, err := c.readLastReviewed(path)
 		if err != nil {
-			return nil
+			return filepath.SkipDir
 		}
 		if oldest == "" || ts.Before(oldestTime) {
 			oldest = path
 			oldestTime = ts
 		}
-		return nil
+		return filepath.SkipDir
 	})
 	if err != nil {
 		return err
@@ -303,6 +342,16 @@ func (c *Cache) EvictLRU(ctx context.Context, budgetGB int) error {
 		return nil
 	}
 
+	unlock := c.lockFetch(oldest)
+	defer unlock()
+	release, err := c.repoLock(ctx, oldest)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if c.hasActiveWorktrees(oldest) {
+		return nil
+	}
 	slog.Warn("disk budget exceeded, evicting least-recently-used clone — repo must be re-registered",
 		"path", oldest, "last_reviewed", oldestTime, "used_gb", used, "budget_gb", budgetGB)
 	return os.RemoveAll(oldest)
@@ -404,24 +453,33 @@ func (c *Cache) killProcessGroup(worktreePath string) error {
 	return nil
 }
 
+// Unknown registrations must never authorize deletion. Compare canonical
+// paths because Git resolves symlinks in the workspace prefix.
 func (c *Cache) isActiveWorktree(bare, path string) bool {
-	cmd := exec.Command("git", "-C", bare, "worktree", "list", "--porcelain")
-	out, err := cmd.Output()
+	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return false
+		return true
 	}
-	return strings.Contains(string(out), path)
+	abs, err := filepath.Abs(real)
+	if err != nil {
+		return true
+	}
+	return linkedWorktree(bare, abs)
 }
 
-func (c *Cache) hasActiveWorktrees(bare string) bool {
-	cmd := exec.Command("git", "-C", bare, "worktree", "list", "--porcelain")
-	out, err := cmd.Output()
-	if err != nil {
-		return false
+func (c *Cache) hasActiveWorktrees(bare string) bool { return linkedWorktree(bare, "") }
+
+func linkedWorktree(bare, want string) bool {
+	out, err := exec.Command("git", "-C", bare, "worktree", "list", "--porcelain", "-z").Output()
+	if err != nil || !strings.HasPrefix(string(out), "worktree ") {
+		return true
 	}
-	// Each worktree block starts with "worktree <path>". Count beyond the bare repo.
-	count := strings.Count(string(out), "\nworktree ")
-	return count > 1
+	for _, field := range strings.Split(string(out), "\x00")[1:] {
+		if path, ok := strings.CutPrefix(field, "worktree "); ok && (want == "" || path == want) {
+			return true
+		}
+	}
+	return false
 }
 
 // WriteTokenFile persists a server-side GitHub installation token for the

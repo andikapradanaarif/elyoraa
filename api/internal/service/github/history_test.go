@@ -79,3 +79,32 @@ func TestReviewHistoryGapPreservesBaselineOnly(t *testing.T) {
 		t.Fatalf("history %+v error %v", prev, err)
 	}
 }
+
+func TestDismissedFindingAndNeutralVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		association string
+		neutral     bool
+		want        int
+	}{{"MEMBER", false, 0}, {"NONE", false, 1}, {"NONE", true, 0}} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/o/r/pulls/1/reviews" {
+				latest := ""
+				if tc.neutral {
+					latest = `,{"id":3,"state":"COMMENTED","body":"<!-- elyoraa-verdict -->","user":{"login":"bot[bot]"}}`
+				}
+				fmt.Fprintf(w, `[{"id":2,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"}}%s]`, latest)
+				return
+			}
+			fmt.Fprintf(w, `[{"id":5,"in_reply_to_id":4,"author_association":%q,"body":"@bot /dismiss"},{"id":4,"pull_request_review_id":2,"path":"a","body":"test","user":{"login":"bot[bot]"}}]`, tc.association)
+		}))
+		client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev, err := previousReview(t.Context(), client, "o", "r", 1, "bot", 30)
+		server.Close()
+		if err != nil || prev == nil || len(prev.Findings) != tc.want || tc.neutral && prev.State != "COMMENTED" {
+			t.Errorf("%+v history %+v %v", tc, prev, err)
+		}
+	}
+}

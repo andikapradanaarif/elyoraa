@@ -45,7 +45,7 @@ func score(rows []queue.ReviewAttempt, truth labels) (result, error) {
 		if row.Repo != rows[0].Repo || row.Number != rows[0].Number {
 			return s, errors.New("filter history to a single PR")
 		}
-		if row.Outcome != "approved" && row.Outcome != "changes_requested" {
+		if row.Outcome != "approved" && row.Outcome != "commented" && row.Outcome != "changes_requested" {
 			continue
 		}
 		for _, key := range row.Causes {

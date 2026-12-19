@@ -24,7 +24,7 @@ func (p *reviewProgress) requirePatches(pr *github.PRInfo, missing []string) {
 		if _, ok := p.patches[file.Path]; !ok {
 			continue
 		}
-		if isGeneratedPath(file.Path) || file.Additions+file.Deletions == 0 && file.Patch == "" {
+		if omitPatch(file) || file.Additions+file.Deletions == 0 && file.Patch == "" {
 			delete(p.patches, file.Path)
 			continue
 		}
@@ -69,15 +69,23 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 		return "", errors.New("invalid diff path")
 	}
 	patch := p.patches[path]
+	p.mu.Lock()
+	if p.cachedPath == path {
+		patch = p.cachedDiff
+	}
+	p.mu.Unlock()
 	if patch == "" {
 		var err error
-		patch, err = r.git(ctx, args)
+		patch, err = r.modelGit(ctx, args)
 		if err != nil {
 			return "", err
 		}
-		if len(patch) >= 128<<10 || !strings.HasPrefix(patch, "diff --git ") {
+		if len(patch) > 1<<20 || !utf8.ValidString(patch) || !strings.HasPrefix(patch, "diff --git ") {
 			return "", errors.New("missing or truncated Git diff; report incomplete coverage")
 		}
+		p.mu.Lock()
+		p.cachedPath, p.cachedDiff = path, patch
+		p.mu.Unlock()
 	}
 	return p.diffPage(path, patch, offset)
 }

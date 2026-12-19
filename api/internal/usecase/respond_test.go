@@ -23,15 +23,10 @@ func testWebhookUsecase(cfg *config.Config) *WebhookUsecase {
 // seedSplitProposal records a completed propose-mode split job for the PR —
 // the state that makes acceptance meaningful.
 func seedSplitProposal(u *WebhookUsecase, owner, repo string, pr int) {
-	t := u.q.Tracker()
-	t.Enqueued(context.Background(), domain.Review{
-		JobKey: dedup.JobKey(owner, repo, pr, "abc"), Owner: owner, Repo: repo,
-		PRNumber: pr, Type: "split", HeadSHA: "abc", DeliveryID: "d-prop",
-	})
-	t.Completed(context.Background(), domain.Review{
-		JobKey: dedup.JobKey(owner, repo, pr, "abc"), Owner: owner, Repo: repo,
-		PRNumber: pr, Type: "split", HeadSHA: "abc",
-	}, 1)
+	j := domain.Review{Owner: owner, Repo: repo, PRNumber: pr}
+	if err := u.q.Journal().ReplaceProposal(context.Background(), proposalKey(&j), queue.Proposal{}, queue.Proposal{ID: "proposal", Head: "abc", Status: "open"}); err != nil {
+		panic(err)
+	}
 }
 
 func bigPRInfo() *github.PRInfo {
@@ -298,8 +293,8 @@ func TestApplySizeGate_CounterRefinement(t *testing.T) {
 	}
 	j = domain.Review{Owner: "o", Repo: "r", PRNumber: 5, HeadSHA: "abc"}
 	u.applySizeGate(context.Background(), &j, domain.RepoConfig{}, nil, sizeStats{additions: 10, changedFiles: 60})
-	if calls != 0 || j.Type != "split" {
-		t.Fatalf("truncated counters must nominate split without fetching, got type=%q calls=%d", j.Type, calls)
+	if calls != 1 || j.Type != "split" {
+		t.Fatalf("over-limit counters need a manifest lookup before splitting, got type=%q calls=%d", j.Type, calls)
 	}
 }
 
@@ -570,7 +565,7 @@ func TestRenderRespondPrompt(t *testing.T) {
 	}
 	for _, want := range []string{
 		"create the issues", "proposed split", "Big refactor",
-		"split proposal was posted", "~30 min", "request_split", "over budget",
+		"@elyoraa /accept", "~30 min", "request_split", "over budget",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("respond prompt missing %q:\n%s", want, out)
@@ -649,8 +644,7 @@ func TestTrackerAnnotate(t *testing.T) {
 		SizeLines: 5000, EnqueuedAt: time.Now()}
 	tracker.Enqueued(context.Background(), j)
 	tracker.Annotate(context.Background(), "o/r/1/abc", queue.JobAnnotation{
-		Actions:      []string{"request_review"},
-		RefinedLines: 900,
+		Actions: []string{"request_review"},
 	})
 	rec, ok := tracker.Get(context.Background(), "o/r/1/abc")
 	if !ok {
@@ -659,9 +653,7 @@ func TestTrackerAnnotate(t *testing.T) {
 	if len(rec.Actions) != 1 || rec.Actions[0] != "request_review" {
 		t.Fatalf("actions not recorded: %+v", rec.Actions)
 	}
-	if rec.RefinedLines != 900 {
-		t.Fatalf("refined lines not recorded: %d", rec.RefinedLines)
-	}
+
 	if rec.Job.SizeLines != 5000 {
 		t.Fatalf("Job.SizeLines must stay the enqueue-time base for retry rescaling, got %d", rec.Job.SizeLines)
 	}

@@ -27,11 +27,13 @@ const (
 
 // BoltDBBackend is a file-backed durable queue using BoltDB.
 type BoltDBBackend struct {
-	db       *bolt.DB
-	maxSize  int
-	mu       sync.Mutex
-	notEmpty chan struct{}
-	closedCh chan struct{}
+	lanes        bool
+	db           *bolt.DB
+	maxSize      int
+	mu           sync.Mutex
+	notEmpty     chan struct{}
+	respondReady chan struct{}
+	closedCh     chan struct{}
 	// stopped rejects new Put/Next calls while keeping db open so the shared
 	// job tracker can still record outcomes during a graceful drain.
 	stopped bool
@@ -92,7 +94,7 @@ func OpenBoltDB(path string, maxSize int) (*BoltDBBackend, error) {
 		return nil, err
 	}
 
-	b := &BoltDBBackend{db: db, maxSize: maxSize, notEmpty: make(chan struct{}, 1), closedCh: make(chan struct{})}
+	b := &BoltDBBackend{db: db, maxSize: maxSize, notEmpty: make(chan struct{}, 1), respondReady: make(chan struct{}, 1), closedCh: make(chan struct{})}
 
 	// Recover head/tail counters from existing data.
 	if err := db.Update(func(tx *bolt.Tx) error {
@@ -166,14 +168,27 @@ func (b *BoltDBBackend) Put(ctx context.Context, j domain.Review) bool {
 		return false
 	}
 
+	notify := b.notEmpty
+	if b.lanes && j.IsRespond() {
+		notify = b.respondReady
+	}
 	select {
-	case b.notEmpty <- struct{}{}:
+	case notify <- struct{}{}:
 	default:
 	}
 	return true
 }
 
-func (b *BoltDBBackend) Next(ctx context.Context) (domain.Review, bool) {
+func (b *BoltDBBackend) enableLanes() { b.lanes = true }
+func (b *BoltDBBackend) nextRespond(ctx context.Context) (domain.Review, bool) {
+	return b.next(ctx, true)
+}
+func (b *BoltDBBackend) Next(ctx context.Context) (domain.Review, bool) { return b.next(ctx, false) }
+func (b *BoltDBBackend) next(ctx context.Context, respond bool) (domain.Review, bool) {
+	wake := b.notEmpty
+	if respond {
+		wake = b.respondReady
+	}
 	var errCount int
 	for {
 		select {
@@ -194,6 +209,17 @@ func (b *BoltDBBackend) Next(ctx context.Context) (domain.Review, bool) {
 			bkt := tx.Bucket([]byte(jobsBucket))
 			c := bkt.Cursor()
 			k, v := c.First()
+			if b.lanes {
+				for ; k != nil; k, v = c.Next() {
+					var header struct{ Type string }
+					if err := json.Unmarshal(v, &header); err != nil {
+						return err
+					}
+					if (header.Type == "respond") == respond {
+						break
+					}
+				}
+			}
 			if k == nil {
 				return nil
 			}
@@ -236,7 +262,7 @@ func (b *BoltDBBackend) Next(ctx context.Context) (domain.Review, bool) {
 			return domain.Review{}, false
 		case <-b.closedCh:
 			return domain.Review{}, false
-		case <-b.notEmpty:
+		case <-wake:
 		}
 	}
 }
@@ -256,7 +282,7 @@ func (b *BoltDBBackend) MarkDone(ctx context.Context, j domain.Review) {
 		var found []byte
 		if err := inflight.ForEach(func(k, v []byte) error {
 			var stored domain.Review
-			if err := json.Unmarshal(v, &stored); err == nil && stored.JobKey == j.JobKey {
+			if err := json.Unmarshal(v, &stored); err == nil && found == nil && stored.JobKey == j.JobKey && stored.DeliveryID == j.DeliveryID {
 				found = append([]byte(nil), k...)
 			}
 			return nil

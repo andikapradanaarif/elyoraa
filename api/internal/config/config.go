@@ -13,6 +13,9 @@ import (
 
 // Config holds all application configuration loaded from the environment.
 type Config struct {
+	CheckRuns               bool
+	MaxConcurrentResponds   int
+	RegisteredRepos         string
 	Port                    string
 	DatabaseURL             string
 	GitHubWebhookSecret     string
@@ -108,6 +111,9 @@ func Load() (*Config, error) {
 		BotHandle:             getEnv("BOT_HANDLE", "elyoraa"),
 		TokenDir:              getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
 		WorkspaceBase:         getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
+		CheckRuns:             getBool("GITHUB_CHECK_RUNS", false),
+		MaxConcurrentResponds: getInt("MAX_CONCURRENT_RESPONDS", 1),
+		RegisteredRepos:       os.Getenv("REGISTERED_REPOS"),
 		MaxConcurrentReviews:  getInt("MAX_CONCURRENT_REVIEWS", 2),
 		WorktreeTTLHours:      time.Duration(getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
 		WorkspaceDiskBudgetGB: getInt("WORKSPACE_DISK_BUDGET_GB", 0),

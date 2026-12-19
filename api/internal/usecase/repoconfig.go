@@ -2,9 +2,11 @@ package usecase
 
 import (
 	"context"
+	"io/fs"
 	"log/slog"
 	"path"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -34,6 +36,19 @@ func loadRepoConfig(ctx context.Context, c *cache.Cache, owner, repo string) dom
 	return parseRepoConfig(raw, owner+"/"+repo)
 }
 
+// Only the registered default branch may supply Linguist policy.
+func reviewExclusions(ctx context.Context, c *cache.Cache, owner, repo string, ignored []string) func(string) bool {
+	var marked func(string) bool
+	if c != nil {
+		if raw, err := c.ReadRepoFile(ctx, owner, repo, ".gitattributes"); err == nil {
+			marked = gitattrMatcher(raw)
+		}
+	}
+	return func(p string) bool {
+		return isGeneratedPath(p) || (marked != nil && marked(p)) || (len(ignored) > 0 && ignoredPath(ignored, p))
+	}
+}
+
 // parseRepoConfig validates raw .elyoraa.yml bytes; invalid YAML or unknown
 // enum values degrade to (parts of) the zero config, i.e. global defaults.
 func parseRepoConfig(raw []byte, repo string) domain.RepoConfig {
@@ -41,6 +56,13 @@ func parseRepoConfig(raw []byte, repo string) domain.RepoConfig {
 	if err := yaml.Unmarshal(raw, &rc); err != nil {
 		slog.Warn("invalid "+repoConfigFile+", using defaults", "repo", repo, "error", err)
 		return domain.RepoConfig{}
+	}
+	switch rc.BlockOnSeverity {
+	case "", "low", "medium", "high":
+	default:
+		slog.Warn("invalid block_on_severity, using medium and disabling automatic approval", "repo", repo)
+		rc.BlockOnSeverity = "medium"
+		rc.AutoApprove = false
 	}
 	if rc.MentionRouter != "" && rc.MentionRouter != "keywords" && rc.MentionRouter != "agent" {
 		slog.Warn(repoConfigFile+": unknown mention_router, using global", "repo", repo, "value", rc.MentionRouter)
@@ -153,4 +175,33 @@ func matchGlobPath(pat, segs []string) bool {
 	}
 	ok, _ := path.Match(pat[0], segs[0])
 	return ok && matchGlobPath(pat[1:], segs[1:])
+}
+
+func reviewGuidelines(ctx context.Context, c *cache.Cache, j *domain.Review, rc domain.RepoConfig) string {
+	text := rc.Instructions
+	if len(rc.FocusPaths) > 0 {
+		text += "\nFocus paths: " + strings.Join(rc.FocusPaths, ", ")
+	}
+	if file := rc.ConventionsFile; c != nil && fs.ValidPath(file) && file != "." && !crushSensitivePath(file) {
+		if raw, err := c.ReadRepoFile(ctx, j.Owner, j.Repo, file); err == nil {
+			text += "\n" + string(raw)
+		}
+	}
+	return strings.ToValidUTF8(text[:min(8192, len(text))], "")
+}
+
+func (u *WebhookUsecase) intakePolicy(ctx context.Context, id int64, owner, repo string) (domain.RepoConfig, error) {
+	if u.cache == nil || !u.cache.Registered(owner, repo) {
+		return domain.RepoConfig{}, nil
+	}
+	if u.cfg.RegisteredRepos == "" {
+		return loadRepoConfig(ctx, u.cache, owner, repo), nil
+	}
+	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := u.gh.DefaultPolicy(bounded, id, owner, repo)
+	if err != nil {
+		return domain.RepoConfig{}, err
+	}
+	return parseRepoConfig(raw, owner+"/"+repo), nil
 }

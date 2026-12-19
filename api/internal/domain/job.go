@@ -7,6 +7,9 @@ import (
 
 // Review represents a PR review or issue analysis job.
 type Review struct {
+	ProposalID         string
+	TriggerCommentID   int64
+	CheckRunID         int64
 	JobKey             string
 	DeliveryID         string
 	ParentKey          string // JobKey of the respond job that dispatched this one, if any (audit trail)
@@ -20,23 +23,24 @@ type Review struct {
 	Author             string
 	Title              string
 	Body               string
-	Type               string   // "review" (default), "issue", "split", "respond", or "gate"
-	TriggerComment     string   // the comment that triggered this job, if any
-	TriggerAuthor      string   // login of the user whose comment/review/issue triggered this job
-	TriggerAssociation string   // webhook author_association of the trigger ("MEMBER", "NONE", …)
-	RepoAvailable      bool     // whether the repo was cloned and available for analysis
-	PendingCommentID   int64    // transient status comment: "queued…" at enqueue, "in progress…" on pickup
-	SplitCreate        bool     // split job: a human accepted the proposal — emit create_issues
-	Origin             string   // Origin* constant: how this job's intent was established
-	SizeEstMinutes     int      // estimated review effort at enqueue time
-	SizeLines          int      // actual changed lines at enqueue
-	SizeRate           int      // calibrated equivalent lines per minute at enqueue
-	ReviewEffort       int      // worker-measured equivalent lines for rate calibration
-	SizeOversize       bool     // enqueue-time verdict: estimate or file-cap exceeded budget
-	BudgetMinutes      int      // effective review budget at enqueue (repo config or global)
-	PRLabels           []string // labels on the PR/issue at enqueue (skip-label check)
-	IgnoredPaths       []string // repo-config path patterns excluded from refined sizing
-	EnqueuedAt         time.Time
+	Type               string // "review" (default), "issue", "split", "respond", or "gate"
+	TriggerComment     string // the comment that triggered this job, if any
+	TriggerAuthor      string // login of the user whose comment/review/issue triggered this job
+	PriorBotReply      bool   // Earlier completed issue conversation at enqueue time.
+	TriggerAssociation string // webhook author_association of the trigger ("MEMBER", "NONE", …)
+	RepoAvailable      bool   // whether the repo was cloned and available for analysis
+	PendingCommentID   int64  // transient status comment: "queued…" at enqueue, "in progress…" on pickup
+	SplitCreate        bool   // split job: a human accepted the proposal — emit create_issues
+	Origin             string // Origin* constant: how this job's intent was established
+	SizeEstMinutes     int    // estimated review effort at enqueue time
+	SizeLines          int    // actual changed lines at enqueue
+	SizeRate           int    // calibrated equivalent lines per minute at enqueue
+
+	SizeOversize  bool     // enqueue-time verdict: estimate or file-cap exceeded budget
+	BudgetMinutes int      // effective review budget at enqueue (repo config or global)
+	PRLabels      []string // labels on the PR/issue at enqueue (skip-label check)
+	IgnoredPaths  []string // repo-config path patterns excluded from refined sizing
+	EnqueuedAt    time.Time
 }
 
 // RepoConfig is the per-repository `.elyoraa.yml` read from the default
@@ -44,13 +48,18 @@ type Review struct {
 // config default applies. Read from the DEFAULT branch — never the PR head —
 // so a hostile PR can't loosen its own review.
 type RepoConfig struct {
-	Enabled        *bool    `yaml:"enabled"`          // default true; false drops all jobs silently
-	BudgetMinutes  int      `yaml:"budget_minutes"`   // override PR_REVIEW_BUDGET_MINUTES
-	LinesPerMinute int      `yaml:"lines_per_minute"` // override PR_LINES_PER_MINUTE (pre-calibration)
-	IgnoredPaths   []string `yaml:"ignored_paths"`    // extra glob patterns excluded from sizing
-	MentionRouter  string   `yaml:"mention_router"`   // "keywords" | "agent"
-	SizeGateMode   string   `yaml:"size_gate_mode"`   // "deterministic" | "agent"
-	SkipLabel      string   `yaml:"skip_label"`       // opt-out label, default "elyoraa:skip"
+	AutoApprove     bool     `yaml:"auto_approve"`
+	BlockOnSeverity string   `yaml:"block_on_severity"`
+	Instructions    string   `yaml:"instructions"`
+	FocusPaths      []string `yaml:"focus_paths"`
+	ConventionsFile string   `yaml:"conventions_file"`
+	Enabled         *bool    `yaml:"enabled"`          // default true; false drops all jobs silently
+	BudgetMinutes   int      `yaml:"budget_minutes"`   // override PR_REVIEW_BUDGET_MINUTES
+	LinesPerMinute  int      `yaml:"lines_per_minute"` // override PR_LINES_PER_MINUTE (pre-calibration)
+	IgnoredPaths    []string `yaml:"ignored_paths"`    // extra glob patterns excluded from sizing
+	MentionRouter   string   `yaml:"mention_router"`   // "keywords" | "agent"
+	SizeGateMode    string   `yaml:"size_gate_mode"`   // "deterministic" | "agent"
+	SkipLabel       string   `yaml:"skip_label"`       // opt-out label, default "elyoraa:skip"
 }
 
 // Job origins, ordered by intent strength. Dedup uses the rank to decide

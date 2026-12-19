@@ -50,7 +50,7 @@ func TestIssueReplay(t *testing.T) {
 	}))
 	defer server.Close()
 	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "bot"}, gh: fixtureClient(t, server.URL), q: queue.New(1, nil, nil, 3)}
-	j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, DeliveryID: "event"}
+	j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, DeliveryID: "event", Type: "issue", PriorBotReply: true}
 	props := []domain.ProposedIssue{{Title: "First"}, {Title: " FIRST "}, {Title: "Second"}, {Title: "Third"}}
 	if got, _ := r.createIssues(t.Context(), j, props); !strings.Contains(got, "skipped") {
 		t.Fatal(got)

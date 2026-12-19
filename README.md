@@ -13,7 +13,7 @@ implemented — and enforced — in Go.
 ## What it does
 
 - **Automatic PR reviews** on `opened`, `reopened`, and `ready_for_review`.
-  Approves clean PRs, requests changes with inline comments otherwise.
+  Posts a neutral review by default and requests changes for high or medium findings.
   A verdict requires all six checks and every listed file on a complete manifest.
 - **Independent re-review.** Both PR review sessions exclude mem0. Only after
   it finishes does a separate session recheck previous findings.
@@ -32,9 +32,9 @@ implemented — and enforced — in Go.
   declares bounded actions (`request_review`, `request_split`,
   `request_issue_analysis`, `create_issues`, or reply-only). Slash commands
   (`/review`, `/split`, `/accept`) bypass the router entirely.
-- **Status comments.** Every job posts a transient comment at enqueue,
-  flips it to in-progress on pickup, and replaces it with the result — so
-  queue waits and retries are visible on the PR.
+- **Status updates.** Enable GitHub Check Runs for PR status. Without
+  Checks access the bot falls back to a queued comment. Replies to inline
+  mentions in agent mode stay in the original thread.
 - **Per-repo policy.** `.elyoraa.yml` on a repo's *default branch* controls
   enable/disable, budget, ignored paths, router mode, size-gate mode, and a
   skip label — a PR can't change its own policy.
@@ -93,8 +93,15 @@ model, explains the file limit and offers `@elyoraa /split`. A complete list
 at exactly the limit is allowed. Partial reviews and review timeouts also
 offer the split command. For stacked PRs, Elyoraa can suggest an open
 parent PR and show the smaller file count. It leaves the actual base alone.
-Only a completed split proposal for the current head and base can be
-accepted. See the [system design review](docs/plan/REVIEW_SYSTEM_AUDIT.md)
+The worker can fetch up to `max(300, MAX_CHANGED_FILES)` raw files.
+Generated and ignored paths stay in the audit but do not count against
+`MAX_CHANGED_FILES`. A missing page still prevents a verdict.
+
+A split proposal contains a saved list of issues. A collaborator can use
+`@elyoraa /accept` to create the saved items for the current head and base
+without another model call. A new proposal replaces the old one. Reviews
+on the same commit preserve the list. Proposals from before this upgrade
+need a new `/split` before acceptance. See the [system design review](docs/plan/REVIEW_SYSTEM_AUDIT.md)
 for failure handling, verification and remaining risks.
 
 ### 1. Find new defects independently
@@ -108,6 +115,13 @@ The fresh session only gets scoped Git diffs and file content at the
 pinned revisions. The server withholds author attribution, the triggering
 comment, discussion and prior findings. Neither PR review phase has mem0
 access. PR text and repository content can still quote earlier feedback.
+
+The server reads root `.gitattributes` from the registered clone’s default
+branch. Later rules override earlier ones separately for generated and
+vendored attributes. Generated files and `ignored_paths` stay visible in
+the manifest for metadata review. Their patches do not consume the prompt
+budget or require retrieval. A protected file, including a rename from a
+protected path, requires manual review and prevents automatic approval.
 
 If the cumulative patch exceeds the byte budget, Elyoraa uses numbered
 manifest entries to avoid repeating file paths. The reviewer must fetch
@@ -204,11 +218,35 @@ A failed metadata check fails the job. Reviews target the exact reviewed SHA.
 
 | Result | What appears on GitHub |
 | --- | --- |
-| Complete review with no blockers | Approval, or a comment if the bot cannot approve its own PR |
+| Complete review with no blockers | COMMENT by default. APPROVE only when enabled by repository policy. |
 | Complete review with blockers | Request changes with actionable findings |
 | Incomplete coverage, failed finding checks or a clean answer that drops all saved blockers | Partial PR comment with no verdict |
 | Interrupted run with a checkpoint | Partial PR comment with saved findings and coverage |
 | Failed run without usable output or a checkpoint | Failure status after applicable retries |
+
+Example `.elyoraa.yml` on the default branch
+
+```yaml
+auto_approve: false
+block_on_severity: medium
+instructions: "Verify that billing writes hold the tenant lock."
+focus_paths: ["internal/billing/**"]
+conventions_file: docs/invariants.md
+```
+
+The blocking threshold can be `low`, `medium` or `high`. A neutral verdict
+preserves inline findings below the threshold. Repositories should plan
+for human handling of any outstanding change requests. Discovery receives
+up to 8 KiB of repository guidance, at most two issue descriptions linked
+with closing keywords such as `Fixes #123`, and failed check names when
+Checks are enabled. It receives no issue discussion. These inputs can
+contain misleading text.
+
+A collaborator can reply exactly `@elyoraa /dismiss` to a bot finding.
+While the reply remains visible in the bounded history window, the
+recheck omits that finding. Discovery can independently report the same
+defect. A checkpoint retraction must identify the original finding and
+provide a disproof rationale.
 
 A complete review requires a full file manifest, all listed paths, all six
 checks, a summary and the high-impact check. Coverage is self-reported.
@@ -336,8 +374,14 @@ Layered Go layout: `handler > usecase > repository`. See
 
 ### 1. Register repositories
 
-`WORKSPACE_BASE` is the registry — webhooks for unregistered repos are
-dropped silently. Clone each repo you want reviewed:
+By default the bare clones in `WORKSPACE_BASE` determine registration.
+For replicated deployments set the same `REGISTERED_REPOS=owner/repo,owner/other`
+on each replica. This replaces disk registration with an explicit list.
+Workers clone missing repositories on demand using the installation token.
+Intake reads default-branch policy through GitHub in this mode. Prefer
+local disks. Shared volumes must support cross-host advisory file locks.
+
+For manual registration, clone each repo you want reviewed.
 
 ```bash
 git clone --bare https://github.com/{owner}/{repo}.git \
@@ -394,19 +438,24 @@ list. Highlights:
 |---|---|---|
 | `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` / `GITHUB_WEBHOOK_SECRET` | — | Required GitHub App credentials |
 | `WORKSPACE_BASE` | `/var/lib/elyoraa/workspace` | Bare-clone registry |
+| `REGISTERED_REPOS` | unset | Optional comma-separated list of exact owner/repository names |
+| `MAX_CONCURRENT_RESPONDS` | `1` | Additional dedicated reply workers. Zero shares the review pool. Gate jobs stay with reviews. |
+| `GITHUB_CHECK_RUNS` | `false` | Grant the app Checks read/write before enabling. Completed status updates are neutral. |
 | `CRUSH_BIN` / `CRUSH_MODEL` | `crush` / unset | Agent binary / model override (`RESPOND_MODEL`, `GATE_MODEL` per-type) |
 | `QUEUE_BACKEND` | `memory` | `file` (BoltDB, survives restarts) or `postgres` (multi-replica) |
 | `DATABASE_URL` | unset | Postgres audit log (+ `postgres` queue backend) |
 | `MENTION_ROUTER` / `SIZE_GATE_MODE` | `keywords` / `deterministic` | `agent` variants use LLM routing/triage |
 | `REVIEW_TIMEOUT` | `30m` | Whole-job budget (keep ≥ `PR_REVIEW_BUDGET_MINUTES`) |
 | `PR_REVIEW_BUDGET_MINUTES` / `PR_LINES_PER_MINUTE` | `15` / `100` | Size-gate budget and fallback rate |
+| `MENTION_RATE_LIMIT` / `MENTION_RATE_WINDOW` | `20` / `1h` | Per author and repository. PostgreSQL replicas share a window. |
 | `ADMIN_TOKEN` | unset | Required for `/review-attempts`, `/jobs*` and `/metrics` |
 | `ELYORAA_PAUSED` | `false` | Acknowledge-and-drop kill switch for all events |
 
 ## Operations
 
 - `POST /webhook/gh` — GitHub webhook endpoint.
-- `GET /health` — liveness (stays up while paused).
+- `GET /health` returns component names and readiness flags. Failed checks
+  return HTTP 503. The endpoint stays available while paused.
 - `GET /jobs`, `GET /jobs/{key}`, `POST /jobs/retry/{key}` — job tracking
   and re-enqueue (admin-gated).
 - `GET /review-attempts?repo=owner/repo&pr=280` — admin-only review

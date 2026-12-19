@@ -30,15 +30,16 @@ const (
 // three GitHub discussion streams (issue comments, reviews, inline review
 // comments) so the respond agent sees one chronology.
 type ConversationEntry struct {
-	Author    string
-	IsBot     bool
-	Kind      string // "comment" | "review" | "inline"
-	Path      string // inline only
-	Line      int    // inline only
-	State     string // review only (APPROVED, CHANGES_REQUESTED, …)
-	InReplyTo int64  // inline only — parent comment ID when a reply
-	Body      string
-	CreatedAt time.Time
+	Association string
+	Author      string
+	IsBot       bool
+	Kind        string // "comment" | "review" | "inline"
+	Path        string // inline only
+	Line        int    // inline only
+	State       string // review only (APPROVED, CHANGES_REQUESTED, …)
+	InReplyTo   int64  // inline only — parent comment ID when a reply
+	Body        string
+	CreatedAt   time.Time
 }
 
 // fetchConversation merges the three GitHub discussion streams into one
@@ -59,7 +60,7 @@ func (r *ReviewUsecase) fetchConversation(ctx context.Context, j *domain.Review)
 		if skip(c.Body) {
 			continue
 		}
-		out = append(out, ConversationEntry{Author: c.Author, IsBot: c.IsBot, Kind: "comment", Body: c.Body, CreatedAt: c.CreatedAt})
+		out = append(out, ConversationEntry{Association: c.Association, Author: c.Author, IsBot: c.IsBot, Kind: "comment", Body: c.Body, CreatedAt: c.CreatedAt})
 	}
 
 	if j.IsPR() {
@@ -70,7 +71,7 @@ func (r *ReviewUsecase) fetchConversation(ctx context.Context, j *domain.Review)
 				if skip(rv.Body) {
 					continue
 				}
-				out = append(out, ConversationEntry{Author: rv.Author, IsBot: rv.IsBot, Kind: "review", State: rv.State, Body: rv.Body, CreatedAt: rv.SubmittedAt})
+				out = append(out, ConversationEntry{Association: rv.Association, Author: rv.Author, IsBot: rv.IsBot, Kind: "review", State: rv.State, Body: rv.Body, CreatedAt: rv.SubmittedAt})
 			}
 		}
 		if inline, err := r.gh.ListPullReviewComments(cctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber); err != nil {
@@ -80,7 +81,7 @@ func (r *ReviewUsecase) fetchConversation(ctx context.Context, j *domain.Review)
 				if skip(cm.Body) {
 					continue
 				}
-				out = append(out, ConversationEntry{Author: cm.Author, IsBot: cm.IsBot, Kind: "inline", Path: cm.Path, Line: cm.Line, InReplyTo: cm.InReplyTo, Body: cm.Body, CreatedAt: cm.CreatedAt})
+				out = append(out, ConversationEntry{Association: cm.Association, Author: cm.Author, IsBot: cm.IsBot, Kind: "inline", Path: cm.Path, Line: cm.Line, InReplyTo: cm.InReplyTo, Body: cm.Body, CreatedAt: cm.CreatedAt})
 			}
 		}
 	}
@@ -181,7 +182,7 @@ func (r *ReviewUsecase) priorJobStatus(ctx context.Context, j *domain.Review) *q
 	if r.tracker == nil {
 		return nil
 	}
-	for _, rec := range r.tracker.List(ctx) {
+	for _, rec := range queue.ThreadRecords(ctx, r.tracker, j.Owner, j.Repo, j.PRNumber) {
 		if rec.Owner == j.Owner && rec.Repo == j.Repo && rec.PRNumber == j.PRNumber &&
 			rec.Type != "respond" && rec.JobKey != j.JobKey {
 			return &rec
@@ -234,7 +235,7 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 	if j.PendingCommentID != 0 {
 		// Flip the enqueue-time "queued" comment to the running state.
 		r.updatePending(ctx, j, pendingText(j, jobBudget(r.cfg, *j)))
-	} else {
+	} else if j.CheckRunID == 0 && j.TriggerCommentID == 0 {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 		id, perr := r.gh.PostPendingComment(pendingCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber,
 			pendingBody(j, jobBudget(r.cfg, *j)))
@@ -311,7 +312,9 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 		reply = "I couldn't process that — try `/review`, `/split`, or `/accept`."
 	}
 
-	r.postRespondReply(ctx, j, reply)
+	if j.TriggerCommentID == 0 {
+		r.postRespondReply(ctx, j, reply)
+	}
 
 	if ctx.Err() != nil {
 		r.updatePending(context.Background(), j, "Mention cancelled.")
@@ -330,6 +333,10 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 // postRespondReply publishes the final reply — no in-progress marker, so the
 // reply stays visible to later conversation fetches.
 func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, body string) {
+	if j.TriggerCommentID != 0 {
+		_ = r.publishResult(ctx, *j, body)
+		return
+	}
 	if j.PendingCommentID != 0 {
 		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 		_ = r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
@@ -349,6 +356,9 @@ func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, 
 // the chosen action types are annotated onto the job record for audit.
 func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Review, acts respondActions, reply string) error {
 	if len(acts.Actions) == 0 {
+		if j.TriggerCommentID != 0 {
+			return r.publishResult(ctx, *j, reply)
+		}
 		return nil
 	}
 	if len(acts.Actions) > r.cfg.RespondMaxActions {
@@ -374,18 +384,10 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 				notes = append(notes, fmt.Sprintf("\n- `%s` skipped — only repository collaborators or the PR author can request work.", a.Type))
 				continue
 			}
-			// create:true accepts an existing-but-stale proposal — it
-			// requires the same proposal-existence + permission checks as
-			// the keyword acceptance path. Without a proposal the action
-			// degrades to a fresh split proposal.
-			if a.Type == "request_split" && a.Create {
-				if !mayCreateIssues(j.TriggerAssociation) {
-					notes = append(notes, "\n- `request_split` issue creation skipped — only repository collaborators can create issues.")
-					a.Create = false
-				} else if !splitProposalOutstanding(r.tracker, ctx, j) {
-					slog.Info("respond: split-create without outstanding proposal, demoting to propose", "job", j.JobKey)
-					a.Create = false
-				}
+			// A model cannot authorize PR writes. Only the explicit acceptance path can.
+			if a.Create {
+				notes = append(notes, "\n- Use `@"+r.cfg.BotHandle+" /accept` to accept the saved split.")
+				continue
 			}
 			if dispatched {
 				slog.Info("respond: dropping extra dispatch action", "job", j.JobKey, "type", a.Type)
@@ -418,20 +420,9 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 				notes = append(notes, "\n- `create_issues` skipped — only repository collaborators can create issues.")
 				continue
 			}
-			// Issues are only created in acceptance of something the bot
-			// actually proposed. On a PR that means a split-proposal record;
-			// on an issue, a completed analysis/respond reply that contained
-			// the breakdown.
 			if j.IsPR() {
-				if !splitProposalOutstanding(r.tracker, ctx, j) {
-					notes = append(notes, "\n- `create_issues` skipped — no split proposal is on record for this PR.")
-					continue
-				}
-				info, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
-				if err != nil || info.IsDraft || info.Closed || info.Merged || info.HeadSHA != j.HeadSHA || info.BaseSHA != j.BaseSHA {
-					notes = append(notes, "\n- Issue creation skipped because the proposal could not be verified against the current PR.")
-					continue
-				}
+				notes = append(notes, "\n- Use `@"+r.cfg.BotHandle+" /accept` to create the saved issues.")
+				continue
 			} else if !priorBotReply(r.tracker, ctx, j) {
 				notes = append(notes, "\n- `create_issues` skipped — there's no earlier proposal from me on this issue.")
 				continue
@@ -449,7 +440,7 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 		note, createErr = r.createIssues(ctx, j, proposed)
 		notes = append(notes, note)
 	}
-	if len(notes) > 0 {
+	if len(notes) > 0 || j.TriggerCommentID != 0 {
 		if err := r.publishResult(ctx, *j, reply+strings.Join(notes, "")); err != nil {
 			return err
 		}
@@ -499,14 +490,12 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 		job.Type = "review"
 	case "request_split":
 		job.Type = "split"
-		job.SplitCreate = a.Create
 		if a.Create {
-			// An agent-declared create IS the human's acceptance — rank it so
-			// it supersedes the outstanding proposal and resists demotion.
-			job.Origin = domain.OriginAccepted
+			return "\n- A collaborator can use `@" + r.cfg.BotHandle + " /accept` to create saved issues."
 		}
 	case "request_issue_analysis":
 		job.Type = "issue"
+		job.PriorBotReply = priorBotReply(r.tracker, ctx, parent)
 		job.HeadSHA, job.BaseSHA = "", ""
 	default:
 		return ""
@@ -528,9 +517,6 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 			if info.IsDraft {
 				return fmt.Sprintf("\n- `%s` skipped — the PR is currently a draft.", a.Type)
 			}
-			if job.SplitCreate && (job.HeadSHA != info.HeadSHA || job.BaseSHA != info.BaseSHA) {
-				return "\n- The PR changed. Request a fresh split proposal before accepting."
-			}
 			job.HeadSHA, job.BaseSHA = info.HeadSHA, info.BaseSHA
 			job.Title, job.Body, job.Author = info.Title, info.Body, info.Author
 			job.JobKey = dedup.JobKey(job.Owner, job.Repo, job.PRNumber, job.HeadSHA)
@@ -544,7 +530,7 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 		return fmt.Sprintf("\n- a `%s` job is already in flight for this %s.", a.Type, prOrIssue(job.IsPR()))
 	}
 
-	if started.PendingCommentID == 0 {
+	if !queueStatus(ctx2, r.gh, r.cfg, started) && started.PendingCommentID == 0 {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 		id, err := r.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
 			queuedBody(&job, jobBudget(r.cfg, job)))
@@ -555,6 +541,7 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 	}
 
 	if !r.q.Submit(ctx2, *started) {
+		r.gh.UpdateCheck(*started, "cancelled", queueFullBody)
 		r.d.Done(*started)
 		return fmt.Sprintf("\n- `%s` couldn't be queued — try again in a bit.", a.Type)
 	}

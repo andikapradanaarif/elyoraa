@@ -23,6 +23,7 @@ const notifyChannel = "elyoraa_jobs"
 // replica dying mid-review re-runs the job instead of losing it. LISTEN on
 // notifyChannel gives prompt wakeups; a periodic poll is the fallback.
 type PostgresBackend struct {
+	lanes    bool
 	pool     *pgxpool.Pool
 	instance string
 	lease    time.Duration
@@ -89,13 +90,18 @@ func (b *PostgresBackend) Put(ctx context.Context, j domain.Review) bool {
 
 // Next claims the oldest queued job. It re-queues expired leases first so a
 // crashed sibling's work resurfaces promptly.
-func (b *PostgresBackend) Next(ctx context.Context) (domain.Review, bool) {
+func (b *PostgresBackend) enableLanes() { b.lanes = true }
+func (b *PostgresBackend) nextRespond(ctx context.Context) (domain.Review, bool) {
+	return b.next(ctx, true)
+}
+func (b *PostgresBackend) Next(ctx context.Context) (domain.Review, bool) { return b.next(ctx, false) }
+func (b *PostgresBackend) next(ctx context.Context, respond bool) (domain.Review, bool) {
 	for {
 		if b.stopping.Load() || b.closed.Load() {
 			return domain.Review{}, false
 		}
 		b.requeueExpiredLeases(ctx)
-		if j, ok := b.claim(ctx); ok {
+		if j, ok := b.claim(ctx, respond); ok {
 			return j, true
 		}
 		select {
@@ -109,7 +115,7 @@ func (b *PostgresBackend) Next(ctx context.Context) (domain.Review, bool) {
 	}
 }
 
-func (b *PostgresBackend) claim(ctx context.Context) (domain.Review, bool) {
+func (b *PostgresBackend) claim(ctx context.Context, respond bool) (domain.Review, bool) {
 	var payload []byte
 	err := b.pool.QueryRow(ctx, `
 		UPDATE job_queue
@@ -117,12 +123,12 @@ func (b *PostgresBackend) claim(ctx context.Context) (domain.Review, bool) {
 		    lease_until = now() + $2 * interval '1 second'
 		WHERE job_key = (
 			SELECT job_key FROM job_queue
-			WHERE status = 'queued'
-			ORDER BY enqueued_at
+			WHERE status = 'queued' AND (NOT $3::boolean OR (COALESCE(payload->>'Type','')='respond')=$4::boolean)
+ ORDER BY enqueued_at
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		)
-		RETURNING payload`, b.instance, b.lease.Seconds()).Scan(&payload)
+		RETURNING payload`, b.instance, b.lease.Seconds(), b.lanes, respond).Scan(&payload)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Error("queue claim", "error", err)
@@ -151,8 +157,8 @@ func (b *PostgresBackend) requeueExpiredLeases(ctx context.Context) {
 // deleting the new owner's row.
 func (b *PostgresBackend) MarkDone(ctx context.Context, j domain.Review) {
 	if _, err := b.pool.Exec(ctx,
-		`DELETE FROM job_queue WHERE job_key = $1 AND locked_by = $2`,
-		j.JobKey, b.instance); err != nil {
+		`DELETE FROM job_queue WHERE job_key = $1 AND locked_by = $2 AND COALESCE(payload->>'DeliveryID','')=$3`,
+		j.JobKey, b.instance, j.DeliveryID); err != nil {
 		slog.Error("queue mark done", "job", j.JobKey, "error", err)
 	}
 }
@@ -311,13 +317,11 @@ func (t *PostgresJobTracker) Annotate(ctx context.Context, key string, a JobAnno
 	}
 	_, _ = t.pool.Exec(ctx, `UPDATE job_records SET
         actions = COALESCE($3::jsonb,actions),
-        refined_lines = COALESCE(NULLIF($4::int,0),refined_lines),
-        attempt_seconds = COALESCE(NULLIF($5::bigint,0),attempt_seconds),
-        job_type = COALESCE(NULLIF($6::text,''),job_type),
-        job = job || jsonb_strip_nulls(jsonb_build_object('Type',NULLIF($6::text,''),'ReviewEffort',NULLIF($7::int,0))),
+        job_type=COALESCE(NULLIF($4::text,''),job_type),
+        job=job || jsonb_strip_nulls(jsonb_build_object('Type',NULLIF($4::text,''))),
         updated_at = now()
         WHERE job_key = $1 AND ($2::text = '' OR COALESCE(delivery_id,'') IN ('',$2))`,
-		key, a.DeliveryID, actions, a.RefinedLines, a.AttemptSeconds, a.Type, a.ReviewEffort)
+		key, a.DeliveryID, actions, a.Type)
 }
 
 type scanRow interface{ Scan(dest ...any) error }
@@ -328,10 +332,8 @@ func (t *PostgresJobTracker) scanRecord(row scanRow) (JobRecord, bool) {
 	var startedAt, finishedAt, enqueuedAt *time.Time
 	var errMsg, deliveryID, jobType, instance *string
 	var actions []byte
-	var refined *int
-	var attemptSec *int64
 	err := row.Scan(&r.JobKey, &deliveryID, &jobType, &r.Owner, &r.Repo, &r.PRNumber,
-		&r.Status, &errMsg, &r.Attempts, &actions, &refined, &attemptSec,
+		&r.Status, &errMsg, &r.Attempts, &actions,
 		&job, &instance, &enqueuedAt, &startedAt, &finishedAt, &r.UpdatedAt)
 	if err != nil {
 		return JobRecord{}, false
@@ -348,12 +350,6 @@ func (t *PostgresJobTracker) scanRecord(row scanRow) (JobRecord, bool) {
 	if len(actions) > 0 {
 		_ = json.Unmarshal(actions, &r.Actions)
 	}
-	if refined != nil {
-		r.RefinedLines = *refined
-	}
-	if attemptSec != nil {
-		r.AttemptSeconds = *attemptSec
-	}
 	if enqueuedAt != nil {
 		r.EnqueuedAt = *enqueuedAt
 	}
@@ -368,7 +364,7 @@ func (t *PostgresJobTracker) scanRecord(row scanRow) (JobRecord, bool) {
 }
 
 const recordCols = `job_key, delivery_id, job_type, owner, repo, pr_number,
-	status, error, attempts, actions, refined_lines, attempt_seconds,
+	status, error, attempts, actions,
 	job, instance, enqueued_at, started_at, finished_at, updated_at`
 
 func (t *PostgresJobTracker) List(ctx context.Context) []JobRecord {
@@ -413,4 +409,32 @@ func (t *PostgresJobTracker) StuckProcessing(ctx context.Context) []JobRecord {
 		}
 	}
 	return out
+}
+
+// AllowMention serializes the count and reservation across replicas. Use
+// database time after taking the lock so clock skew cannot free slots.
+func (b *PostgresBackend) AllowMention(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
+	tx, err := b.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 7))", key); err != nil {
+		return false, err
+	}
+	var cutoff time.Time
+	if err = tx.QueryRow(ctx, "SELECT clock_timestamp() - $1::bigint * interval '1 microsecond'", window.Microseconds()).Scan(&cutoff); err != nil {
+		return false, err
+	}
+	// Bound cleanup per request, including inactive buckets.
+	if _, err = tx.Exec(ctx, `DELETE FROM mention_hits WHERE ctid IN
+        (SELECT ctid FROM mention_hits WHERE hit_at < $1 ORDER BY hit_at LIMIT 100 FOR UPDATE SKIP LOCKED)`, cutoff); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO mention_hits(bucket)
+        SELECT $1::text WHERE (SELECT count(*) FROM mention_hits WHERE bucket=$1 AND hit_at >= $2) < $3`, key, cutoff, limit)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, tx.Commit(ctx)
 }

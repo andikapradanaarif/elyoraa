@@ -196,9 +196,9 @@ func TestPostgresJobTracker_Lifecycle(t *testing.T) {
 	if rec.Status != JobStatusProcessing || rec.StartedAt == nil {
 		t.Fatalf("after Started: %+v", rec)
 	}
-	tr.Annotate(ctx, j.JobKey, JobAnnotation{ReviewEffort: 80, RefinedLines: 42, Type: "split", AttemptSeconds: 17, Actions: []string{"request_review"}})
+	tr.Annotate(ctx, j.JobKey, JobAnnotation{Type: "split", Actions: []string{"request_review"}})
 	rec, _ = tr.Get(ctx, j.JobKey)
-	if rec.Job.ReviewEffort != 80 || rec.RefinedLines != 42 || rec.Type != "split" || rec.AttemptSeconds != 17 || len(rec.Actions) != 1 {
+	if rec.Type != "split" || len(rec.Actions) != 1 {
 		t.Fatalf("after Annotate: %+v", rec)
 	}
 	if rec.Job.Type != "split" {

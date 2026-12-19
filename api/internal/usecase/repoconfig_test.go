@@ -156,6 +156,10 @@ func TestLoadRepoConfig_ReadsDefaultBranchOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, repoConfigFile), []byte("enabled: true\nbudget_minutes: 99\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	attrs := filepath.Join(src, ".gitattributes")
+	if err := os.WriteFile(attrs, []byte("schema.yaml linguist-generated\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	run(src, "add", ".")
 	run(src, "commit", "-m", "main config")
 
@@ -170,6 +174,9 @@ func TestLoadRepoConfig_ReadsDefaultBranchOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, repoConfigFile), []byte("enabled: false\nbudget_minutes: 99999\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(attrs, []byte("* linguist-generated\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	run(src, "commit", "-am", "hostile config")
 	run(src, "push", filepath.Join(base, "o", "r.git"), "HEAD:refs/pull/1/head")
 
@@ -177,6 +184,10 @@ func TestLoadRepoConfig_ReadsDefaultBranchOnly(t *testing.T) {
 	rc := loadRepoConfig(context.Background(), c, "o", "r")
 	if !repoEnabled(rc) {
 		t.Fatal("PR-head config leaked into repo config — must read HEAD only")
+	}
+	excluded := reviewExclusions(t.Context(), c, "o", "r", []string{"fixtures/**"})
+	if excluded("main.go") || !excluded("schema.yaml") || !excluded("fixtures/input.txt") {
+		t.Fatal("review exclusions did not use default branch and ignored paths")
 	}
 	if rc.BudgetMinutes != 99 {
 		t.Fatalf("expected main-branch budget 99, got %d", rc.BudgetMinutes)

@@ -72,6 +72,10 @@ func main() {
 	}
 
 	c := cache.New(cfg.WorkspaceBase, cfg.GitAskpassPath, tokenDir, cfg.GitBaseURL)
+	if err := c.ConfigureRegistry(cfg.RegisteredRepos); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	m := metrics.New()
 	store := repository.NewWebhookStore(db)
 
@@ -105,6 +109,7 @@ func main() {
 
 	reviewUC := usecase.NewReviewUsecase(cfg, c, githubClient, d, store, m)
 	q := queue.NewWithBackend(cfg.MaxConcurrentReviews, reviewUC, m, qBackend)
+	q.SetRespondWorkers(cfg.MaxConcurrentResponds)
 	// The queue needs the usecase as its processor, so the usecase gets the
 	// queue back via setter: respond-job dispatch + prior-status lookup.
 	reviewUC.SetQueue(q)

@@ -124,3 +124,16 @@ func mergeRecheck(prev *github.PreviousReview, review *domain.Output, rec *recon
 		}
 	}
 }
+
+// Publication policy is independent of the model's choice of wording.
+func verdict(rc domain.RepoConfig, comments []domain.Comment) (event, outcome string) {
+	for _, c := range comments {
+		if c.Severity == "high" || rc.BlockOnSeverity == "low" || c.Severity == "medium" && rc.BlockOnSeverity != "high" {
+			return "REQUEST_CHANGES", "changes_requested"
+		}
+	}
+	if rc.AutoApprove {
+		return "APPROVE", "approved"
+	}
+	return "COMMENT", "commented"
+}

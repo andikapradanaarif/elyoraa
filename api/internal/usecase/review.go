@@ -108,11 +108,22 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	start := time.Now()
 	defer func() {
+		switch {
+		case errors.Is(err, queue.ErrJobCancelled):
+			r.gh.UpdateCheck(j, "cancelled", "This review was superseded or cancelled.")
+		case err != nil:
+			r.gh.UpdateCheck(j, "action_required", "Review incomplete. Check the PR conversation and retry with `@"+r.cfg.BotHandle+" /review` or request `@"+r.cfg.BotHandle+" /split`.")
+		default:
+			r.gh.UpdateCheck(j, "neutral", "Processing complete. See the PR conversation for the result.")
+		}
+	}()
+	defer func() {
 		r.d.Done(j)
 		if r.metrics != nil {
 			r.metrics.RecordDuration(time.Since(start))
 		}
 		if p := recover(); p != nil {
+			err = errors.New("worker panic")
 			r.updatePending(ctx, &j, "Review failed due to an internal error.")
 			if r.store != nil && j.DeliveryID != "" {
 				_ = r.store.UpdateStatus(ctx, j.DeliveryID, "failed", fmt.Sprintf("panic: %v", p))
@@ -135,9 +146,13 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, queue.ErrJobCancelled
 	}
 
+	r.gh.UpdateCheck(j, "", "")
 	ctx, cancel := context.WithTimeout(jobCtx, r.jobTimeout(&j))
 	defer cancel()
 
+	if r.cache != nil && r.cfg.RegisteredRepos != "" && !r.cache.Registered(j.Owner, j.Repo) {
+		return 0, queue.ErrJobCancelled
+	}
 	if j.IsIssue() {
 		return r.processIssue(ctx, &j)
 	}
@@ -149,6 +164,24 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// running state so the PR reflects that work has actually started.
 	r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
 
+	if mentionCommand(j.TriggerComment) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
+		return 0, r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
+	}
+	if j.IsSplit() && j.SplitCreate {
+		if !r.cache.Registered(j.Owner, j.Repo) {
+			return 0, queue.ErrJobCancelled
+		}
+		err := r.acceptProposal(ctx, &j)
+		if errors.Is(err, queue.ErrProposalChanged) {
+			_ = r.publishResult(ctx, j, "The proposal is no longer current. Request a new split before accepting.")
+		}
+		if err != nil {
+			r.markFailed(ctx, j, "accept proposal")
+		} else {
+			r.markStatus(ctx, j, "completed")
+		}
+		return 0, err
+	}
 	token, err := r.gh.InstallationToken(ctx, j.InstallationID)
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not authenticate to GitHub.")
@@ -186,7 +219,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	defer cleanup()
 
-	prInfo, err := r.gh.GetPR(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.MaxPatchBytes, r.cfg.MaxChangedFiles)
+	prInfo, err := r.gh.GetPR(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.MaxPatchBytes, manifestLimit(r.cfg.MaxChangedFiles))
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not fetch PR details.")
 		r.markFailed(ctx, j, "get pr")
@@ -204,46 +237,19 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, queue.ErrJobCancelled
 	}
 
-	// A queued job may have been retargeted without changing its head.
-	// Never create issues for an acceptance on a different comparison.
-	if j.SplitCreate && j.BaseSHA != prInfo.BaseSHA {
-		r.updatePending(ctx, &j, "The PR base changed. Request a new split proposal before accepting.")
-		r.markStatus(ctx, j, "cancelled")
-		return attempts, queue.ErrJobCancelled
-	}
 	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 
-	// Record the refined (generated-excluded) line count on the job record so
-	// rate calibration isn't fed by webhook counters that include generated
-	// files — the enqueue-time counters can't see paths, only this per-file
-	// fetch can. Skipped when the file list is truncated: the partial list
-	// undercounts, so the payload estimate is the better number.
-	// Generated-file detection upgrades to the repo's own signal when the
-	// worktree is available: .gitattributes linguist-generated/vendored marks
-	// catch generated files the path heuristics miss.
-	gen := isGeneratedPath
-	if len(j.IgnoredPaths) > 0 {
-		ignored := j.IgnoredPaths
-		base := gen
-		gen = func(p string) bool { return base(p) || ignoredPath(ignored, p) }
+	gen := reviewExclusions(ctx, r.cache, j.Owner, j.Repo, j.IgnoredPaths)
+	for _, file := range prInfo.Files {
+		file.MetadataOnly = gen(file.Path)
 	}
-	if data, err := os.ReadFile(filepath.Join(worktree, ".gitattributes")); err == nil {
-		if m := gitattrMatcher(data); m != nil {
-			prev := gen
-			gen = func(p string) bool { return prev(p) || m(p) }
-		}
-	}
-
 	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
+	applyFileLimit(prInfo, &size, r.cfg.MaxChangedFiles)
 	slog.Info("review sizing", "job", j.JobKey, "delivery", j.DeliveryID,
 		"type", j.Type, "origin", j.Origin, "changed_files", prInfo.ChangedFiles,
 		"listed_files", len(prInfo.Files), "truncated", size.Truncated,
 		"effort", size.Effort, "rate", j.SizeRate, "estimated_minutes", size.EstMinutes,
 		"budget_minutes", jobBudget(r.cfg, j), "job_timeout", r.jobTimeout(&j))
-	if r.tracker != nil && !size.Truncated {
-		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, RefinedLines: size.Additions + size.Deletions, ReviewEffort: size.Effort})
-	}
-
 	// Gate jobs run their triage pass now: the agent judges review-vs-split
 	// and the job transitions inline. A cancelled triage is a cancellation,
 	// not a fallback — don't convert it into a split.
@@ -265,7 +271,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Recheck coarse nominations with the manifest and .gitattributes.
 	// A human request for a split is never demoted.
 	if j.IsSplit() {
-		if size.tooBig(jobBudget(r.cfg, j)) || j.SplitCreate || j.HasExplicitIntent() {
+		if size.tooBig(jobBudget(r.cfg, j)) || j.HasExplicitIntent() {
 			return r.processOversize(ctx, &j, worktree, prInfo, size)
 		}
 		slog.Info("split job demoted to review: refined estimate under budget",
@@ -274,7 +280,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.updatePending(ctx, &j, "Review in progress…")
 	}
 
-	observation := queue.ReviewAttempt{
+	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
+	observation := queue.ReviewAttempt{Model: r.jobModel(&j),
 		ChangedLines: size.Additions + size.Deletions, Truncated: size.Truncated,
 		Repo: j.Owner + "/" + j.Repo, Number: j.PRNumber, Head: j.HeadSHA, Base: j.BaseSHA,
 		Delivery: j.DeliveryID, Started: start, Outcome: "failed", Effort: size.Effort,
@@ -291,8 +298,27 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, r.postIncomplete(ctx, j, body+r.stackHint(ctx, worktree, &j, prInfo), "incomplete file list")
 	}
 
+	for _, f := range prInfo.Files {
+		if protectedPatch(f) {
+			observation.Outcome = "protected_path"
+			return attempts, r.postIncomplete(ctx, j, "Review incomplete. A changed file or its previous name matches the protected file policy. Please review it manually.", "protected path")
+		}
+	}
 	progress := newReviewProgress(prInfo)
+	defer func() {
+		progress.mu.Lock()
+		defer progress.mu.Unlock()
+		observation.ToolCalls = progress.totalCalls
+		observation.Retractions = progress.retractions
+	}()
+	if raw, e := os.ReadFile(filepath.Join(r.cfg.PromptsDir, "review.md")); e == nil {
+		observation.PromptRevision = fingerprint(string(raw))[:16]
+	}
 	progress.observation = &observation
+	progress.guidelines = reviewGuidelines(ctx, r.cache, &j, rc)
+	extraCtx, stopExtra := context.WithTimeout(ctx, 3*time.Second)
+	progress.intent = r.gh.IntentContext(extraCtx, &j, r.cfg.CheckRuns)
+	stopExtra()
 	prompt, err := r.renderPrompt(&j, prInfo, progress)
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not render prompt.")
@@ -310,7 +336,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		history <- r.fetchPreviousReview(modelCtx, &job)
 	}(j)
 	freshStart := time.Now()
-	out, attempts, lastDur, err := r.runCrushWithProgress(modelCtx, &j, worktree, prompt, validateReviewOutput, progress)
+	out, attempts, _, err := r.runCrushWithProgress(modelCtx, &j, worktree, prompt, validateReviewOutput, progress)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", freshStart.Sub(start).Milliseconds(), "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
@@ -338,10 +364,6 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.markFailed(ctx, j, crushFailureMark("run crush", err))
 		return attempts, fmt.Errorf("run crush: %w", err)
 	}
-	if r.tracker != nil && lastDur > 0 {
-		r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, AttemptSeconds: int64(lastDur.Seconds())})
-	}
-
 	review, err := parseReviewOutput(out)
 	if err != nil {
 		// Should not happen — runCrush validates the output — but never
@@ -357,6 +379,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	observation.Outcome = "invalid_output"
 	review.PriorFindings = nil
 	if reason := checkSavedFindings(review, progress.snapshot()); reason != "" {
+		observation.Outcome = "checkpoint_conflict"
 		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
 	}
 	missing := progress.unseen(review)
@@ -469,30 +492,25 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	summary += advice
 	// Growth is presentation-only. Neither model sees this comparison.
-	summary += scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, len(review.Comments) > 0, gen)
-	state := "APPROVE"
-	if len(review.Comments) > 0 {
-		state = "REQUEST_CHANGES"
+	state, outcome := verdict(rc, review.Comments)
+	if state != "REQUEST_CHANGES" {
+		summary = "**No blocking issues found.**\n\n" + summary
 	}
+	if state == "COMMENT" {
+		summary += "\n\n<!-- elyoraa-verdict -->"
+	}
+	summary += scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, state == "REQUEST_CHANGES", gen)
 
 	if err := r.verifyTarget(ctx, &j, prInfo); err != nil {
 		return attempts, err
 	}
 
-	if err := r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state); err != nil {
-		// GitHub rejects approving your own PR. If the PR was authored by a bot
-		// (e.g. elyoraa[bot]/Crush), fall back to posting a comment instead.
-		if j.IsBot() && state == "APPROVE" {
-			slog.Info("cannot approve own PR, posting comment instead", "author", j.Author)
-			commentBody := "✅ **Review complete — no issues found.**\n\n" + summary
-			if err := r.publishResult(ctx, j, commentBody); err != nil {
-				r.markFailed(ctx, j, "post review fallback")
-				return attempts, fmt.Errorf("post review fallback: %w", err)
-			}
-			observation.Outcome = "approved"
-			r.markStatus(ctx, j, "completed")
-			return attempts, nil
-		}
+	observation.ReviewID, err = r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
+	if err != nil && j.IsBot() && state == "APPROVE" {
+		outcome = "commented"
+		observation.ReviewID, err = r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, "<!-- elyoraa-verdict -->\n"+summary, fileComments, j.HeadSHA, "COMMENT")
+	}
+	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not post review comments.")
 		r.markFailed(ctx, j, "post review")
 		return attempts, fmt.Errorf("post review: %w", err)
@@ -502,10 +520,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		_ = r.gh.DeleteComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
 	}
 
-	observation.Outcome = "approved"
-	if len(review.Comments) > 0 {
-		observation.Outcome = "changes_requested"
-	}
+	observation.Outcome = outcome
 	r.markStatus(ctx, j, "completed")
 	return attempts, nil
 }
@@ -664,9 +679,8 @@ func (r *ReviewUsecase) renderIssuePrompt(j *domain.Review, thread []Conversatio
 		"Body":           j.Body,
 		"TriggerComment": j.TriggerComment,
 		"BotHandle":      r.cfg.BotHandle,
-		"RepoAvailable":  j.RepoAvailable,
-		"SyncCmd":        r.syncCmd(),
-		"Thread":         thread,
+		"RepoAvailable":  j.RepoAvailable, "Thread": thread,
+		"SyncCmd": r.syncCmd(),
 	}
 
 	var buf bytes.Buffer
@@ -734,9 +748,7 @@ func modelDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 // processOversize handles a PR that exceeds the review-time budget. Instead
 // of a full review it runs a single Crush pass that analyzes the diff and
 // proposes how to split the PR into smaller, reviewable pieces — posted as
-// the pending comment. When j.SplitCreate is set (a human accepted a previous
-// proposal) Crush may emit a create_issues block, which is turned into real
-// GitHub issues like processIssue does.
+// a saved proposal. Acceptance runs separately without a model.
 func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, size prSize) (attempts int, err error) {
 	attempts = 1
 	slog.Info("oversize PR: skipping full review for split proposal",
@@ -745,11 +757,13 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		"est_minutes", size.EstMinutes, "budget_minutes", jobBudget(r.cfg, *j),
 		"truncated", size.Truncated, "create_mode", j.SplitCreate)
 
-	// PR conversation — in create mode the bot's earlier proposal and the
-	// human's acceptance live here.
-	thread := r.fetchConversation(ctx, j)
-
-	prompt, err := r.renderSplitPrompt(j, prInfo, size, j.SplitCreate, thread)
+	store := r.q.Journal()
+	key := proposalKey(j)
+	previous, err := store.Proposal(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	prompt, err := r.renderSplitPrompt(j, prInfo, size)
 	if err != nil {
 		r.updatePending(ctx, j, "Review failed: could not render prompt.")
 		r.markFailed(ctx, *j, "render split prompt")
@@ -759,10 +773,8 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	modelCtx, stopModel := modelDeadline(ctx)
 	defer stopModel()
 	out, attempts, _, err := r.runCrush(modelCtx, j, worktree, prompt, func(out string) error {
-		if !j.SplitCreate {
-			_, out = parseIssueActions(out)
-		}
-		return validateSplitOutput(out)
+		_, err := parseProposal(out)
+		return err
 	})
 	if err != nil {
 		if ctx.Err() == context.Canceled {
@@ -770,9 +782,7 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 			return attempts, queue.ErrJobCancelled
 		}
 		message := r.crushFailureStatus(j, "Split analysis", err, attempts)
-		if !j.SplitCreate {
-			message += r.stackHint(ctx, worktree, j, prInfo)
-		}
+		message += r.stackHint(ctx, worktree, j, prInfo)
 		if writeErr := r.publishResult(ctx, *j, message); writeErr != nil {
 			r.markFailed(ctx, *j, "post split failure")
 			return attempts, fmt.Errorf("post split failure: %w", writeErr)
@@ -781,23 +791,20 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		return attempts, fmt.Errorf("run crush split: %w", err)
 	}
 
-	response := strings.TrimSpace(out)
-	actions, response := parseIssueActions(response)
-	if response == "" {
-		response = "No output from analysis."
+	p, err := parseProposal(out)
+	if err != nil {
+		return attempts, err
 	}
-
-	if !j.SplitCreate {
-		response = r.formatSplitProposal(j, prInfo, size, response+r.stackHint(ctx, worktree, j, prInfo))
-	}
+	p.Head, p.Base, p.Status = j.HeadSHA, j.BaseSHA, "open"
+	p.ID = fingerprint(key, j.HeadSHA, j.BaseSHA, j.DeliveryID, renderProposal(p))
+	response := r.formatSplitProposal(j, prInfo, size, renderProposal(p)+r.stackHint(ctx, worktree, j, prInfo))
 	if err := r.verifyTarget(ctx, j, prInfo); err != nil {
 		return attempts, err
 	}
-	var createErr error
-	if j.SplitCreate && ctx.Err() == nil {
-		var note string
-		note, createErr = r.createIssues(ctx, j, actions.CreateIssues)
-		response += note
+	staged := p
+	staged.Status = "publishing"
+	if err := store.ReplaceProposal(ctx, key, previous, staged); err != nil {
+		return attempts, err
 	}
 	if err := r.publishResult(ctx, *j, response); err != nil {
 		if errors.Is(err, queue.ErrJobCancelled) {
@@ -806,9 +813,8 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		r.markFailed(ctx, *j, "post split result")
 		return attempts, fmt.Errorf("post split result: %w", err)
 	}
-	if createErr != nil {
-		r.markFailed(ctx, *j, "create issues")
-		return attempts, createErr
+	if err := store.ReplaceProposal(ctx, key, staged, p); err != nil {
+		return attempts, err
 	}
 	r.markStatus(ctx, *j, "split_suggested")
 	return attempts, nil
@@ -822,9 +828,9 @@ func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo,
 	reason := "Here is a proposed split for this PR."
 	guidance := fmt.Sprintf("A collaborator can reply `@%s /accept` to create the proposed issues.", r.cfg.BotHandle)
 	switch {
-	case size.Truncated && limit > 0 && pr.ChangedFiles > limit:
-		reason = fmt.Sprintf("Full review skipped because this PR changes %d files and the configured limit is %d. Binary assets count toward this limit.", pr.ChangedFiles, limit)
-		guidance += fmt.Sprintf(" For a full review, split the PR or raise MAX_CHANGED_FILES to at least %d, then request `@%s /review`.", pr.ChangedFiles, r.cfg.BotHandle)
+	case size.Truncated && limit > 0 && pr.ReviewableFiles > limit:
+		reason = fmt.Sprintf("Full review skipped because this PR changes %d files and the configured limit is %d. Generated and ignored paths are excluded.", pr.ReviewableFiles, limit)
+		guidance += fmt.Sprintf(" For a full review, split the PR or raise MAX_CHANGED_FILES to at least %d, then request `@%s /review`.", pr.ReviewableFiles, r.cfg.BotHandle)
 	case size.Truncated:
 		reason = "Full review skipped because the changed-file list was incomplete."
 		guidance += " A full review requires the complete file list."
@@ -837,12 +843,13 @@ func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo,
 	return reason + "\n\n" + proposal + "\n\n> " + guidance
 }
 
-func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInfo, size prSize, createMode bool, thread []ConversationEntry) (string, error) {
+func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInfo, size prSize) (string, error) {
 	tmpl, err := template.ParseFiles(filepath.Join(r.cfg.PromptsDir, "split.md"))
 	if err != nil {
 		return "", err
 	}
 
+	patch, _ := reviewPatch(prInfo, r.cfg.MaxPatchBytes)
 	data := map[string]any{
 		"Owner":          j.Owner,
 		"Repo":           j.Repo,
@@ -858,11 +865,10 @@ func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInf
 		"SyncCmd":        r.syncCmd(),
 		"Size":           size,
 		"BudgetMinutes":  jobBudget(r.cfg, *j),
-		"CreateMode":     createMode,
-		"PatchText":      prInfo.PatchText,
-		"PatchTooBig":    prInfo.PatchTooBig,
-		"Files":          prInfo.Files,
-		"Thread":         thread,
+
+		"PatchText":   patch,
+		"PatchTooBig": compactPatch(prInfo),
+		"Files":       prInfo.Files,
 	}
 
 	var buf bytes.Buffer
@@ -915,6 +921,7 @@ func (r *ReviewUsecase) ReconcileStuckJobs(ctx context.Context) {
 			j.JobKey, j.Owner, j.Repo, j.PRNumber = rec.JobKey, rec.Owner, rec.Repo, rec.PRNumber
 		}
 		t.Failed(ctx, j, 0, errors.New("interrupted by restart"))
+		r.gh.UpdateCheck(j, "cancelled", "Interrupted by restart")
 		if j.PendingCommentID != 0 {
 			editCtx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
 			err := r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID,
@@ -955,17 +962,18 @@ func (r *ReviewUsecase) renderPrompt(j *domain.Review, prInfo *github.PRInfo, pr
 	patch, missing := reviewPatch(prInfo, r.cfg.MaxPatchBytes)
 	progress.requirePatches(prInfo, missing)
 	data := map[string]any{
-		"Owner":       j.Owner,
-		"Repo":        j.Repo,
-		"PRNumber":    j.PRNumber,
-		"Title":       j.Title,
-		"Body":        j.Body,
-		"HeadSHA":     j.HeadSHA,
-		"BaseSHA":     j.BaseSHA,
-		"RepoKey":     fmt.Sprintf("%s/%s", j.Owner, j.Repo),
+		"Owner":      j.Owner,
+		"Repo":       j.Repo,
+		"PRNumber":   j.PRNumber,
+		"Title":      j.Title,
+		"Body":       j.Body,
+		"HeadSHA":    j.HeadSHA,
+		"BaseSHA":    j.BaseSHA,
+		"RepoKey":    fmt.Sprintf("%s/%s", j.Owner, j.Repo),
+		"Guidelines": progress.guidelines, "Intent": progress.intent,
 		"Missing":     missing,
 		"PatchText":   patch,
-		"PatchTooBig": prInfo.PatchTooBig,
+		"PatchTooBig": compactPatch(prInfo),
 		"Files":       prInfo.Files,
 		"SyncCmd":     r.syncCmd(),
 	}
@@ -1064,7 +1072,7 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 				progress.start(attemptDeadline)
 				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + prompt
 			}
-			out, runErr = r.execCrush(attemptCtx, tmpDir, args, input, attempt)
+			out, runErr = r.execCrush(attemptCtx, tmpDir, args, input, attempt, !j.IsReview() && progress == nil)
 			switch {
 			case runErr != nil:
 				transient, reason = classifyCrushError(runErr, attemptCtx, out)
@@ -1083,6 +1091,7 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 			a.Tries = attempt
 			a.ModelMS = time.Since(attemptStart).Milliseconds()
 			a.ModelTriesMS = append(a.ModelTriesMS, a.ModelMS)
+			readUsage(tmpDir, attempt, a)
 		}
 
 		if runErr == nil {
@@ -1275,14 +1284,21 @@ func (r *ReviewUsecase) crushPreflight(ctx context.Context, dir string) error {
 
 // execCrush sends the prompt on stdin and parses stdout alone: diagnostics on
 // stderr must never be mistaken for an agent's JSON review or action block.
-func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int) (string, error) {
+func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int, allowMemory bool) (string, error) {
 	cmd := r.crushCommand(ctx, dir, args, attempt)
+	cmd.Env = append(cmd.Env, "CRUSH_EVAL_TELEMETRY="+filepath.Join(dir, fmt.Sprintf("usage-%d.json", attempt)))
+	if key := os.Getenv("MEM0_API_KEY"); allowMemory && key != "" {
+		cmd.Env = append(cmd.Env, "MEM0_API_KEY="+key)
+	}
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if err != nil {
-		return stderr.String() + "\n" + stdout.String(), err
+		if stderr.Len() > 0 {
+			return stderr.String(), err
+		}
+		return stdout.String(), err
 	}
 	return stdout.String(), nil
 }
@@ -1293,7 +1309,15 @@ func (r *ReviewUsecase) crushCommand(ctx context.Context, dir string, args []str
 	cmd.WaitDelay = 30 * time.Second
 	// The model provider may need environment credentials. Repository tools run
 	// in Go and never expose this environment or the trusted Crush configuration.
-	cmd.Env = append(os.Environ(),
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "ADMIN_TOKEN", "DATABASE_URL", "TEST_DATABASE_URL", "GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "MEM0_API_KEY", "ELYORAA_TOKEN_DIR", "ENV_FILE", "GIT_ASKPASS", "GIT_ASKPASS_PATH":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
+	cmd.Env = append(cmd.Env,
 		"CRUSH_GLOBAL_CONFIG="+r.cfg.CrushConfigDir,
 		"CRUSH_GLOBAL_DATA="+r.cfg.CrushDataDir,
 		"CRUSH_DATA_DIR="+filepath.Join(dir, fmt.Sprintf("attempt-%d", attempt)),
@@ -1387,9 +1411,6 @@ var crushDeterministicPatterns = []string{
 	"bad credentials",
 	"access denied",
 	"permission denied",
-	"401",
-	"403",
-	"no such file or directory",
 }
 
 // Error substrings that mark a crush failure as transient (retriable).
@@ -1420,6 +1441,8 @@ var crushTransientPatterns = []string{
 	"dial tcp",
 }
 
+var authStatus = regexp.MustCompile(`(?i)\b(?:http(?:/[0-9.]+)?|status(?: code)?)[:= ]+40[13]\b|\b403 forbidden\b`)
+
 // deterministicCrushReason reports whether err/text marks a deterministic
 // (non-retriable) crush failure, returning a short reason when it does.
 func deterministicCrushReason(err error, text string) (string, bool) {
@@ -1428,6 +1451,9 @@ func deterministicCrushReason(err error, text string) (string, bool) {
 	}
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
 		return "binary not found", true
+	}
+	if authStatus.MatchString(text) {
+		return "authentication status", true
 	}
 	lower := strings.ToLower(text)
 	for _, p := range crushDeterministicPatterns {
@@ -1555,15 +1581,6 @@ func validateReviewOutput(out string) error {
 	}
 	if len(review.Comments) == 0 && (len(review.FilesReviewed) == 0 || (!review.Partial && len(review.PassesCompleted) == 0)) {
 		return errors.New("review approved without audit fields (passes_completed/files_reviewed empty)")
-	}
-	return nil
-}
-
-// validateSplitOutput rejects Crush runs that produced no usable text — an
-// empty proposal comment on a PR is a transient failure, not an answer.
-func validateSplitOutput(out string) error {
-	if strings.TrimSpace(out) == "" {
-		return errors.New("empty split output")
 	}
 	return nil
 }

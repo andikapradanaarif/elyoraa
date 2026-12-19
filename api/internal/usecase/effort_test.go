@@ -67,16 +67,24 @@ func TestEarlyEffortGate(t *testing.T) {
 }
 
 func TestEffortCalibration(t *testing.T) {
-	records := make([]queue.JobRecord, calibrationMinJobs)
-	for i := range records {
-		records[i] = queue.JobRecord{Job: domain.Review{SizeRate: 100, SizeLines: 1800, ReviewEffort: 600}, RefinedLines: 1800, AttemptSeconds: 300, Status: queue.JobStatusCompleted, Type: "review"}
+	store := queue.NewJournal(nil)
+	for _, sample := range []struct {
+		repo, model string
+		rate        int
+	}{{"a", "fast", 120}, {"b", "slow", 45}, {"b", "fast", 200}} {
+		for range calibrationMinJobs {
+			if err := store.Record(t.Context(), queue.ReviewAttempt{Repo: sample.repo, Model: sample.model, Outcome: "commented", Effort: sample.rate, ModelMS: 60000}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	if got := calibratedLinesPerMinute(records, 100, "", ""); got != 120 {
-		t.Fatal(got)
-	}
-	records[0].Job.ReviewEffort = 0
-	if got := calibratedLinesPerMinute(records, 100, "", ""); got != 100 {
-		t.Fatal(got)
+	for _, tc := range []struct {
+		repo, model string
+		want        int
+	}{{"a", "fast", 120}, {"a", "slow", 45}, {"a", "new", 100}, {"b", "fast", 200}} {
+		if got := calibrationRate(t.Context(), store, tc.repo, tc.model, 100); got != tc.want {
+			t.Fatalf("%v: %d", tc, got)
+		}
 	}
 }
 

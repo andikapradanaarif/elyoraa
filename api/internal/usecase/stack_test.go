@@ -114,10 +114,11 @@ func TestTruncatedStackReview(t *testing.T) {
 
 func TestOnlyPublishedProposalCanBeAccepted(t *testing.T) {
 	tracker := queue.NewMemoryJobTracker(10)
+	store := queue.NewJournal(nil)
 	j := domain.Review{JobKey: "k", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "head", BaseSHA: "base", Type: "split"}
 	check := func(want bool) {
 		t.Helper()
-		if got := splitProposalOutstanding(tracker, t.Context(), &j); got != want {
+		if got := bindProposal(store, t.Context(), &j); got != want {
 			t.Fatalf("outstanding %t, want %t", got, want)
 		}
 	}
@@ -128,6 +129,12 @@ func TestOnlyPublishedProposalCanBeAccepted(t *testing.T) {
 	tracker.Failed(t.Context(), j, 1, fmt.Errorf("publish"))
 	check(false)
 	tracker.Completed(t.Context(), j, 1)
+	check(false)
+	if err := store.ReplaceProposal(t.Context(), proposalKey(&j), queue.Proposal{}, queue.Proposal{Head: j.HeadSHA, Base: j.BaseSHA, ID: "id", Status: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	j.Type = "review"
+	tracker.Enqueued(t.Context(), j)
 	check(true)
 	j.HeadSHA = "other"
 	check(false)

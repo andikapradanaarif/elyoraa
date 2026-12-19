@@ -154,6 +154,11 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
+		if r.progress != nil {
+			r.progress.mu.Lock()
+			r.progress.totalCalls++
+			r.progress.mu.Unlock()
+		}
 		var out string
 		err := json.Unmarshal(call.Params, &params)
 		if err == nil {
@@ -186,7 +191,7 @@ func (r *crushRepo) crushRepoTools() []any {
 		{"read_file", "Read a repository-relative file (up to 128 KiB). Optional offset is a byte offset.", map[string]any{"path": map[string]string{"type": "string"}, "offset": map[string]string{"type": "integer"}}},
 		{"list_files", "List repository files. Optional path filters by prefix.", map[string]any{"path": map[string]string{"type": "string"}}},
 		{"search", "Search repository text using a Go regular expression. Optional path filters by prefix.", map[string]any{"pattern": map[string]string{"type": "string"}, "path": map[string]string{"type": "string"}}},
-		{"git", "Read Git history with argv, no shell. Commands: diff, show, log, status, ls-files, ls-tree, rev-parse, merge-base, blame. Mutations, remote commands, external diff/textconv, and arbitrary flags are prohibited.", map[string]any{"args": map[string]any{"type": "array", "items": map[string]string{"type": "string"}}}},
+		{"git", "Read Git history with argv, no shell. Use diff BASE...HEAD -- file or diff --stat BASE...HEAD with full commit IDs, show SHA:path, log without patches, status, ls-files, ls-tree, rev-parse or merge-base. Mutations, remote commands, external diff/textconv, and arbitrary flags are prohibited.", map[string]any{"args": map[string]any{"type": "array", "items": map[string]string{"type": "string"}}}},
 		{"sync", "Refresh this repository's refs using server-held credentials.", map[string]any{}},
 	}
 	var tools []any
@@ -219,6 +224,7 @@ func (r *crushRepo) crushRepoTools() []any {
 				"properties": map[string]any{
 					"files_reviewed": map[string]any{"type": "array", "items": map[string]string{"type": "string"}},
 					"comments":       map[string]any{"type": "array", "items": comment},
+					"retract":        map[string]any{"type": "object", "required": []string{"path", "line", "body", "rationale"}, "properties": map[string]any{"path": map[string]string{"type": "string"}, "line": map[string]string{"type": "integer"}, "body": map[string]string{"type": "string"}, "rationale": map[string]string{"type": "string"}}},
 				},
 			},
 		})
@@ -301,7 +307,7 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 		if r.progress != nil {
 			return r.reviewGit(ctx, p.Args, p.Offset)
 		}
-		return r.git(ctx, p.Args)
+		return r.modelGit(ctx, p.Args)
 	case "list_files", "search":
 		if crushSensitivePath(p.Path) {
 			return "", errors.New("path is not allowed")
@@ -407,22 +413,31 @@ func (r *crushRepo) runReadOnlyGit(ctx context.Context, args []string) (string, 
 	if args[0] == "diff" || args[0] == "show" || args[0] == "log" {
 		prefix = append(prefix, "--no-ext-diff", "--no-textconv")
 	}
+	if args[0] == "diff" {
+		prefix = append(prefix, "--no-renames")
+	}
 	cmd := exec.CommandContext(ctx, "git", append(prefix, args[1:]...)...)
 	cmd.Dir = r.root
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1"}
 	cmd.WaitDelay = time.Second
 	// Bound memory while still draining stdout/stderr so Git cannot block.
-	out := &crushOutput{}
+	out := &crushOutput{limit: 128 << 10}
+	if r.progress != nil && args[0] == "diff" && len(args) == 4 {
+		out.limit = (1 << 20) + 1
+	}
 	cmd.Stdout, cmd.Stderr = out, out
 	err := cmd.Run()
 	return out.String(), err
 }
 
-type crushOutput struct{ strings.Builder }
+type crushOutput struct {
+	strings.Builder
+	limit int
+}
 
 func (w *crushOutput) Write(p []byte) (int, error) {
 	n := len(p)
-	if left := (128 << 10) - w.Len(); left > 0 {
+	if left := w.limit - w.Len(); left > 0 {
 		if len(p) > left {
 			p = p[:left]
 		}

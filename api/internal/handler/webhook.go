@@ -124,6 +124,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Health runs startup checks and reports readiness.
 func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 	results := startup.Check(h.cfg)
+	for i := range results {
+		results[i].Message = ""
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if startup.HasFailures(results) {
 		w.WriteHeader(http.StatusServiceUnavailable)

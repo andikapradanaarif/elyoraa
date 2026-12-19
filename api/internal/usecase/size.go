@@ -2,11 +2,11 @@ package usecase
 
 import (
 	"path"
-	"sort"
+
 	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
-	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
+
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
@@ -135,109 +135,45 @@ const (
 	calibrationMaxRate = 400
 )
 
-// calibratedLinesPerMinute derives the lines-per-minute rate from observed
-// durations of recently completed review jobs, so PR_REVIEW_BUDGET_MINUTES
-// tracks real execution time on this deployment rather than a guessed
-// constant. Job records are most-recently-updated first.
-//
-// The rate is calibrated per repository first — codegen-heavy repos skew a
-// shared median — falling back to the global pool, then to the configured
-// fallback, when there aren't enough samples.
-func calibratedLinesPerMinute(records []queue.JobRecord, fallback int, owner, repo string) int {
-	if r, ok := medianRate(records, func(rec *queue.JobRecord) bool {
-		return rec.Owner == owner && rec.Repo == repo
-	}); ok {
-		return r
-	}
-	if r, ok := medianRate(records, nil); ok {
-		return r
-	}
-	if fallback <= 0 {
-		fallback = 100
-	}
-	return fallback
-}
-
-// medianRate samples the lines-per-minute of completed review jobs matching
-// filter (nil = all). It prefers AttemptSeconds — the final successful
-// attempt's duration — over pickup→finish wall time, which includes retry
-// backoff and queue-adjacent GitHub calls.
-func medianRate(records []queue.JobRecord, filter func(*queue.JobRecord) bool) (int, bool) {
-	rates := make([]int, 0, calibrationWindow)
-	for i := range records {
-		rec := &records[i]
-		if len(rates) >= calibrationWindow {
-			break
-		}
-		if filter != nil && !filter(rec) {
-			continue
-		}
-		// Only completed full reviews calibrate the rate: split/issue/gate
-		// jobs have a different cost profile and failed runs skew it.
-		lines := rec.Job.SizeLines
-		if rec.RefinedLines > 0 {
-			lines = rec.RefinedLines
-		}
-		// New jobs calibrate like for like. All-generated changes carry
-		// zero effort and cannot supply a meaningful throughput sample.
-		if rec.Job.SizeRate > 0 {
-			lines = rec.Job.ReviewEffort
-		}
-		seconds := rec.DurationSeconds
-		if rec.AttemptSeconds > 0 {
-			seconds = rec.AttemptSeconds
-		}
-		if rec.Status != queue.JobStatusCompleted ||
-			(rec.Type != "" && rec.Type != "review") ||
-			seconds <= 0 || lines <= 0 {
-			continue
-		}
-		if rate := int(float64(lines) / (float64(seconds) / 60)); rate > 0 {
-			rates = append(rates, rate)
-		}
-	}
-	if len(rates) < calibrationMinJobs {
-		return 0, false
-	}
-	sort.Ints(rates)
-	med := rates[len(rates)/2]
-	return min(max(med, calibrationMinRate), calibrationMaxRate), true
-}
-
 // gitattrMatcher parses a repo's .gitattributes for linguist-generated /
 // linguist-vendored marks — GitHub's own classification signal. It catches
 // generated code the path heuristics miss (e.g. contract/openapi.yaml).
 // Returns nil when no marks exist.
 func gitattrMatcher(data []byte) func(string) bool {
-	var patterns []string
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
+	type rule struct {
+		pattern           string
+		vendored, enabled bool
+	}
+	var rules []rule
+	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") || strings.HasPrefix(fields[0], "!") {
 			continue
 		}
 		for _, attr := range fields[1:] {
-			name := strings.TrimPrefix(attr, "-")
-			name = strings.SplitN(name, "=", 2)[0]
-			if name == "linguist-generated" || name == "linguist-vendored" {
-				patterns = append(patterns, strings.TrimPrefix(fields[0], "/"))
-				break
+			name, _, _ := strings.Cut(strings.TrimLeft(attr, "-!"), "=")
+			if name != "linguist-generated" && name != "linguist-vendored" {
+				continue
 			}
+			rules = append(rules, rule{fields[0], name == "linguist-vendored", attr == name || attr == name+"=true"})
 		}
 	}
-	if len(patterns) == 0 {
+	if len(rules) == 0 {
 		return nil
 	}
 	return func(p string) bool {
-		for _, pat := range patterns {
-			if gitattrMatch(pat, p) {
-				return true
+		var generated, vendored bool
+		for _, r := range rules {
+			if !gitattrMatch(r.pattern, p) {
+				continue
+			}
+			if r.vendored {
+				vendored = r.enabled
+			} else {
+				generated = r.enabled
 			}
 		}
-		return false
+		return generated || vendored
 	}
 }
 
@@ -249,7 +185,7 @@ func gitattrMatch(pattern, p string) bool {
 		ok, _ := path.Match(pattern, path.Base(p))
 		return ok
 	}
-	return matchSegments(strings.Split(pattern, "/"), strings.Split(p, "/"))
+	return matchSegments(strings.Split(strings.TrimPrefix(pattern, "/"), "/"), strings.Split(p, "/"))
 }
 
 func matchSegments(pat, segs []string) bool {
@@ -274,38 +210,24 @@ func matchSegments(pat, segs []string) bool {
 	return matchSegments(pat[1:], segs[1:])
 }
 
-// generatedPathMarkers are path fragments that mark files as generated or
-// vendored. Their line counts are excluded from the review-time estimate.
-var generatedPathMarkers = []string{
-	"vendor/",
-	"node_modules/",
-	"dist/",
-	"third_party/",
-	"generated/",
-	"__generated__/",
-	".lock", // every *.lock* lockfile: bun.lock, yarn.lock, uv.lock, Chart.lock…
-	"package-lock.json",
-	"npm-shrinkwrap.json",
-	"pnpm-lock.yaml",
-	"package.resolved", // SwiftPM
-	"go.sum",
-	"go.work.sum",
-	".pb.",  // protobuf output: .pb.go, .pb.cc, .pb.h…
-	".gen.", // *.gen.* codegen convention: routeTree.gen.ts, foo.gen.go…
-	"_generated.",
-	".min.js",
-	".min.css",
-	".snap",
-}
-
-func isGeneratedPath(path string) bool {
-	p := strings.ToLower(path)
-	for _, m := range generatedPathMarkers {
-		if strings.Contains(p, m) {
+func isGeneratedPath(p string) bool {
+	dir, name := path.Split(strings.ToLower(p))
+	for part := range strings.SplitSeq(dir, "/") {
+		switch part {
+		case "vendor", "node_modules", "dist", "third_party", "generated", "__generated__":
 			return true
 		}
 	}
-	return false
+	switch name {
+	case "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "package.resolved", "go.sum", "go.work.sum", "bun.lockb", ".terraform.lock.hcl":
+		return true
+	}
+	for _, suffix := range []string{".lock", ".min.js", ".min.css", ".snap"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return strings.Contains(name, ".pb.") || strings.Contains(name, ".gen.") || strings.Contains(name, "_generated.")
 }
 
 // oversizeAction is what to do with a PR that exceeds the review-time
@@ -372,4 +294,18 @@ func classifyOversize(triggerComment string) oversizeAction {
 		}
 	}
 	return oversizePropose
+}
+
+func manifestLimit(limit int) int { return max(300, limit) }
+
+// An incomplete raw manifest is always unsafe. Only a complete one can
+// establish how many files actually need review.
+func applyFileLimit(pr *github.PRInfo, s *prSize, limit int) {
+	if !pr.FilesTruncated {
+		pr.ReviewableFiles = s.Files - s.GeneratedFiles
+		if limit > 0 && pr.ReviewableFiles > limit {
+			pr.FilesTruncated = true
+			s.Truncated = true
+		}
+	}
 }

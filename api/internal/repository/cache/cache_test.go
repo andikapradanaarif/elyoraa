@@ -388,3 +388,62 @@ func TestSweep_RemovesStaleTmpClone(t *testing.T) {
 		t.Fatal("stale tmp-clone dir not removed")
 	}
 }
+
+func TestSweepAndEvictionProtectSingleWorktree(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	bare := c.barePath("o", "r")
+	if c.hasActiveWorktrees(bare) {
+		t.Fatal("bare repo reported active")
+	}
+	wt, done, err := c.AddWorktree(t.Context(), "o", "r", 5, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if !c.hasActiveWorktrees(bare) {
+		t.Fatal("single worktree was evictable")
+	}
+	nested := filepath.Join(wt, "wt-child", "sample.tmp-clone")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(filepath.Dir(wt), "wt-stale")
+	if err := os.Mkdir(orphan, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Sweep(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nested); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("orphan survived")
+	}
+	done()
+	if c.hasActiveWorktrees(bare) {
+		t.Fatal("stale registration after cleanup")
+	}
+}
+
+func TestConfiguredRegistry(t *testing.T) {
+	seed, _, _ := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	if c.ConfigureRegistry("o/..") == nil {
+		t.Fatal("invalid registration")
+	}
+	if err := c.ConfigureRegistry("o/r"); err != nil {
+		t.Fatal(err)
+	}
+	if c.Registered("o", "other") || !c.Registered("o", "r") {
+		t.Fatal("registration mismatch")
+	}
+	if err := c.Fetch(t.Context(), "o", "r", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if !c.IsCloned("o", "r") {
+		t.Fatal("clone not installed")
+	}
+}

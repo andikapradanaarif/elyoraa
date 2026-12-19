@@ -24,6 +24,9 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 	if !mayCreateIssues(j.TriggerAssociation) {
 		return "\n\n_Issue creation skipped — only repository collaborators can create issues._", nil
 	}
+	if j.IsIssue() && !j.PriorBotReply {
+		return "\n\n_Issue creation skipped. Please review the proposed breakdown and confirm in a follow-up mention._", nil
+	}
 	if r.q == nil || j.DeliveryID == "" {
 		return "\n\nIssue creation paused because the operation could not be recorded.", errors.New("missing issue operation storage or delivery")
 	}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
@@ -21,8 +22,9 @@ import (
 
 // Client wraps GitHub App auth and common PR operations.
 type Client struct {
-	apps    *ghinst.AppsTransport
-	baseURL string
+	installations sync.Map // installation ID -> *ghinst.Transport
+	apps          *ghinst.AppsTransport
+	baseURL       string
 }
 
 // PRInfo holds pull request metadata and patch data.
@@ -44,17 +46,20 @@ type PRInfo struct {
 	PatchTooBig bool
 	// FilesTruncated is true when the changed-file list hit the maxFiles cap,
 	// so the real PR size is larger than what Files describes.
-	FilesTruncated bool
-	ChangedFiles   int
+	ReviewableFiles int
+	FilesTruncated  bool
+	ChangedFiles    int
 }
 
 // FileInfo holds per-file diff data.
 type FileInfo struct {
-	Path      string
-	Patch     string
-	Status    string
-	Additions int
-	Deletions int
+	MetadataOnly bool
+	PreviousPath string
+	Path         string
+	Patch        string
+	Status       string
+	Additions    int
+	Deletions    int
 }
 
 // NewClient creates a GitHub App client from a private key file.
@@ -80,7 +85,13 @@ func NewEnterpriseClient(appID int64, privateKeyPath, baseURL string) (*Client, 
 }
 
 func (c *Client) installationTransport(installationID int64) *ghinst.Transport {
-	return ghinst.NewFromAppsTransport(c.apps, installationID)
+	if tr, ok := c.installations.Load(installationID); ok {
+		return tr.(*ghinst.Transport)
+	}
+	// Token refresh writes BaseURL and Client on the wrapped app transport.
+	apps := *c.apps
+	tr, _ := c.installations.LoadOrStore(installationID, ghinst.NewFromAppsTransport(&apps, installationID))
+	return tr.(*ghinst.Transport)
 }
 
 func (c *Client) installationClient(ctx context.Context, installationID int64) *go_github.Client {
@@ -196,11 +207,12 @@ func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo st
 	var patchBuilder strings.Builder
 	for _, f := range files {
 		fi := &FileInfo{
-			Path:      f.GetFilename(),
-			Patch:     f.GetPatch(),
-			Status:    f.GetStatus(),
-			Additions: f.GetAdditions(),
-			Deletions: f.GetDeletions(),
+			Path:         f.GetFilename(),
+			PreviousPath: f.GetPreviousFilename(),
+			Patch:        f.GetPatch(),
+			Status:       f.GetStatus(),
+			Additions:    f.GetAdditions(),
+			Deletions:    f.GetDeletions(),
 		}
 		info.Files = append(info.Files, fi)
 
@@ -226,7 +238,7 @@ func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo st
 
 // PostReview posts a summary review with inline positional comments.
 // state is one of "APPROVE", "REQUEST_CHANGES", or "COMMENT".
-func (c *Client) PostReview(ctx context.Context, installationID int64, owner, repo string, number int, summary string, comments []FileComment, headSHA, state string) error {
+func (c *Client) PostReview(ctx context.Context, installationID int64, owner, repo string, number int, summary string, comments []FileComment, headSHA, state string) (int64, error) {
 	client := c.installationClient(ctx, installationID)
 
 	draftComments := make([]*go_github.DraftReviewComment, 0, len(comments))
@@ -242,16 +254,16 @@ func (c *Client) PostReview(ctx context.Context, installationID int64, owner, re
 		})
 	}
 
-	_, _, err := client.PullRequests.CreateReview(ctx, owner, repo, number, &go_github.PullRequestReviewRequest{
+	posted, _, err := client.PullRequests.CreateReview(ctx, owner, repo, number, &go_github.PullRequestReviewRequest{
 		Body:     go_github.Ptr(redactSecrets(summary)),
 		Event:    go_github.Ptr(state),
 		Comments: draftComments,
 		CommitID: go_github.Ptr(headSHA),
 	})
 	if err != nil {
-		return fmt.Errorf("create review: %w", err)
+		return 0, fmt.Errorf("create review: %w", err)
 	}
-	return nil
+	return posted.GetID(), nil
 }
 
 // FileComment is a comment mapped to a diff line.
@@ -263,16 +275,18 @@ type FileComment struct {
 
 // IssueComment is a single comment on an issue (or PR conversation).
 type IssueComment struct {
-	ID        int64
-	Author    string
-	Body      string
-	CreatedAt time.Time
-	IsBot     bool
+	Association string
+	ID          int64
+	Author      string
+	Body        string
+	CreatedAt   time.Time
+	IsBot       bool
 }
 
 // ReviewSummary is a submitted PR review (approval, changes-requested, or
 // plain comment) — the review-level body, not its inline comments.
 type ReviewSummary struct {
+	Association string
 	ID          int64
 	Author      string
 	IsBot       bool
@@ -295,8 +309,8 @@ func (c *Client) ListReviewSummaries(ctx context.Context, installationID int64, 
 		for _, rv := range reviews {
 			author := rv.GetUser().GetLogin()
 			out = append(out, ReviewSummary{
-				ID:          rv.GetID(),
-				Author:      author,
+				ID:     rv.GetID(),
+				Author: author, Association: rv.GetAuthorAssociation(),
 				IsBot:       strings.HasSuffix(strings.ToLower(author), "[bot]"),
 				State:       rv.GetState(),
 				Body:        rv.GetBody(),
@@ -312,14 +326,15 @@ func (c *Client) ListReviewSummaries(ctx context.Context, installationID int64, 
 
 // PullReviewComment is an inline comment left on a PR diff.
 type PullReviewComment struct {
-	ID        int64
-	Author    string
-	IsBot     bool
-	Path      string
-	Line      int
-	Body      string
-	InReplyTo int64 // parent comment ID when this is a reply in a thread
-	CreatedAt time.Time
+	Association string
+	ID          int64
+	Author      string
+	IsBot       bool
+	Path        string
+	Line        int
+	Body        string
+	InReplyTo   int64 // parent comment ID when this is a reply in a thread
+	CreatedAt   time.Time
 }
 
 // ListPullReviewComments returns inline PR review comments, oldest first,
@@ -345,8 +360,8 @@ func (c *Client) ListPullReviewComments(ctx context.Context, installationID int6
 				line = cm.GetOriginalLine()
 			}
 			out = append(out, PullReviewComment{
-				ID:        cm.GetID(),
-				Author:    author,
+				ID:     cm.GetID(),
+				Author: author, Association: cm.GetAuthorAssociation(),
 				IsBot:     strings.HasSuffix(strings.ToLower(author), "[bot]"),
 				Path:      cm.GetPath(),
 				Line:      line,
@@ -387,8 +402,8 @@ func (c *Client) ListIssueComments(ctx context.Context, installationID int64, ow
 			totalBytes += len(body)
 			author := cm.GetUser().GetLogin()
 			out = append(out, IssueComment{
-				ID:        cm.GetID(),
-				Author:    author,
+				ID:     cm.GetID(),
+				Author: author, Association: cm.GetAuthorAssociation(),
 				Body:      body,
 				CreatedAt: cm.GetCreatedAt().Time,
 				IsBot:     strings.HasSuffix(strings.ToLower(author), "[bot]"),
@@ -597,7 +612,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			return nil, fmt.Errorf("list reviews: %w", err)
 		}
 		for _, v := range rv {
-			if isOurBot(v.GetUser().GetLogin()) && (v.GetState() == "CHANGES_REQUESTED" || v.GetState() == "APPROVED") {
+			if isOurBot(v.GetUser().GetLogin()) && (v.GetState() == "CHANGES_REQUESTED" || v.GetState() == "APPROVED" || v.GetState() == "COMMENTED" && strings.Contains(v.GetBody(), "<!-- elyoraa-verdict -->")) {
 				reviews = append(reviews, v)
 			}
 		}
@@ -676,8 +691,15 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			comments = append(comments, roots...)
 		}
 	}
+	dismissed := map[int64]bool{}
 	replies := map[int64][]PriorReply{}
 	for _, cm := range comments {
+		if parent := cm.GetInReplyTo(); parent != 0 && strings.EqualFold(strings.TrimSpace(cm.GetBody()), "@"+botHandle+" /dismiss") {
+			switch cm.GetAuthorAssociation() {
+			case "MEMBER", "OWNER", "COLLABORATOR":
+				dismissed[parent] = true
+			}
+		}
 		if parent := cm.GetInReplyTo(); parent != 0 && len(replies[parent]) < 3 {
 			author := cm.GetUser().GetLogin()
 			replies[parent] = append(replies[parent], PriorReply{Author: author, Body: boundedFeedback(cm.GetBody(), 1024), IsBot: strings.HasSuffix(strings.ToLower(author), "[bot]")})
@@ -687,7 +709,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	for _, cm := range comments {
 		id := cm.GetPullRequestReviewID()
 		round, known := ids[id]
-		if cm.GetInReplyTo() != 0 || !known || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
+		if dismissed[cm.GetID()] || cm.GetInReplyTo() != 0 || !known || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
 			continue
 		}
 		seen[cm.GetID()] = true

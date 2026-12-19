@@ -33,9 +33,10 @@ type StoppableBackend interface {
 
 // MemoryBackend is a simple in-memory channel-backed queue.
 type MemoryBackend struct {
-	jobs   chan domain.Review
-	mu     sync.RWMutex
-	closed bool
+	jobs        chan domain.Review
+	interactive chan domain.Review
+	mu          sync.RWMutex
+	closed      bool
 }
 
 // NewMemoryBackend creates a buffered in-memory backend.
@@ -53,8 +54,12 @@ func (m *MemoryBackend) Put(ctx context.Context, j domain.Review) bool {
 	if m.closed {
 		return false
 	}
+	target := m.jobs
+	if j.IsRespond() && m.interactive != nil {
+		target = m.interactive
+	}
 	select {
-	case m.jobs <- j:
+	case target <- j:
 		return true
 	case <-ctx.Done():
 		return false
@@ -78,7 +83,7 @@ func (m *MemoryBackend) Next(ctx context.Context) (domain.Review, bool) {
 func (m *MemoryBackend) MarkDone(ctx context.Context, j domain.Review) {}
 
 func (m *MemoryBackend) Len() int {
-	return len(m.jobs)
+	return len(m.jobs) + len(m.interactive)
 }
 
 // SignalStop releases Next waiters and rejects further work. For the memory
@@ -91,6 +96,19 @@ func (m *MemoryBackend) Close() error {
 	if !m.closed {
 		m.closed = true
 		close(m.jobs)
+		if m.interactive != nil {
+			close(m.interactive)
+		}
 	}
 	return nil
+}
+
+func (m *MemoryBackend) enableLanes() { m.interactive = make(chan domain.Review, cap(m.jobs)) }
+func (m *MemoryBackend) nextRespond(ctx context.Context) (domain.Review, bool) {
+	select {
+	case <-ctx.Done():
+		return domain.Review{}, false
+	case j, ok := <-m.interactive:
+		return j, ok
+	}
 }

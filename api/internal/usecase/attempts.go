@@ -2,8 +2,13 @@ package usecase
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -59,9 +64,41 @@ func reviewEvidence(a *queue.ReviewAttempt, out *domain.Output, freshCount int) 
 		key := fingerprint(c.Path, strings.ToLower(strings.Join(strings.Fields(c.RootCause), " ")))
 		if !seen[key] {
 			a.Causes = append(a.Causes, key)
+			a.Severities = append(a.Severities, c.Severity)
 			seen[key] = true
 		}
 	}
+}
+
+func calibrationRate(ctx context.Context, store *queue.Journal, repo, model string, fallback int) int {
+	if model == "" {
+		recent, err := store.Recent(ctx, "", 0, 1)
+		if err == nil && len(recent) > 0 {
+			model = recent[0].ResolvedModel
+		}
+	}
+	local, err := store.ForModel(ctx, repo, model, calibrationWindow*2)
+	if err != nil {
+		return fallback
+	}
+	// Estimate the global fallback from completed work alone. Apply time
+	// pressure only once, using the target repository's observations.
+	eligible := func(a queue.ReviewAttempt) bool {
+		return !a.Truncated && a.Effort > 0 && a.ModelMS > 0 && (a.Outcome == "approved" || a.Outcome == "commented" || a.Outcome == "changes_requested")
+	}
+	count := 0
+	for _, a := range local {
+		if eligible(a) {
+			count++
+		}
+	}
+	if count < calibrationMinJobs {
+		if global, err := store.ForModel(ctx, "", model, calibrationWindow*2); err == nil {
+			global = slices.DeleteFunc(global, func(a queue.ReviewAttempt) bool { return !eligible(a) })
+			fallback = historyRate(global, fallback)
+		}
+	}
+	return historyRate(local, fallback)
 }
 
 // A timeout censors duration. Never treat the full diff as completed work.
@@ -78,7 +115,7 @@ func historyRate(history []queue.ReviewAttempt, baseline int) int {
 			continue
 		}
 		switch a.Outcome {
-		case "approved", "changes_requested":
+		case "approved", "commented", "changes_requested":
 			rates = append(rates, int(int64(a.Effort)*60000/a.ModelMS))
 		case "timeout":
 			pressure++
@@ -129,10 +166,10 @@ func summarizeAttempts(rows []queue.ReviewAttempt) AttemptReport {
 		case "timeout":
 			report.Timeouts++
 			continue
-		case "partial":
+		case "partial", "checkpoint_conflict", "missing_evidence":
 			report.Partials++
 			continue
-		case "approved", "changes_requested":
+		case "approved", "commented", "changes_requested":
 			report.Verdicts++
 		default:
 			continue
@@ -160,4 +197,36 @@ func summarizeAttempts(rows []queue.ReviewAttempt) AttemptReport {
 func (u *WebhookUsecase) ReviewAttempts(ctx context.Context, repo string, pr int) (AttemptReport, error) {
 	rows, err := u.q.Journal().Recent(ctx, repo, pr, 500)
 	return summarizeAttempts(rows), err
+}
+
+// The pinned Crush binary emits this sidecar outside the repository.
+// Only copy numeric usage and model identity. Never parse model output for billing.
+func readUsage(dir string, attempt int, a *queue.ReviewAttempt) {
+	file, err := os.Open(filepath.Join(dir, fmt.Sprintf("usage-%d.json", attempt)))
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	var doc struct {
+		Model  string
+		Tokens *struct {
+			Input, Output int64
+			CacheRead     int64 `json:"cache_read"`
+		}
+	}
+	if json.NewDecoder(io.LimitReader(file, 4<<20)).Decode(&doc) != nil {
+		return
+	}
+	if doc.Model != "" && len(doc.Model) < 300 {
+		a.ResolvedModel = doc.Model
+		if a.Model == "" {
+			a.Model = doc.Model
+		}
+	}
+	if t := doc.Tokens; t != nil && t.Input >= 0 && t.Output >= 0 && t.CacheRead >= 0 {
+		a.InputTokens += t.Input
+		a.OutputTokens += t.Output
+		a.CachedTokens += t.CacheRead
+		a.UsageReports++
+	}
 }
