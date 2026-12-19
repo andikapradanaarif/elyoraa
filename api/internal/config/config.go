@@ -13,8 +13,11 @@ import (
 
 // Config holds all application configuration loaded from the environment.
 type Config struct {
-	CheckRuns               bool
-	MaxConcurrentResponds   int
+	CheckRuns             bool
+	MentionAckMode        string        // "reaction" (default), "comment", or "disabled"
+	MentionBareCommands   bool          // opt-in strict leading bare-handle commands (default false)
+	CheckProgressInterval time.Duration // minimum interval between in-progress Check Run updates (default 2m; 0 disables)
+	MaxConcurrentResponds int
 	RegisteredRepos         string
 	Port                    string
 	DatabaseURL             string
@@ -112,6 +115,9 @@ func Load() (*Config, error) {
 		TokenDir:              getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
 		WorkspaceBase:         getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
 		CheckRuns:             getBool("GITHUB_CHECK_RUNS", false),
+		MentionAckMode:        strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
+		MentionBareCommands:   getBool("MENTION_BARE_COMMANDS", false),
+		CheckProgressInterval: getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
 		MaxConcurrentResponds: getInt("MAX_CONCURRENT_RESPONDS", 1),
 		RegisteredRepos:       os.Getenv("REGISTERED_REPOS"),
 		MaxConcurrentReviews:  getInt("MAX_CONCURRENT_REVIEWS", 2),
@@ -192,6 +198,14 @@ func Load() (*Config, error) {
 	case "agent", "deterministic":
 	default:
 		return nil, fmt.Errorf("SIZE_GATE_MODE must be 'agent' or 'deterministic', got %q", cfg.SizeGateMode)
+	}
+	switch cfg.MentionAckMode {
+	case "reaction", "comment", "disabled":
+	default:
+		return nil, fmt.Errorf("MENTION_ACK_MODE must be 'reaction', 'comment', or 'disabled', got %q", cfg.MentionAckMode)
+	}
+	if cfg.CheckProgressInterval < 0 {
+		return nil, fmt.Errorf("CHECK_PROGRESS_INTERVAL must be >= 0, got %s", cfg.CheckProgressInterval)
 	}
 
 	appID, err := getInt64("GITHUB_APP_ID")

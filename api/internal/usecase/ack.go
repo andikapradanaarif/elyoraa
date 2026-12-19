@@ -1,0 +1,298 @@
+package usecase
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/metrics"
+	"github.com/andikapradanaarif/elyoraa/internal/service/github"
+)
+
+const ackFallbackBody = "👀 Review request received. I'll post the result here when it's ready."
+
+// acknowledgeMention immediately acknowledges an accepted explicit human
+// mention after durable queue admission. Never requires a model call, never
+// fails the job if GitHub reactions fail, and avoids duplicate comments on
+// webhook redelivery.
+func (u *WebhookUsecase) acknowledgeMention(ctx context.Context, j *domain.Review) {
+	if j == nil || j.TriggerKind == "" || u.cfg.MentionAckMode == "disabled" {
+		return
+	}
+	if u.gh == nil {
+		return
+	}
+	start := time.Now()
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(u.cfg.CommentTimeout, 5*time.Second))
+	defer cancel()
+
+	// Record check ack cleanly if configured.
+	if u.cfg.MentionAckMode == "reaction" {
+		reactionID, err := u.gh.AddReaction(ackCtx, j.InstallationID, j.Owner, j.Repo, j.TriggerKind, j.TriggerID, j.PRNumber, "eyes")
+		if err == nil {
+			j.AckState = "reaction"
+			j.AckReactionID = reactionID
+			j.AckAt = time.Now()
+			if u.metrics != nil {
+				u.metrics.IncMentionAck("reaction")
+				u.metrics.RecordMentionAckDuration(time.Since(start))
+			}
+			return
+		}
+		if u.metrics != nil {
+			method := "reaction"
+			if errors.Is(err, github.ErrReactionUnsupported) {
+				method = "unavailable"
+			}
+			u.metrics.IncMentionAckFailure(method)
+		}
+		slog.Warn("mention reaction failed, falling back to comment ack",
+			"job", j.JobKey, "trigger_kind", j.TriggerKind, "trigger_id", j.TriggerID, "error", err)
+	}
+
+	// Comment fallback (explicit mode=comment or reaction unavailable/failed).
+	// Guarded by delivery-keyed deduper so redeliveries never post twice.
+	dedupKey := fmt.Sprintf("ack:%s/%s#%d:%s", j.Owner, j.Repo, j.PRNumber, j.DeliveryID)
+	if !u.feedback.allow(dedupKey, time.Now()) {
+		return
+	}
+	// If PendingCommentID already holds the queued message, don't post a second one.
+	if j.PendingCommentID != 0 {
+		j.AckState = "comment"
+		j.AckAt = time.Now()
+		if u.metrics != nil {
+			u.metrics.IncMentionAck("comment")
+			u.metrics.RecordMentionAckDuration(time.Since(start))
+		}
+		return
+	}
+	body := ackFallbackBody + "\n\n" + inProgressMarker
+	if j.DeliveryID != "" {
+		body += "\n<!-- elyoraa-ack:" + fingerprint(j.DeliveryID)[:16] + " -->"
+	}
+	replyTo := j.TriggerThreadRootID
+	if j.TriggerKind != "pr_review_comment" {
+		replyTo = 0
+	}
+	id, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, replyTo, body)
+	if err != nil {
+		j.AckState = "unavailable"
+		if u.metrics != nil {
+			u.metrics.IncMentionAck("unavailable")
+			u.metrics.IncMentionAckFailure("comment")
+		}
+		slog.Warn("mention fallback comment failed", "job", j.JobKey, "error", err)
+		return
+	}
+	j.AckState = "comment"
+	j.AckAt = time.Now()
+	if replyTo == 0 {
+		j.PendingCommentID = id
+	}
+	if u.metrics != nil {
+		u.metrics.IncMentionAck("comment")
+		u.metrics.RecordMentionAckDuration(time.Since(start))
+	}
+}
+
+// emitMentionFeedback posts bounded, deduplicated operational feedback for
+// actionable human-triggered outcomes (duplicate, rate limit, daily cap,
+// draft, closed, queue full, unauthorized, infra error). Never invokes an LLM.
+func (u *WebhookUsecase) emitMentionFeedback(ctx context.Context, j domain.Review, outcome, body string) {
+	if u.metrics != nil {
+		u.metrics.IncMentionOutcome(outcome)
+	}
+	if j.TriggerKind == "" || u.gh == nil || body == "" {
+		return
+	}
+	// Never post duplicate feedback for the same PR+outcome inside the window.
+	key := fmt.Sprintf("fb:%s/%s#%d:%s:%s", j.Owner, j.Repo, j.PRNumber, outcome, j.HeadSHA)
+	if !u.feedback.allow(key, time.Now()) {
+		return
+	}
+	fbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(u.cfg.CommentTimeout, 5*time.Second))
+	defer cancel()
+	replyTo := j.TriggerThreadRootID
+	if j.TriggerKind != "pr_review_comment" {
+		replyTo = 0
+	}
+	if _, err := u.gh.PostFeedbackComment(fbCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, replyTo, body+"\n\n"+inProgressMarker); err != nil {
+		slog.Warn("mention feedback comment failed", "repo", j.Owner+"/"+j.Repo, "pr", j.PRNumber, "outcome", outcome, "error", err)
+	}
+}
+
+func duplicateFeedbackBody(headSHA, checkURL string) string {
+	short := headSHA
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	msg := "👀 I'm already reviewing this revision"
+	if short != "" {
+		msg = fmt.Sprintf("👀 I'm already reviewing commit `%s`", short)
+	}
+	msg += ". You don't need to request another review."
+	if checkURL != "" {
+		msg += fmt.Sprintf(" Track progress in the [Check Run](%s).", checkURL)
+	}
+	return msg
+}
+
+func rateLimitFeedbackBody(retryAfter time.Duration) string {
+	if retryAfter > 0 {
+		mins := max(1, int((retryAfter+time.Minute-1)/time.Minute))
+		return fmt.Sprintf("I received your request, but the mention limit has been reached. Please try again in approximately %d minute(s).", mins)
+	}
+	return "I received your request, but the mention limit has been reached. Please try again shortly."
+}
+
+func dailyCapFeedbackBody(now time.Time) string {
+	reset := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	return fmt.Sprintf("This repository has reached its daily review limit. Please try again after %s UTC.", reset.Format("2006-01-02 15:04"))
+}
+
+// clearAckReaction removes only the bot's own 👀 reaction when a job finishes
+// so 👀 consistently denotes active/queued work. Never removes others' reactions
+// and never fails the job.
+func (r *ReviewUsecase) clearAckReaction(j domain.Review) {
+	if j.AckReactionID <= 0 || r.gh == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.gh.RemoveReaction(ctx, j.InstallationID, j.Owner, j.Repo, j.TriggerKind, j.TriggerID, j.PRNumber, j.AckReactionID); err != nil {
+		slog.Warn("failed to remove bot ack reaction", "job", j.JobKey, "error", err)
+	}
+}
+
+// checkController serializes GitHub Check Run updates and guarantees a late
+// progress write can never overwrite a completed/cancelled terminal state.
+type checkController struct {
+	gh       *github.Client
+	metrics  *metrics.Registry
+	job      domain.Review
+	interval time.Duration
+
+	mu       sync.Mutex
+	terminal bool
+	lastSent time.Time
+	lastDone int
+}
+
+func newCheckController(gh *github.Client, m *metrics.Registry, job domain.Review, interval time.Duration) *checkController {
+	return &checkController{gh: gh, metrics: m, job: job, interval: interval}
+}
+
+func (c *checkController) setJob(job domain.Review) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.job = job
+	c.mu.Unlock()
+}
+
+func (c *checkController) start(summary string) {
+	if c == nil || c.gh == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.terminal || c.job.CheckRunID == 0 {
+		c.mu.Unlock()
+		return
+	}
+	job := c.job
+	c.lastSent = time.Now()
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := c.gh.UpdateCheckWithSummary(ctx, job, "", summary)
+	if c.metrics != nil {
+		c.metrics.IncCheckUpdate("in_progress")
+		if err != nil {
+			c.metrics.IncCheckUpdateFailure("in_progress")
+		}
+	}
+}
+
+// progress posts coalesced evidence-delivery milestones without sending an
+// API request per MCP tool call.
+func (c *checkController) progress(done, total int, elapsed time.Duration) {
+	if c == nil || c.gh == nil || c.interval <= 0 || total <= 0 {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if c.terminal || c.job.CheckRunID == 0 || (now.Sub(c.lastSent) < c.interval && done < total) || (done == c.lastDone && now.Sub(c.lastSent) < c.interval*2) {
+		c.mu.Unlock()
+		return
+	}
+	job := c.job
+	c.lastSent = now
+	c.lastDone = done
+	c.mu.Unlock()
+
+	summary := fmt.Sprintf("Review in progress.\nEvidence delivered for %d of %d files.\nElapsed time: %d minute(s).",
+		done, total, max(0, int(elapsed.Minutes())))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := c.gh.UpdateCheckWithSummary(ctx, job, "", summary)
+	if c.metrics != nil {
+		c.metrics.IncCheckUpdate("in_progress")
+		if err != nil {
+			c.metrics.IncCheckUpdateFailure("in_progress")
+		}
+	}
+}
+
+func (c *checkController) finish(conclusion, summary string) {
+	if c == nil || c.gh == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.terminal || c.job.CheckRunID == 0 {
+		c.mu.Unlock()
+		return
+	}
+	job := c.job
+	c.terminal = true
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := c.gh.UpdateCheckWithSummary(ctx, job, conclusion, summary)
+	if c.metrics != nil {
+		c.metrics.IncCheckUpdate(conclusion)
+		if err != nil {
+			c.metrics.IncCheckUpdateFailure(conclusion)
+		}
+	}
+}
+
+func formatRunningCheckSummary(headSHA string, reviewableFiles, budgetMin int) string {
+	short := headSHA
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	msg := "Review in progress."
+	if short != "" {
+		msg = fmt.Sprintf("Reviewing commit `%s`.", short)
+	}
+	if reviewableFiles >= 0 {
+		msg += fmt.Sprintf("\nReviewable files: %d.", reviewableFiles)
+	}
+	if budgetMin > 0 {
+		msg += fmt.Sprintf("\nReview budget: %d minutes.", budgetMin)
+	}
+	return msg
+}
+
+// buildPublicationMarker produces a stable hidden marker for idempotent
+// reconciliation when a CreateReview network write ends with an uncertain outcome.
+func buildPublicationMarker(repo string, pr int, headSHA, deliveryID string) string {
+	return "<!-- elyoraa-pub:" + fingerprint(strings.ToLower(repo), fmt.Sprintf("%d", pr), headSHA, deliveryID)[:20] + " -->"
+}

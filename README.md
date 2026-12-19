@@ -20,7 +20,10 @@ implemented — and enforced — in Go.
 - **Partial results.** Long reviews can save findings and coverage in memory.
   If Crush fails after a checkpoint, the bot posts that progress as a PR
   comment without a verdict. The job stays failed and retryable. See the
-  [review budget and evaluation notes](docs/plan/REVIEW_BUDGET.md).
+  [review budget notes](docs/plan/REVIEW_BUDGET.md),
+  [Review Intelligence V2](docs/plan/REVIEW_INTELLIGENCE_V2.md),
+  [research synthesis](docs/plan/REVIEW_INTELLIGENCE_RESEARCH.md), and
+  [offline evaluation (`reviewscore` V2)](docs/plan/REVIEW_EVALUATION.md).
 - **Size gate.** The [early effort estimate](#before-the-model-runs)
   combines file spread, patch structure and historical review speed.
   It excludes generated files and repo-configured `ignored_paths`.
@@ -32,9 +35,12 @@ implemented — and enforced — in Go.
   declares bounded actions (`request_review`, `request_split`,
   `request_issue_analysis`, `create_issues`, or reply-only). Slash commands
   (`/review`, `/split`, `/accept`) bypass the router entirely.
-- **Status updates.** Enable GitHub Check Runs for PR status. Without
-  Checks access the bot falls back to a queued comment. Replies to inline
-  mentions in agent mode stay in the original thread.
+- **Status updates.** Enable GitHub Check Runs for PR status while keeping
+  automatic reviews quiet. Explicit human mentions receive an immediate `👀`
+  reaction (or bounded comment fallback) after durable queue admission, plus
+  concise feedback on duplicate, rate-limited, capped, draft, closed, or
+  queue-full outcomes. See
+  [mention UX and publication reliability](docs/plan/MENTION_AND_PUBLICATION_RELIABILITY.md).
 - **Per-repo policy.** `.elyoraa.yml` on a repo's *default branch* controls
   enable/disable, budget, ignored paths, router mode, size-gate mode, and a
   skip label — a PR can't change its own policy.

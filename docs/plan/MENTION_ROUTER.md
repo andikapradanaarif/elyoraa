@@ -3,8 +3,15 @@
 > **Implementation update.** The design below describes the original routing
 > protocol. Current PR issue creation uses a saved proposal and a matching
 > head and base. Model-declared PR creation actions are rejected. A
-> collaborator can use `@elyoraa /accept`. Review calibration uses the
-> attempt journal. See the [current safeguards](REVIEW_SYSTEM_AUDIT.md).
+> collaborator can use `@elyoraa /accept`. Collaborators can also use
+> `@elyoraa /dismiss [reason]` inline to suppress historical repetition while
+> preserving independent rediscovery. Review calibration uses the attempt
+> journal (`EffectiveModel()`). See [REVIEW_SYSTEM_AUDIT.md](REVIEW_SYSTEM_AUDIT.md)
+> and [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md). Hybrid mention
+> acknowledgement (`MENTION_ACK_MODE`), bare-command opt-in
+> (`MENTION_BARE_COMMANDS`), Check Run lifecycle, and `CreateReview` recovery
+> are documented in
+> [MENTION_AND_PUBLICATION_RELIABILITY.md](MENTION_AND_PUBLICATION_RELIABILITY.md).
 
 
 # Mention router — conversational front door
