@@ -1,0 +1,10 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+:root {
+	font-family: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+	@apply bg-neutral-50 text-neutral-900 antialiased;
+}

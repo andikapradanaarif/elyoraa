@@ -19,3 +19,6 @@ queue.db
 .DS_Store
 */local/*
 */docs/local/*
+# Node / Bun
+node_modules/
+admin/dist/
