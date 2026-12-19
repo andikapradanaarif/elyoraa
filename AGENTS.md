@@ -106,6 +106,12 @@ The Debian image builds the user's [Crush fork](https://github.com/andikapradana
   - Trigger comments with acceptance keywords (`create issues`, `break it down`, `split it`, `go ahead`, …) set `SplitCreate` on the split job **only when an outstanding proposal exists** (a completed `split` job without `SplitCreate` for the PR) — letting Crush emit a `create_issues` JSON block handled exactly like the issue-analysis flow. `createIssues` re-checks `mayCreateIssues` itself, so no caller path can bypass the authorization.
   - `respond` jobs use keys `respond/owner/repo/number/triggerID` outside the review keyspace: they never cancel a running review, an edited comment (same trigger ID, different delivery) supersedes the in-flight respond job, a redelivery (same delivery ID) drops, an edit whose key already completed drops, and they record their declared actions on `JobRecord.Actions` via `Tracker.Annotate`. Workers re-check `ctx.Err()` after `runCrush` before posting replies or executing actions, so a superseded job can't still act.
 
+## Admin console
+
+- `admin/` is the web console SPA: Vite 8 + Solid 2 + Tailwind 4 + Bun, mirroring story's structure. Shared components live in `admin/src/components/` (copied from story/ui — Table, Input, Select, Button, Chip, Alert, etc.). Verify with `cd admin && bun run lint && bun run typecheck && bun run build`.
+- Console API: `api/internal/handler/admin.go` under `/admin/api/*` — PIN auth with first-login setup (`MASTER_ADMIN_EMAIL` env bootstraps the master account; no email sending), members invite/remove, projects add (bare clone) /remove, jobs query, activity feed. Migration `007_admin_members`.
+- Production: `elyoraa-admin` nginx container (image `ghcr.io/andikapradanaarif/elyoraa-admin:<sha>`) binds `127.0.0.1:8091`, proxies `/admin/api/` to the `elyoraa` container over the external `elyoraa-net`; host nginx exposes it at `elyoraa-admin.lumavi.id`.
+
 ## Architecture
 
 The codebase is organized in a Valo-style layered architecture:
