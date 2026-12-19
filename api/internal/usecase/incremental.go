@@ -25,29 +25,46 @@ func protectedPatch(f *github.FileInfo) bool {
 func omitPatch(f *github.FileInfo) bool {
 	return f.MetadataOnly || isGeneratedPath(f.Path) || protectedPatch(f)
 }
+func omitFilePatch(pr *github.PRInfo, f *github.FileInfo) bool {
+	if pr != nil && pr.ExclusionsResolved {
+		return f.MetadataOnly || protectedPatch(f)
+	}
+	return omitPatch(f)
+}
 func compactPatch(pr *github.PRInfo) bool {
-	return pr.PatchTooBig || slices.ContainsFunc(pr.Files, omitPatch)
+	return pr.PatchTooBig || slices.ContainsFunc(pr.Files, func(f *github.FileInfo) bool { return omitFilePatch(pr, f) })
 }
 
 // Prefer complete per-file hunks over a truncated diff. If the PR is
 // oversized, pack small patches first to maximize the number of complete patches.
 func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
-	var missing []string
+	patch, missing, _ := reviewPatchDetailed(pr, limit)
+	return patch, missing
+}
+
+// reviewPatchDetailed also returns binary/zero-text-patch paths separately so
+// discovery isn't instructed to retrieve nonexistent text diffs for images.
+func reviewPatchDetailed(pr *github.PRInfo, limit int) (string, []string, []string) {
+	var missing, binary []string
 	files := pr.Files
 	if !compactPatch(pr) {
 		for _, f := range files {
 			if f.Patch == "" {
-				missing = append(missing, f.Path)
+				if isBinaryFile(f) {
+					binary = append(binary, f.Path)
+				} else {
+					missing = append(missing, f.Path)
+				}
 			}
 		}
-		return pr.PatchText, missing
+		return pr.PatchText, missing, binary
 	}
 	// Paths are already in the manifest. Reuse its stable indices instead
 	// of charging two more path copies against a nearly full byte budget.
 	type candidate struct{ index, size int }
 	var choices []candidate
 	for i, f := range files {
-		if f.Patch == "" || omitPatch(f) {
+		if f.Patch == "" || omitFilePatch(pr, f) {
 			continue
 		}
 		choices = append(choices, candidate{i, len(f.Patch) + len(fmt.Sprintf("[%d]\n\n", i))})
@@ -63,16 +80,20 @@ func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
 	}
 	var buf strings.Builder
 	for i, f := range files {
-		if omitPatch(f) {
+		if omitFilePatch(pr, f) {
 			continue
 		}
 		if !included[i] {
-			missing = append(missing, f.Path)
+			if isBinaryFile(f) {
+				binary = append(binary, f.Path)
+			} else {
+				missing = append(missing, f.Path)
+			}
 			continue
 		}
 		fmt.Fprintf(&buf, "[%d]\n%s\n", i, f.Patch)
 	}
-	return buf.String(), missing
+	return buf.String(), missing, binary
 }
 
 var reviewSHA = regexp.MustCompile("^[0-9a-f]{40}$")
@@ -97,7 +118,7 @@ func prepareRecheck(ctx context.Context, root string, j *domain.Review, pr *gith
 	}
 	manifest := map[string]bool{}
 	for _, f := range pr.Files {
-		manifest[f.Path] = !omitPatch(f)
+		manifest[f.Path] = !omitFilePatch(pr, f)
 	}
 	touched := map[string]bool{}
 	safePatch := true

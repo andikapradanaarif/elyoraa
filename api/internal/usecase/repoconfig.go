@@ -37,15 +37,25 @@ func loadRepoConfig(ctx context.Context, c *cache.Cache, owner, repo string) dom
 }
 
 // Only the registered default branch may supply Linguist policy.
+// Explicit .gitattributes rules (including negation like -linguist-generated)
+// take precedence over path heuristics; ignored_paths always excludes.
 func reviewExclusions(ctx context.Context, c *cache.Cache, owner, repo string, ignored []string) func(string) bool {
-	var marked func(string) bool
+	var decide func(string) (bool, bool)
 	if c != nil {
 		if raw, err := c.ReadRepoFile(ctx, owner, repo, ".gitattributes"); err == nil {
-			marked = gitattrMatcher(raw)
+			decide = gitattrDecision(raw)
 		}
 	}
 	return func(p string) bool {
-		return isGeneratedPath(p) || (marked != nil && marked(p)) || (len(ignored) > 0 && ignoredPath(ignored, p))
+		if len(ignored) > 0 && ignoredPath(ignored, p) {
+			return true
+		}
+		if decide != nil {
+			if excluded, explicit := decide(p); explicit {
+				return excluded
+			}
+		}
+		return isGeneratedPath(p)
 	}
 }
 

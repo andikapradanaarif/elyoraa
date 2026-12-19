@@ -94,9 +94,18 @@ func (r *ReviewUsecase) acceptProposal(ctx context.Context, j *domain.Review) er
 		next.Status = "accepted"
 		next.AcceptedBy = j.DeliveryID
 		if err = store.ReplaceProposal(ctx, key, p, next); err != nil {
+			if r.metrics != nil && errors.Is(err, queue.ErrProposalChanged) {
+				r.metrics.IncSplitEvent("rejected_stale")
+			}
 			return err
 		}
+		if r.metrics != nil {
+			r.metrics.IncSplitEvent("accepted")
+		}
 	} else if p.Status != "accepted" || p.AcceptedBy != j.DeliveryID {
+		if r.metrics != nil {
+			r.metrics.IncSplitEvent("rejected_stale")
+		}
 		return queue.ErrProposalChanged
 	}
 	note, createErr := r.createIssues(ctx, j, p.Issues)

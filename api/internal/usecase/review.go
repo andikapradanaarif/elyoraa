@@ -107,14 +107,20 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 
 	start := time.Now()
+	checkCtrl := newCheckController(r.gh, r.metrics, j, r.cfg.CheckProgressInterval)
 	defer func() {
+		r.clearAckReaction(j)
 		switch {
 		case errors.Is(err, queue.ErrJobCancelled):
-			r.gh.UpdateCheck(j, "cancelled", "This review was superseded or cancelled.")
+			checkCtrl.finish("cancelled", "This review was superseded or cancelled.")
 		case err != nil:
-			r.gh.UpdateCheck(j, "action_required", "Review incomplete. Check the PR conversation and retry with `@"+r.cfg.BotHandle+" /review` or request `@"+r.cfg.BotHandle+" /split`.")
+			summary := "Review incomplete. Check the PR conversation for details and retry with `@" + r.cfg.BotHandle + " /review`."
+			if strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "incomplete file list") {
+				summary = "Review incomplete. Check the PR conversation and retry with `@" + r.cfg.BotHandle + " /review` or request `@" + r.cfg.BotHandle + " /split`."
+			}
+			checkCtrl.finish("action_required", summary)
 		default:
-			r.gh.UpdateCheck(j, "neutral", "Processing complete. See the PR conversation for the result.")
+			checkCtrl.finish("neutral", "Processing complete. See the PR conversation for the result.")
 		}
 	}()
 	defer func() {
@@ -146,7 +152,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, queue.ErrJobCancelled
 	}
 
-	r.gh.UpdateCheck(j, "", "")
+	checkCtrl.start(formatRunningCheckSummary(j.HeadSHA, -1, jobBudget(r.cfg, j)))
 	ctx, cancel := context.WithTimeout(jobCtx, r.jobTimeout(&j))
 	defer cancel()
 
@@ -240,16 +246,21 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 
 	gen := reviewExclusions(ctx, r.cache, j.Owner, j.Repo, j.IgnoredPaths)
+	prInfo.ExclusionsResolved = true
 	for _, file := range prInfo.Files {
 		file.MetadataOnly = gen(file.Path)
 	}
 	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
 	applyFileLimit(prInfo, &size, r.cfg.MaxChangedFiles)
+	effBudget := effectiveBudgetMinutes(jobBudget(r.cfg, j), r.jobTimeout(&j))
+	planBudget := planReviewBudget(r.jobTimeout(&j), true)
 	slog.Info("review sizing", "job", j.JobKey, "delivery", j.DeliveryID,
 		"type", j.Type, "origin", j.Origin, "changed_files", prInfo.ChangedFiles,
-		"listed_files", len(prInfo.Files), "truncated", size.Truncated,
+		"listed_files", len(prInfo.Files), "binary_files", size.BinaryFiles,
+		"generated_files", size.GeneratedFiles, "truncated", size.Truncated,
 		"effort", size.Effort, "rate", j.SizeRate, "estimated_minutes", size.EstMinutes,
-		"budget_minutes", jobBudget(r.cfg, j), "job_timeout", r.jobTimeout(&j))
+		"budget_minutes", jobBudget(r.cfg, j), "effective_budget_minutes", effBudget,
+		"job_timeout", r.jobTimeout(&j), "reserve", planBudget.FinalizeReserve)
 	// Gate jobs run their triage pass now: the agent judges review-vs-split
 	// and the job transitions inline. A cancelled triage is a cancellation,
 	// not a fallback — don't convert it into a split.
@@ -286,15 +297,29 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		Repo: j.Owner + "/" + j.Repo, Number: j.PRNumber, Head: j.HeadSHA, Base: j.BaseSHA,
 		Delivery: j.DeliveryID, Started: start, Outcome: "failed", Effort: size.Effort,
 		Rate: j.SizeRate, BudgetMinutes: jobBudget(r.cfg, j), Files: max(len(prInfo.Files), prInfo.ChangedFiles),
+		BinaryFiles: size.BinaryFiles, PredictedMinutes: size.EstMinutes,
+	}
+	if !j.WebhookReceivedAt.IsZero() {
+		ts := j.WebhookReceivedAt
+		observation.WebhookReceivedAt = &ts
 	}
 	if !j.EnqueuedAt.IsZero() {
+		ts := j.EnqueuedAt
+		observation.QueuedAt = &ts
 		observation.QueueMS = max(0, start.Sub(j.EnqueuedAt).Milliseconds())
 	}
+	if !j.AckAt.IsZero() {
+		ts := j.AckAt
+		observation.AckedAt = &ts
+	}
+	checkCtrl.setJob(j)
+	checkCtrl.start(formatRunningCheckSummary(j.HeadSHA, max(0, len(prInfo.Files)-size.GeneratedFiles), jobBudget(r.cfg, j)))
 	defer func() { r.recordAttempt(observation, err) }()
 	// Overrides can bypass estimates, but fullCoverage always rejects a
 	// truncated manifest. Offer a split before spending any review tokens.
-	if body := r.incompleteManifestBody(prInfo); body != "" {
+	if body := r.incompleteManifestBodyWith(prInfo, size.BinaryFiles); body != "" {
 		observation.Outcome = "incomplete_manifest"
+		observation.TimeoutCategory = timeoutManifestTruncation
 		return attempts, r.postIncomplete(ctx, j, body+r.stackHint(ctx, worktree, &j, prInfo), "incomplete file list")
 	}
 
@@ -304,7 +329,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			return attempts, r.postIncomplete(ctx, j, "Review incomplete. A changed file or its previous name matches the protected file policy. Please review it manually.", "protected path")
 		}
 	}
+	coveragePlan := buildCoveragePlan(prInfo)
+	observation.HighRiskFiles = countHighRiskFiles(coveragePlan)
 	progress := newReviewProgress(prInfo)
+	progress.check = checkCtrl
+	progress.startedAt = start
 	defer func() {
 		progress.mu.Lock()
 		defer progress.mu.Unlock()
@@ -331,33 +360,54 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	defer stopModel()
 	// Only read GitHub in the background. No repository or model session
 	// is shared, and the buffered send cannot block on an early return.
-	history := make(chan *github.PreviousReview, 1)
+	type historyResult struct {
+		prev *github.PreviousReview
+		ok   bool
+	}
+	history := make(chan historyResult, 1)
 	go func(job domain.Review) {
-		history <- r.fetchPreviousReview(modelCtx, &job)
+		prev, ok := r.fetchPreviousReviewResult(modelCtx, &job)
+		history <- historyResult{prev: prev, ok: ok}
 	}(j)
 	freshStart := time.Now()
+	observation.PrepMS = freshStart.Sub(start).Milliseconds()
 	out, attempts, _, err := r.runCrushWithProgress(modelCtx, &j, worktree, prompt, validateReviewOutput, progress)
-	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", freshStart.Sub(start).Milliseconds(), "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
+	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
+			observation.TimeoutCategory = timeoutCancelled
 			r.markStatus(ctx, j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		if reason := crushErrorReason(err); reason == "job timeout" || reason == "attempt timeout" {
+		reason := crushErrorReason(err)
+		observation.TimeoutCategory = classifyTimeoutCategory(reason, ctx.Err())
+		if isGenuineBudgetFailure(observation.TimeoutCategory) {
 			observation.Outcome = "timeout"
+		}
+		extraGuidance := ""
+		if isGenuineBudgetFailure(observation.TimeoutCategory) && r.q != nil {
+			extraGuidance = repeatedTimeoutGuidance(repeatedBudgetFailures(ctx, r.q.Journal(), observation.Repo, observation.Number, observation.Head)+1, r.cfg.BotHandle)
+		}
+		partCategory := "provider"
+		if isGenuineBudgetFailure(observation.TimeoutCategory) {
+			partCategory = "budget"
 		}
 		if saved := progress.snapshot(); saved != nil {
 			observation.Reviewed = countReviewed(prInfo, saved)
-			return attempts, r.postPartial(ctx, j, worktree, prInfo, saved, "Progress was saved before the run stopped because "+humanCrushReason(crushErrorReason(err))+".")
+			return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, saved, "Progress was saved before the run stopped because "+humanCrushReason(reason)+"."+extraGuidance, partCategory, nil)
 		}
-		message := r.crushFailureStatus(&j, "Review", err, attempts)
-		if reason := crushErrorReason(err); reason == "job timeout" || reason == "attempt timeout" {
+		message := r.crushFailureStatus(&j, "Review", err, attempts) + extraGuidance
+		if isGenuineBudgetFailure(observation.TimeoutCategory) {
 			message += r.stackHint(ctx, worktree, &j, prInfo)
+		}
+		if r.metrics != nil {
+			r.metrics.IncReviewPartial(partCategory)
 		}
 		if writeErr := r.publishResult(ctx, j, message); writeErr != nil {
 			if errors.Is(writeErr, queue.ErrJobCancelled) {
 				return attempts, writeErr
 			}
+			observation.TimeoutCategory = timeoutPublicationFailed
 			r.markFailed(ctx, j, "post review failure")
 			return attempts, fmt.Errorf("post review failure: %w", writeErr)
 		}
@@ -368,6 +418,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if err != nil {
 		// Should not happen — runCrush validates the output — but never
 		// approve on a parse failure.
+		observation.TimeoutCategory = timeoutMalformedOutput
 		r.updatePending(ctx, &j, "Review failed: could not parse Crush output.")
 		r.markFailed(ctx, j, "parse output")
 		return attempts, fmt.Errorf("parse output: %w", err)
@@ -386,58 +437,116 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	observation.Reviewed = countReviewed(prInfo, review)
 	if missing > 0 {
 		observation.Outcome = "missing_evidence"
+		observation.TimeoutCategory = timeoutEvidenceFailure
 		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, fmt.Sprintf("Missing diff evidence for %d file(s). See remaining paths below.", missing))
 	}
 	if !fullCoverage(prInfo, review) {
 		observation.Outcome = "partial"
 		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, "The review ended before all checks could be confirmed.")
 	}
+	observation.EvidenceComplete = true
 	if ctx.Err() == context.Canceled {
+		observation.TimeoutCategory = timeoutCancelled
 		return attempts, queue.ErrJobCancelled
 	}
-	if reason := checkFindings(prInfo, review); reason != "" {
-		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
+	if reason := checkFindingSemantics(review); reason != "" {
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, review, reason, "location", nil)
 	}
 	freshCount := len(review.Comments)
+	freshSnapshot := append([]domain.Comment(nil), review.Comments...)
 	priorCtx, stopPrior := context.WithTimeout(modelCtx, min(3*time.Minute, r.jobTimeout(&j)/5))
 	recheckStart := time.Now()
 	var prevReview *github.PreviousReview
+	recheckState := "history_unavailable"
 	select {
-	case prevReview = <-history:
+	case hres := <-history:
+		if hres.ok {
+			prevReview = hres.prev
+			if prevReview == nil || len(prevReview.Findings) == 0 {
+				recheckState = "not_needed"
+			} else {
+				recheckState = "completed"
+			}
+		}
 	case <-priorCtx.Done():
 		slog.Warn("review history unavailable before recheck deadline", "job", j.JobKey)
 	}
 	delta := prepareRecheck(priorCtx, worktree, &j, prInfo, prevReview, r.cfg.MaxPatchBytes)
-	plan := r.reconcileFindings(priorCtx, &j, worktree, prevReview, review, delta)
+	plan, recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo.Files, prevReview, review, delta)
 	stopPrior()
+	if recheckState == "completed" && !recOK {
+		recheckState = "reconciliation_unavailable"
+	}
+	observation.RecheckState = recheckState
 	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
-	slog.Info("review reconciliation finished", "job", j.JobKey, "elapsed_ms", time.Since(recheckStart).Milliseconds(), "delta_bytes", len(delta), "findings", len(review.PriorFindings))
+	slog.Info("review reconciliation finished", "job", j.JobKey, "state", recheckState, "elapsed_ms", observation.RecheckMS, "delta_bytes", len(delta), "findings", len(review.PriorFindings))
 	if ctx.Err() == context.Canceled {
+		observation.TimeoutCategory = timeoutCancelled
 		return attempts, queue.ErrJobCancelled
 	}
 
 	if reason := finishRecheck(prInfo, review, freshCount); reason != "" {
-		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, review, reason, "location", nil)
+	}
+	// Separate semantic validity from inline publishability: recover exact
+	// anchors deterministically and publish verified out-of-hunk findings in
+	// the formal review body instead of forcing a partial review.
+	review.Comments = groupFindings(review.Comments)
+	observation.OriginalFindings = len(review.Comments)
+	locPlan := resolveReviewLocations(prInfo, worktree, review.Comments)
+	observation.InlineFindings = len(locPlan.Inline)
+	observation.SummaryFindings = len(locPlan.Summary)
+	observation.UnresolvedFindings = len(locPlan.Unresolved)
+	observation.LocationRecovery = locPlan.diagnostics()
+	if r.metrics != nil {
+		for _, rf := range locPlan.All {
+			r.metrics.IncLocationValidation(rf.Diagnostic.Result)
+			if rf.Result != locExactInline {
+				r.metrics.IncLocationRecovery(rf.Diagnostic.Result)
+			}
+		}
+		for range locPlan.Summary {
+			r.metrics.IncSummaryFinding()
+		}
+	}
+	if len(locPlan.Unresolved) > 0 {
+		observation.Outcome = "invalid_output"
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, review, locPlan.Unresolved[0].ReasonDetail, "location", locPlan.Unresolved)
 	}
 	// Group only validated findings. History can suggest tests, never a verdict.
+	lifecycleCounts, rediscovered := classifyLifecycle(observation.Repo, observation.Number, prInfo.Files, freshSnapshot, prevReview, review.PriorFindings)
+	observation.LifecycleCounts = lifecycleCounts
+	observation.DismissedRediscovered = len(rediscovered)
+	verifiedAll := locPlan.verifiedFindings()
+	review.Comments = verifiedAll
 	reviewEvidence(&observation, review, freshCount)
 	observation.Outcome = "publication_failed"
-	review.Comments = groupFindings(review.Comments)
-	advice := stabilizationAdvice(prevReview, j.HeadSHA, review.Comments, plan)
-	// Map comments to lines. Drop unmappable comments into the summary.
-	fileComments := r.gh.MapCommentsToPositions(prInfo.Files, review.Comments)
-	dropped := make([]domain.Comment, 0)
-	type location struct {
-		path string
-		line int
+	advice := stabilizationAdvice(prevReview, j.HeadSHA, verifiedAll, plan)
+	// Map ONLY inline-eligible findings to GitHub diff positions; verified
+	// out-of-hunk findings publish explicitly in the formal review body.
+	fileComments := r.gh.MapCommentsToPositions(prInfo.Files, locPlan.Inline)
+	// Any inline comment unexpectedly dropped by MapCommentsToPositions moves to summary-only
+	// so no verified finding can ever vanish silently.
+	type locationKey struct {
+		path, side string
+		line       int
 	}
-	mapped := make(map[location]bool, len(fileComments))
+	mapped := make(map[locationKey]bool, len(fileComments))
 	for _, fc := range fileComments {
-		mapped[location{fc.Path, fc.Line}] = true
+		side := fc.Side
+		if side != "LEFT" {
+			side = "RIGHT"
+		}
+		mapped[locationKey{fc.Path, side, fc.Line}] = true
 	}
-	for _, c := range review.Comments {
-		if !mapped[location{c.Path, c.Line}] {
-			dropped = append(dropped, c)
+	summaryOnly := append([]domain.Comment(nil), locPlan.Summary...)
+	for _, c := range locPlan.Inline {
+		side := c.Side
+		if side != "LEFT" {
+			side = "RIGHT"
+		}
+		if !mapped[locationKey{c.Path, side, c.Line}] {
+			summaryOnly = append(summaryOnly, c)
 		}
 	}
 
@@ -468,17 +577,18 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			}
 			sb.WriteString(fmt.Sprintf("\n_Previous findings re-check: %d fixed, %d still present, %d unclear_", fixed, present, unclear))
 		}
-		summary = sb.String()
-	}
-	if len(dropped) > 0 {
-		var sb strings.Builder
-		sb.WriteString(summary)
-		sb.WriteString("\n\n### Comments that could not be mapped to changed lines\n")
-		for _, c := range dropped {
-			sb.WriteString(fmt.Sprintf("- **%s** `%s:%d`: %s\n", strings.ToUpper(c.Severity), c.Path, c.Line, c.Markdown()))
+		switch recheckState {
+		case "history_unavailable":
+			sb.WriteString("\n_Previous review history was unavailable; fresh independent review results are preserved._")
+		case "reconciliation_unavailable":
+			sb.WriteString("\n_Previous findings could not be re-verified; fresh independent review results are preserved._")
+		}
+		if len(rediscovered) > 0 {
+			fmt.Fprintf(&sb, "\n_Note: %d finding(s) matched an earlier dismissal and were independently rediscovered on the current revision; current evidence is preserved without suppression._", len(rediscovered))
 		}
 		summary = sb.String()
 	}
+	summary += formatSummaryFindings(summaryOnly)
 
 	if len(review.FollowUps) > 0 {
 		var sb strings.Builder
@@ -492,37 +602,141 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	summary += advice
 	// Growth is presentation-only. Neither model sees this comparison.
-	state, outcome := verdict(rc, review.Comments)
+	// Verdict runs across ALL verified findings (both inline and summary-only).
+	state, outcome := verdict(rc, verifiedAll)
 	if state != "REQUEST_CHANGES" {
 		summary = "**No blocking issues found.**\n\n" + summary
 	}
 	if state == "COMMENT" {
 		summary += "\n\n<!-- elyoraa-verdict -->"
 	}
-	summary += scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, state == "REQUEST_CHANGES", gen)
+	growth := scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, state == "REQUEST_CHANGES", gen)
+	if r.metrics != nil && strings.Contains(growth, "PR growth advisory") {
+		r.metrics.IncGrowthAdvisory()
+	}
+	summary += growth
+	pubMarker := buildPublicationMarker(observation.Repo, observation.Number, j.HeadSHA, j.DeliveryID)
+	summary += "\n\n" + pubMarker
 
 	if err := r.verifyTarget(ctx, &j, prInfo); err != nil {
+		observation.TimeoutCategory = timeoutSuperseded
 		return attempts, err
 	}
 
-	observation.ReviewID, err = r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
-	if err != nil && j.IsBot() && state == "APPROVE" {
-		outcome = "commented"
-		observation.ReviewID, err = r.gh.PostReview(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, "<!-- elyoraa-verdict -->\n"+summary, fileComments, j.HeadSHA, "COMMENT")
-	}
-	if err != nil {
+	publishStart := time.Now()
+	reviewID, finalOutcome, pubErr := r.publishReviewWithRecovery(ctx, &j, prInfo, summary, fileComments, locPlan.Inline, state, outcome, pubMarker)
+	observation.PublishMS = time.Since(publishStart).Milliseconds()
+	if pubErr != nil {
+		if errors.Is(pubErr, queue.ErrJobCancelled) {
+			observation.TimeoutCategory = timeoutSuperseded
+			return attempts, pubErr
+		}
+		observation.TimeoutCategory = timeoutPublicationFailed
 		r.updatePending(ctx, &j, "Review failed: could not post review comments.")
 		r.markFailed(ctx, j, "post review")
-		return attempts, fmt.Errorf("post review: %w", err)
+		return attempts, fmt.Errorf("post review: %w", pubErr)
 	}
+	pubNow := time.Now()
+	observation.PublishedAt = &pubNow
+	observation.ReviewID = reviewID
+	outcome = finalOutcome
 
 	if j.PendingCommentID != 0 {
 		_ = r.gh.DeleteComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
 	}
 
+	if observation.ModelMS > 0 && observation.PredictedMinutes > 0 {
+		calErr := float64(observation.PredictedMinutes) - float64(observation.ModelMS)/60000.0
+		observation.CalibrationErrorMin = &calErr
+	}
 	observation.Outcome = outcome
+	checkSummary := fmt.Sprintf("Review completed.\n%d of %d listed files covered.\n%d actionable finding(s).",
+		observation.Reviewed, len(prInfo.Files), len(verifiedAll))
+	if len(summaryOnly) > 0 {
+		checkSummary += fmt.Sprintf(" (%d published in review summary.)", len(summaryOnly))
+	}
+	checkCtrl.finish("neutral", checkSummary)
 	r.markStatus(ctx, j, "completed")
 	return attempts, nil
+}
+
+// publishReviewWithRecovery posts the formal review and recovers safely from
+// confirmed invalid-location rejections (retrying once as summary-only without
+// re-running the model) and uncertain network outcomes (reconciling via the
+// hidden publication marker instead of blindly posting a duplicate review).
+func (r *ReviewUsecase) publishReviewWithRecovery(
+	ctx context.Context,
+	j *domain.Review,
+	prInfo *github.PRInfo,
+	summary string,
+	fileComments []github.FileComment,
+	inlineFindings []domain.Comment,
+	state, outcome, marker string,
+) (int64, string, error) {
+	if r.metrics != nil {
+		r.metrics.IncPublicationAttempt("inline")
+	}
+	id, err := r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
+	if err != nil && j.IsBot() && state == "APPROVE" && github.ClassifyPublicationError(err) == github.PubErrMalformed {
+		state = "COMMENT"
+		outcome = "commented"
+		summary = "<!-- elyoraa-verdict -->\n" + summary
+		id, err = r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
+	}
+	if err == nil {
+		return id, outcome, nil
+	}
+	cat := github.ClassifyPublicationError(err)
+	if r.metrics != nil {
+		r.metrics.IncPublicationFailure(cat)
+	}
+	switch cat {
+	case github.PubErrStaleRevision:
+		r.updatePending(ctx, j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
+		r.markStatus(ctx, *j, "cancelled")
+		return 0, "", queue.ErrJobCancelled
+
+	case github.PubErrInvalidLocation:
+		if len(fileComments) == 0 {
+			return 0, "", err
+		}
+		// Confirmed uncreated HTTP 422 due to inline location rejection:
+		// re-verify the target revision and retry once with summary-only findings.
+		if verr := r.verifyTarget(ctx, j, prInfo); verr != nil {
+			return 0, "", verr
+		}
+		fallbackSummary := summary + formatSummaryFindings(inlineFindings)
+		if r.metrics != nil {
+			r.metrics.IncPublicationAttempt("summary_fallback")
+		}
+		id2, err2 := r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, fallbackSummary, nil, j.HeadSHA, state)
+		if err2 == nil {
+			slog.Info("review published via summary fallback after inline location rejection", "job", j.JobKey, "findings", len(inlineFindings))
+			return id2, outcome, nil
+		}
+		if r.metrics != nil {
+			r.metrics.IncPublicationFailure(github.ClassifyPublicationError(err2))
+		}
+		return 0, "", err2
+
+	case github.PubErrUncertain:
+		// Never blindly retry a non-idempotent POST after timeout/EOF/5xx.
+		// Check whether GitHub already recorded this exact review marker.
+		if r.metrics != nil {
+			r.metrics.IncPublicationAttempt("reconcile")
+		}
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(r.cfg.CommentTimeout, 10*time.Second))
+		defer cancel()
+		foundID, found, ferr := r.gh.FindMarkedReview(recCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.BotHandle, j.HeadSHA, marker)
+		if ferr == nil && found {
+			slog.Info("reconciled uncertain review publication via marker", "job", j.JobKey, "review_id", foundID)
+			return foundID, outcome, nil
+		}
+		return 0, "", fmt.Errorf("uncertain publication outcome (not retried to avoid duplicate review): %w", err)
+
+	default:
+		return 0, "", err
+	}
 }
 
 // A push or retarget need not enqueue a new job. Check before publishing
@@ -757,6 +971,10 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		"est_minutes", size.EstMinutes, "budget_minutes", jobBudget(r.cfg, *j),
 		"truncated", size.Truncated, "create_mode", j.SplitCreate)
 
+	if r.q == nil {
+		r.markFailed(ctx, *j, "missing proposal store")
+		return attempts, errors.New("split proposal storage unavailable")
+	}
 	store := r.q.Journal()
 	key := proposalKey(j)
 	previous, err := store.Proposal(ctx, key)
@@ -816,6 +1034,9 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	if err := store.ReplaceProposal(ctx, key, staged, p); err != nil {
 		return attempts, err
 	}
+	if r.metrics != nil {
+		r.metrics.IncSplitEvent("recommended")
+	}
 	r.markStatus(ctx, *j, "split_suggested")
 	return attempts, nil
 }
@@ -829,7 +1050,11 @@ func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo,
 	guidance := fmt.Sprintf("A collaborator can reply `@%s /accept` to create the proposed issues.", r.cfg.BotHandle)
 	switch {
 	case size.Truncated && limit > 0 && pr.ReviewableFiles > limit:
-		reason = fmt.Sprintf("Full review skipped because this PR changes %d files and the configured limit is %d. Generated and ignored paths are excluded.", pr.ReviewableFiles, limit)
+		binaryNote := ""
+		if size.BinaryFiles > 0 {
+			binaryNote = fmt.Sprintf(" (%d binary/zero-text-patch assets)", size.BinaryFiles)
+		}
+		reason = fmt.Sprintf("Full review skipped because this PR changes %d files%s and the configured limit is %d. Generated and ignored paths are excluded.", pr.ReviewableFiles, binaryNote, limit)
 		guidance += fmt.Sprintf(" For a full review, split the PR or raise MAX_CHANGED_FILES to at least %d, then request `@%s /review`.", pr.ReviewableFiles, r.cfg.BotHandle)
 	case size.Truncated:
 		reason = "Full review skipped because the changed-file list was incomplete."
@@ -940,17 +1165,17 @@ func (r *ReviewUsecase) ReconcileStuckJobs(ctx context.Context) {
 // into the next review prompt.
 const priorFindingsCap = 30
 
-// fetchPreviousReview returns the most recent bot review on the PR with its
-// inline findings. Failures are non-fatal — the review proceeds without them.
-func (r *ReviewUsecase) fetchPreviousReview(ctx context.Context, j *domain.Review) *github.PreviousReview {
+// fetchPreviousReviewResult returns the most recent bot review on the PR
+// along with whether history retrieval succeeded.
+func (r *ReviewUsecase) fetchPreviousReviewResult(ctx context.Context, j *domain.Review) (*github.PreviousReview, bool) {
 	cctx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
 	defer cancel()
 	prev, err := r.gh.GetPreviousReview(cctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.BotHandle, priorFindingsCap)
 	if err != nil {
 		slog.Warn("failed to fetch previous review", "job", j.JobKey, "owner", j.Owner, "repo", j.Repo, "pr", j.PRNumber, "error", err)
-		return nil
+		return nil, false
 	}
-	return prev
+	return prev, true
 }
 
 func (r *ReviewUsecase) renderPrompt(j *domain.Review, prInfo *github.PRInfo, progress *reviewProgress) (string, error) {
@@ -959,23 +1184,27 @@ func (r *ReviewUsecase) renderPrompt(j *domain.Review, prInfo *github.PRInfo, pr
 		return "", err
 	}
 
-	patch, missing := reviewPatch(prInfo, r.cfg.MaxPatchBytes)
+	patch, missing, binary := reviewPatchDetailed(prInfo, r.cfg.MaxPatchBytes)
 	progress.requirePatches(prInfo, missing)
+	coveragePlan := formatCoveragePlan(buildCoveragePlan(prInfo))
 	data := map[string]any{
-		"Owner":      j.Owner,
-		"Repo":       j.Repo,
-		"PRNumber":   j.PRNumber,
-		"Title":      j.Title,
-		"Body":       j.Body,
-		"HeadSHA":    j.HeadSHA,
-		"BaseSHA":    j.BaseSHA,
-		"RepoKey":    fmt.Sprintf("%s/%s", j.Owner, j.Repo),
-		"Guidelines": progress.guidelines, "Intent": progress.intent,
-		"Missing":     missing,
-		"PatchText":   patch,
-		"PatchTooBig": compactPatch(prInfo),
-		"Files":       prInfo.Files,
-		"SyncCmd":     r.syncCmd(),
+		"Owner":        j.Owner,
+		"Repo":         j.Repo,
+		"PRNumber":     j.PRNumber,
+		"Title":        j.Title,
+		"Body":         j.Body,
+		"HeadSHA":      j.HeadSHA,
+		"BaseSHA":      j.BaseSHA,
+		"RepoKey":      fmt.Sprintf("%s/%s", j.Owner, j.Repo),
+		"Guidelines":   progress.guidelines,
+		"Intent":       progress.intent,
+		"CoveragePlan": coveragePlan,
+		"Missing":      missing,
+		"Binary":       binary,
+		"PatchText":    patch,
+		"PatchTooBig":  compactPatch(prInfo),
+		"Files":        prInfo.Files,
+		"SyncCmd":      r.syncCmd(),
 	}
 
 	var buf bytes.Buffer
@@ -1312,7 +1541,7 @@ func (r *ReviewUsecase) crushCommand(ctx context.Context, dir string, args []str
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "ADMIN_TOKEN", "DATABASE_URL", "TEST_DATABASE_URL", "GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "MEM0_API_KEY", "ELYORAA_TOKEN_DIR", "ENV_FILE", "GIT_ASKPASS", "GIT_ASKPASS_PATH":
+		case "ADMIN_TOKEN", "DATABASE_URL", "TEST_DATABASE_URL", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "MEM0_API_KEY", "ELYORAA_TOKEN_DIR", "QUEUE_FILE_PATH", "ENV_FILE", "GIT_ASKPASS", "GIT_ASKPASS_PATH":
 			continue
 		}
 		cmd.Env = append(cmd.Env, entry)
@@ -1592,13 +1821,13 @@ func validateReconcileOutput(out string) error {
 	return err
 }
 
-// reconcileFindings runs a focused second Crush pass that re-verifies each
-// finding from the previous bot review against the current code, then merges
-// still-present findings the fresh review missed back into the output. It
-// runs AFTER the unbiased fresh review so prior findings cannot bias it.
-func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review, worktree string, prev *github.PreviousReview, review *domain.Output, delta string) *stabilizationPlan {
+// reconcileFindingsWithStatus runs a focused second Crush pass that re-verifies
+// each finding from the previous bot review against the current code, then merges
+// still-present findings the fresh review missed back into the output. It runs
+// AFTER the unbiased fresh review so prior findings cannot bias it.
+func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, files []*github.FileInfo, prev *github.PreviousReview, review *domain.Output, delta string) (*stabilizationPlan, bool) {
 	if prev == nil || len(prev.Findings) == 0 {
-		return nil
+		return nil, true
 	}
 
 	markUnclear := func() {
@@ -1611,33 +1840,33 @@ func (r *ReviewUsecase) reconcileFindings(ctx context.Context, j *domain.Review,
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil
+		return nil, false
 	}
 
 	out, _, _, err := r.runCrush(ctx, j, worktree, prompt, validateReconcileOutput)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			return nil
+			return nil, false
 		}
 		slog.Warn("reconcile pass failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil
+		return nil, false
 	}
 
 	rec, err := parseReconcileOutput(out)
 	if err != nil {
 		slog.Warn("reconcile output parse failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil
+		return nil, false
 	}
 
-	mergeRecheck(prev, review, rec)
+	mergeRecheckWithFiles(prev, review, rec, files)
 	// An invalid optional suggestion must never invalidate prior statuses.
 	var plan stabilizationPlan
 	if len(rec.Plan) == 0 || json.Unmarshal(rec.Plan, &plan) != nil {
-		return nil
+		return nil, true
 	}
-	return &plan
+	return &plan, true
 }
 
 // reconcileOutput is the parsed result of the reconcile pass.

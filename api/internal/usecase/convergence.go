@@ -84,7 +84,7 @@ func groupFindings(comments []domain.Comment) []domain.Comment {
 	severity := map[string]int{"low": 1, "medium": 2, "high": 3}
 	out := make([]domain.Comment, 0, len(comments))
 	for _, c := range comments {
-		k := key{c.Path, strings.TrimSpace(c.RootCause)}
+		k := key{c.Path, normalizeCause(c.RootCause)}
 		i, ok := index[k]
 		if !ok || k.cause == "" {
 			index[k] = len(out)
@@ -101,6 +101,13 @@ func groupFindings(comments []domain.Comment) []domain.Comment {
 		}
 		if group.Verification != c.Verification {
 			group.Verification += fmt.Sprintf("\n- Line %d — %s", c.Line, c.Verification)
+		}
+		if c.RegressionTest != "" && group.RegressionTest != c.RegressionTest {
+			if group.RegressionTest == "" {
+				group.RegressionTest = c.RegressionTest
+			} else {
+				group.RegressionTest += "\n- " + c.RegressionTest
+			}
 		}
 	}
 	return out

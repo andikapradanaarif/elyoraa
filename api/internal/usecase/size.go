@@ -17,6 +17,7 @@ type prSize struct {
 	Additions      int
 	Deletions      int
 	GeneratedFiles int
+	BinaryFiles    int
 	Truncated      bool // file list hit MAX_CHANGED_FILES — real size is larger
 	EstMinutes     int
 	Effort         int
@@ -30,6 +31,8 @@ func estimatePRSize(info *github.PRInfo, linesPerMin int) prSize {
 
 // estimatePRSizeWith additionally honors a repo-level generated matcher —
 // the .gitattributes linguist flags — when the caller has the worktree.
+// When gen is supplied, it is the single exclusion authority so explicit
+// .gitattributes negation (-linguist-generated) can override path heuristics.
 func estimatePRSizeWith(info *github.PRInfo, linesPerMin int, gen func(string) bool) prSize {
 	if linesPerMin <= 0 {
 		linesPerMin = 100
@@ -37,9 +40,18 @@ func estimatePRSizeWith(info *github.PRInfo, linesPerMin int, gen func(string) b
 	s := prSize{Files: len(info.Files), Truncated: info.FilesTruncated}
 	seenPatches := make(map[string]bool)
 	for _, f := range info.Files {
-		if isGeneratedPath(f.Path) || (gen != nil && gen(f.Path)) {
+		excluded := false
+		if gen != nil {
+			excluded = gen(f.Path)
+		} else {
+			excluded = isGeneratedPath(f.Path)
+		}
+		if excluded {
 			s.GeneratedFiles++
 			continue
+		}
+		if isBinaryFile(f) {
+			s.BinaryFiles++
 		}
 		s.Additions += f.Additions
 		s.Deletions += f.Deletions
@@ -57,6 +69,22 @@ func estimatePRSizeWith(info *github.PRInfo, linesPerMin int, gen func(string) b
 	// Ceiling division: any partial minute still costs a minute.
 	s.EstMinutes = (s.Effort + linesPerMin - 1) / linesPerMin
 	return s
+}
+
+// isBinaryFile detects likely binary assets (e.g. PNG, WebP, ICO, fonts,
+// archives) lacking a text patch so prompts and split messages can treat them
+// explicitly instead of listing them as missing text diffs.
+func isBinaryFile(f *github.FileInfo) bool {
+	if f == nil || f.Patch != "" {
+		return false
+	}
+	switch strings.ToLower(path.Ext(f.Path)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".avif", ".tiff",
+		".pdf", ".zip", ".tar", ".gz", ".wasm", ".woff", ".woff2", ".ttf", ".otf",
+		".mp3", ".mp4", ".mov", ".sqlite", ".db":
+		return true
+	}
+	return false
 }
 
 // A small file still takes context to review. Cap the surcharge per file
@@ -140,6 +168,21 @@ const (
 // generated code the path heuristics miss (e.g. contract/openapi.yaml).
 // Returns nil when no marks exist.
 func gitattrMatcher(data []byte) func(string) bool {
+	decide := gitattrDecision(data)
+	if decide == nil {
+		return nil
+	}
+	return func(p string) bool {
+		excluded, _ := decide(p)
+		return excluded
+	}
+}
+
+// gitattrDecision evaluates .gitattributes linguist-generated / linguist-vendored
+// rules with last-rule-wins semantics, returning (excluded, explicit). When
+// explicit is true, a matching rule explicitly set or negated the attribute, so
+// callers can honor overrides like `*.gen.go -linguist-generated`.
+func gitattrDecision(data []byte) func(string) (excluded bool, explicit bool) {
 	type rule struct {
 		pattern           string
 		vendored, enabled bool
@@ -161,19 +204,23 @@ func gitattrMatcher(data []byte) func(string) bool {
 	if len(rules) == 0 {
 		return nil
 	}
-	return func(p string) bool {
+	return func(p string) (bool, bool) {
 		var generated, vendored bool
+		var sawGen, sawVend bool
 		for _, r := range rules {
 			if !gitattrMatch(r.pattern, p) {
 				continue
 			}
 			if r.vendored {
-				vendored = r.enabled
+				vendored, sawVend = r.enabled, true
 			} else {
-				generated = r.enabled
+				generated, sawGen = r.enabled, true
 			}
 		}
-		return generated || vendored
+		if !sawGen && !sawVend {
+			return false, false
+		}
+		return generated || vendored, true
 	}
 }
 

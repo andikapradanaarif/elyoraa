@@ -7,9 +7,20 @@ import (
 
 // Review represents a PR review or issue analysis job.
 type Review struct {
-	ProposalID         string
-	TriggerCommentID   int64
-	CheckRunID         int64
+	ProposalID          string
+	TriggerKind         string    // "issue_comment" | "pr_review_comment" | "pr_review" | "issue" | "" (auto)
+	TriggerID           int64     // exact triggering comment/review/issue ID (target for reactions)
+	TriggerReviewID     int64     // review ID when triggered by pull_request_review
+	TriggerThreadRootID int64     // root comment ID for inline thread replies (may differ from TriggerID)
+	TriggerCommentID    int64     // reply target ID (kept for existing ReplyInline callers)
+	TriggerCreatedAt    time.Time // creation timestamp of triggering event when available
+	TriggerEditedAt     time.Time // edit timestamp of triggering event when available
+	AckState            string    // "" | "reaction" | "comment" | "unavailable"
+	AckReactionID       int64     // bot-owned reaction ID for optional cleanup (never removes others)
+	AckAt               time.Time
+	CheckRunID          int64
+	CheckRunURL         string
+	WebhookReceivedAt   time.Time
 	JobKey             string
 	DeliveryID         string
 	ParentKey          string // JobKey of the respond job that dispatched this one, if any (audit trail)
@@ -103,14 +114,27 @@ func (r *Review) HasExplicitIntent() bool {
 }
 
 // Comment is a single inline review comment.
+// Optional structured fields support deterministic defect-identity matching,
+// conservative location recovery, and defect-family regression tests while
+// staying 100% backward compatible.
 type Comment struct {
-	RootCause    string `json:"root_cause,omitempty"`
-	Baseline     string `json:"baseline,omitempty"`
-	Verification string `json:"verification,omitempty"`
-	Path         string `json:"path"`
-	Line         int    `json:"line"`
-	Severity     string `json:"severity"`
-	Body         string `json:"body"`
+	RootCause      string `json:"root_cause,omitempty"`
+	Baseline       string `json:"baseline,omitempty"`
+	Verification   string `json:"verification,omitempty"`
+	Symbol         string `json:"symbol,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Trigger        string `json:"trigger,omitempty"`
+	Consequence    string `json:"consequence,omitempty"`
+	Family         string `json:"family,omitempty"`
+	RegressionTest string `json:"regression_test,omitempty"`
+	Side           string `json:"side,omitempty"`        // "RIGHT" (default) or "LEFT"
+	StartLine      int    `json:"start_line,omitempty"`  // optional multi-line start
+	EndLine        int    `json:"end_line,omitempty"`    // optional multi-line end
+	CodeAnchor     string `json:"code_anchor,omitempty"` // short source excerpt for deterministic relocation
+	Path           string `json:"path"`
+	Line           int    `json:"line"`
+	Severity       string `json:"severity"`
+	Body           string `json:"body"`
 }
 
 func (c Comment) Markdown() string {
@@ -124,7 +148,11 @@ func (c Comment) Markdown() string {
 	if c.Baseline != "" {
 		text += "\n\n**Baseline or contract** — " + c.Baseline
 	}
-	return text + "\n\n**Regression check** — " + c.Verification
+	text += "\n\n**Regression check** — " + c.Verification
+	if c.RegressionTest != "" {
+		text += "\n\n**Suggested regression test** — " + c.RegressionTest
+	}
+	return text
 }
 
 // FollowUp is an out-of-scope improvement suggested as a separate GitHub issue.
@@ -144,9 +172,10 @@ type ProposedIssue struct {
 // PriorFindingStatus records how a finding from the previous bot review
 // fared when re-verified against the current diff.
 type PriorFindingStatus struct {
-	Path   string `json:"path"`
-	Line   int    `json:"line"`
-	Status string `json:"status"` // "fixed", "still_present", or "unclear"
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+	Status   string `json:"status"`             // "fixed", "still_present", "dismissed", or "unclear"
+	Evidence string `json:"evidence,omitempty"` // concise code evidence supporting the status
 }
 
 // Output is the parsed Crush review output.

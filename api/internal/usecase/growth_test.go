@@ -42,12 +42,12 @@ func TestGrowthAdvisory(t *testing.T) {
 		base, current reviewScope
 		warn          bool
 	}{
-		{reviewScope{200, 100}, reviewScope{2100, 100}, false},
-		{reviewScope{200, 100}, reviewScope{399, 200}, false},
-		{reviewScope{200, 150}, reviewScope{500, 290}, false},
-		{reviewScope{10, 10}, reviewScope{109, 109}, false},
-		{reviewScope{0, 0}, reviewScope{200, 200}, false},
-		{reviewScope{360, 189}, reviewScope{2958, 1168}, true},
+		{reviewScope{total: 200, outsideTests: 100}, reviewScope{total: 2100, outsideTests: 100}, false},
+		{reviewScope{total: 200, outsideTests: 100}, reviewScope{total: 399, outsideTests: 200}, false},
+		{reviewScope{total: 200, outsideTests: 150}, reviewScope{total: 500, outsideTests: 290}, false},
+		{reviewScope{total: 10, outsideTests: 10}, reviewScope{total: 109, outsideTests: 109}, false},
+		{reviewScope{total: 0, outsideTests: 0}, reviewScope{total: 200, outsideTests: 200}, false},
+		{reviewScope{total: 360, outsideTests: 189}, reviewScope{total: 2958, outsideTests: 1168}, true},
 	} {
 		prev.FirstBody = tc.base.footer(false, "main")
 		info.Files = files(tc.current.outsideTests, tc.current.total-tc.current.outsideTests)
@@ -55,7 +55,7 @@ func TestGrowthAdvisory(t *testing.T) {
 			t.Errorf("%+v got %q", tc, got)
 		}
 	}
-	for _, bad := range []string{"", "<!-- elyoraa-size-v1 bad -->", reviewScope{1, 2}.footer(true, "main")} {
+	for _, bad := range []string{"", "<!-- elyoraa-size-v1 bad -->", reviewScope{total: 1, outsideTests: 2}.footer(true, "main")} {
 		prev.FirstBody = bad
 		if run(true) != "" {
 			t.Fatal("invalid baseline")
@@ -66,7 +66,7 @@ func TestGrowthAdvisory(t *testing.T) {
 func TestLegacyScope(t *testing.T) {
 	ignore := func(p string) bool { return p == "skip" }
 	raw := "5\t3\ta.go\n4\t1\ta_test.go\n4\t3\tui/__tests__/foo.ts\n4\t5\tapi/test_setup.py\n9\t0\tfoo.spec.tsx\n90\t8\tgenerated/api.go\n1\t2\tskip\n-\t-\timage.png\n"
-	if got := parseScope(raw, ignore); got != (reviewScope{38, 8}) {
+	if got := parseScope(raw, ignore); got != (reviewScope{total: 38, outsideTests: 8}) {
 		t.Fatal(got)
 	}
 	for _, bad := range []string{"invalid", "1\t2\told => new", "-1\t1\tx", "1\t0\t\"quoted\""} {

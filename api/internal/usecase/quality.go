@@ -3,46 +3,58 @@ package usecase
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
-// These checks establish traceability. Only a reviewer can establish that
-// the reported trigger is reachable and the proposed check is meaningful.
+// checkFindings validates both semantic completeness and exact inline locations.
+// Production review execution uses checkFindingSemantics + resolveReviewLocations
+// separately so valid findings outside GitHub's hunk context can publish in the
+// formal review body instead of forcing a partial review.
 func checkFindings(pr *github.PRInfo, review *domain.Output) string {
-	if strings.TrimSpace(review.HighSeveritySweep) == "" || strings.TrimSpace(review.Summary) == "" {
-		return "The assessment or high-impact check was missing."
+	if reason := checkFindingSemantics(review); reason != "" {
+		return reason
 	}
-	seen := make(map[domain.Comment]bool)
-	unique := make([]domain.Comment, 0, len(review.Comments))
-	for _, c := range review.Comments {
-		if !slices.Contains([]string{"high", "medium", "low"}, c.Severity) || c.Line <= 0 || strings.TrimSpace(c.Body) == "" || strings.TrimSpace(c.Verification) == "" {
-			return "A finding lacked a valid location, severity, explanation or regression check."
-		}
-		if strings.TrimSpace(c.RootCause) == "" || strings.TrimSpace(c.Baseline) == "" {
-			return "A finding lacked a root cause or comparison with the base revision."
-		}
-		if seen[c] {
-			continue
-		}
-		seen[c] = true
-		unique = append(unique, c)
-	}
-	if !github.ValidReviewLocations(pr.Files, unique) {
+	if !github.ValidReviewLocations(pr.Files, review.Comments) {
 		return "A finding could not be tied to the current diff. Check the reported locations."
 	}
-	review.Comments = unique
 	return ""
 }
 
-// Do not silently discard a saved blocker on a clean final answer.
-// Keep it as a lead for human review, never as an automatic verdict.
+// Do not silently discard a saved blocker on a clean final answer or when a
+// partial replacement omits an unretracted high/medium checkpoint.
+// Keep missing leads for human review, never as an automatic verdict.
 func checkSavedFindings(review, saved *domain.Output) string {
-	if saved != nil && len(saved.Comments) > 0 && len(review.Comments) == 0 {
+	if saved == nil || len(saved.Comments) == 0 {
+		return ""
+	}
+	if len(review.Comments) == 0 {
 		review.Comments = saved.Comments
 		return "The final answer omitted all checkpointed findings. Treat these leads as unconfirmed."
+	}
+	finalIDs := make([]DefectIdentity, 0, len(review.Comments))
+	for _, c := range review.Comments {
+		finalIDs = append(finalIDs, defectIDFromComment("", 0, c))
+	}
+	var missing []domain.Comment
+	for _, sc := range saved.Comments {
+		if sc.Severity != "high" && sc.Severity != "medium" {
+			continue
+		}
+		scID := defectIDFromComment("", 0, sc)
+		idx, conf := findBestDefectMatch(scID, finalIDs, nil)
+		if idx >= 0 && (conf == matchExact || conf == matchStrong) {
+			continue
+		}
+		if slices.Contains(review.Comments, sc) {
+			continue
+		}
+		missing = append(missing, sc)
+	}
+	if len(missing) > 0 {
+		review.Comments = append(review.Comments, missing...)
+		return "The final answer omitted one or more unretracted blocking checkpoints. Treat these leads as unconfirmed."
 	}
 	return ""
 }
@@ -98,16 +110,25 @@ type recheckedComment struct {
 }
 
 func mergeRecheck(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput) {
+	mergeRecheckWithFiles(prev, review, rec, nil)
+}
+
+func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) {
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
 		if i < len(rec.PriorFindings) {
 			got := rec.PriorFindings[i]
-			if got.Path == f.Path && got.Line == f.Line && (got.Status == "fixed" || got.Status == "still_present") {
+			if got.Path == f.Path && got.Line == f.Line && (got.Status == "fixed" || got.Status == "still_present" || got.Status == "unclear") {
 				pf = got
 			}
 		}
 		review.PriorFindings = append(review.PriorFindings, pf)
+	}
+	renames := buildRenameMap(files)
+	freshIDs := make([]DefectIdentity, 0, len(review.Comments))
+	for _, c := range review.Comments {
+		freshIDs = append(freshIDs, defectIDFromComment("", 0, c))
 	}
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
@@ -119,18 +140,43 @@ func mergeRecheck(prev *github.PreviousReview, review *domain.Output, rec *recon
 			continue
 		}
 		used[i] = true
-		if !slices.Contains(review.Comments, extra.Comment) {
-			review.Comments = append(review.Comments, extra.Comment)
+		if slices.Contains(review.Comments, extra.Comment) {
+			continue
 		}
+		// Deduplicate exact or unique strong matches against fresh findings so
+		// reworded or line-shifted equivalents are not reported twice. Ambiguous
+		// matches remain separate.
+		extraID := defectIDFromComment("", 0, extra.Comment)
+		if idx, conf := findBestDefectMatch(extraID, freshIDs, renames); idx >= 0 && (conf == matchExact || conf == matchStrong) {
+			continue
+		}
+		review.Comments = append(review.Comments, extra.Comment)
+		freshIDs = append(freshIDs, extraID)
 	}
 }
 
 // Publication policy is independent of the model's choice of wording.
+// Fail closed on unknown or malformed severity: never authorize APPROVE.
 func verdict(rc domain.RepoConfig, comments []domain.Comment) (event, outcome string) {
+	invalidSeverity := false
 	for _, c := range comments {
-		if c.Severity == "high" || rc.BlockOnSeverity == "low" || c.Severity == "medium" && rc.BlockOnSeverity != "high" {
+		switch c.Severity {
+		case "high":
 			return "REQUEST_CHANGES", "changes_requested"
+		case "medium":
+			if rc.BlockOnSeverity != "high" {
+				return "REQUEST_CHANGES", "changes_requested"
+			}
+		case "low":
+			if rc.BlockOnSeverity == "low" {
+				return "REQUEST_CHANGES", "changes_requested"
+			}
+		default:
+			invalidSeverity = true
 		}
+	}
+	if invalidSeverity {
+		return "COMMENT", "commented"
 	}
 	if rc.AutoApprove {
 		return "APPROVE", "approved"

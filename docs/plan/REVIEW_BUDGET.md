@@ -1,5 +1,7 @@
 # Review budget and independence
 
+> **Review Intelligence V2 update (2026-12-19):** See [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md), [REVIEW_INTELLIGENCE_RESEARCH.md](REVIEW_INTELLIGENCE_RESEARCH.md), and [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md) for verified citations, risk-aware coverage ordering, explicit `.gitattributes` negation, binary-file separation, deterministic defect-lifecycle matching, timeout taxonomy, and `reviewscore` V2.
+
 ## Why this workflow
 
 [ContextCRBench](https://arxiv.org/abs/2511.07017) found useful gains from

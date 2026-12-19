@@ -2,6 +2,8 @@
 
 December 19, 2026
 
+> **Review Intelligence V2 update:** Subsequent V2 safeguards (explicit `.gitattributes` negation, binary-asset separation, UTF-8 rune checks, blocking-checkpoint partial omission checks, fail-closed `verdict`, dismissal rediscovery transparency, deterministic defect identity/lifecycle, timeout categorization, `EffectiveModel()` calibration, migration `006`, bounded Prometheus metrics, and `reviewscore` V2) are documented in [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md) and [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md). For mention acknowledgement, Check Run lifecycle, location recovery, and publication reliability (PR #303 and PR #290), see [MENTION_AND_PUBLICATION_RELIABILITY.md](MENTION_AND_PUBLICATION_RELIABILITY.md).
+
 ## Incident and reproduction
 
 Four partial comments reported a truncated file list.

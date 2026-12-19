@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,9 +45,10 @@ type PRInfo struct {
 	PatchTooBig bool
 	// FilesTruncated is true when the changed-file list hit the maxFiles cap,
 	// so the real PR size is larger than what Files describes.
-	ReviewableFiles int
-	FilesTruncated  bool
-	ChangedFiles    int
+	ReviewableFiles    int
+	FilesTruncated     bool
+	ChangedFiles       int
+	ExclusionsResolved bool // true once default-branch exclusion policy (incl. .gitattributes negation) populated MetadataOnly
 }
 
 // FileInfo holds per-file diff data.
@@ -268,9 +268,11 @@ func (c *Client) PostReview(ctx context.Context, installationID int64, owner, re
 
 // FileComment is a comment mapped to a diff line.
 type FileComment struct {
-	Path string
-	Line int
-	Body string
+	Path      string
+	Side      string // "RIGHT" (default) or "LEFT"
+	StartLine int    // optional multi-line start
+	Line      int
+	Body      string
 }
 
 // IssueComment is a single comment on an issue (or PR conversation).
@@ -556,12 +558,18 @@ type PriorReply struct {
 
 // PriorFinding is one inline comment left by a previous bot review.
 type PriorFinding struct {
-	Historical bool
-	Path       string
-	Line       int
-	Body       string
-	Outdated   bool // the diff moved since the comment was posted
-	Replies    []PriorReply
+	CommentID      int64
+	ReviewID       int64
+	Historical     bool
+	Path           string
+	Line           int
+	Body           string
+	Outdated       bool // the diff moved since the comment was posted
+	Replies        []PriorReply
+	DismissedBy    string
+	DismissedAssoc string
+	DismissedAt    time.Time
+	DismissedRev   string
 }
 
 // ReviewRound records just the facts needed to detect repeated feedback.
@@ -584,6 +592,7 @@ type PreviousReview struct {
 	SubmittedAt time.Time
 	Findings    []PriorFinding
 	Older       []PriorFinding
+	Dismissed   []PriorFinding // kept strictly for post-discovery transparency; never sent to discovery
 }
 
 // GetPreviousReview returns the most recent bot-authored review on the PR
@@ -691,13 +700,21 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			comments = append(comments, roots...)
 		}
 	}
-	dismissed := map[int64]bool{}
+	reviewCommit := map[int64]string{}
+	for _, v := range reviews {
+		reviewCommit[v.GetID()] = v.GetCommitID()
+	}
+	type dismissalMeta struct {
+		by, assoc string
+		at        time.Time
+	}
+	dismissed := map[int64]dismissalMeta{}
 	replies := map[int64][]PriorReply{}
 	for _, cm := range comments {
-		if parent := cm.GetInReplyTo(); parent != 0 && strings.EqualFold(strings.TrimSpace(cm.GetBody()), "@"+botHandle+" /dismiss") {
+		if parent := cm.GetInReplyTo(); parent != 0 && isDismissCommand(cm.GetBody(), botHandle) {
 			switch cm.GetAuthorAssociation() {
 			case "MEMBER", "OWNER", "COLLABORATOR":
-				dismissed[parent] = true
+				dismissed[parent] = dismissalMeta{by: cm.GetUser().GetLogin(), assoc: cm.GetAuthorAssociation(), at: cm.GetCreatedAt().Time}
 			}
 		}
 		if parent := cm.GetInReplyTo(); parent != 0 && len(replies[parent]) < 3 {
@@ -709,16 +726,31 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	for _, cm := range comments {
 		id := cm.GetPullRequestReviewID()
 		round, known := ids[id]
-		if dismissed[cm.GetID()] || cm.GetInReplyTo() != 0 || !known || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
+		if cm.GetInReplyTo() != 0 || !known || !isOurBot(cm.GetUser().GetLogin()) || seen[cm.GetID()] {
 			continue
 		}
 		seen[cm.GetID()] = true
-		out.Rounds[round].Paths[cm.GetPath()] = true
 		line := cm.GetLine()
 		if line == 0 {
 			line = cm.GetOriginalLine()
 		}
-		finding := PriorFinding{Path: cm.GetPath(), Line: line, Body: boundedFeedback(cm.GetBody(), 4096), Outdated: cm.Position == nil, Historical: id != latest.GetID()}
+		finding := PriorFinding{
+			CommentID: cm.GetID(), ReviewID: id,
+			Path: cm.GetPath(), Line: line,
+			Body: boundedFeedback(cm.GetBody(), 4096), Outdated: cm.Position == nil,
+			Historical: id != latest.GetID(),
+		}
+		if dm, ok := dismissed[cm.GetID()]; ok {
+			finding.DismissedBy = dm.by
+			finding.DismissedAssoc = dm.assoc
+			finding.DismissedAt = dm.at
+			finding.DismissedRev = reviewCommit[id]
+			if len(out.Dismissed) < maxFindings {
+				out.Dismissed = append(out.Dismissed, finding)
+			}
+			continue
+		}
+		out.Rounds[round].Paths[cm.GetPath()] = true
 		if finding.Historical {
 			if len(out.Older) < maxFindings {
 				out.Older = append(out.Older, finding)
@@ -729,6 +761,16 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		}
 	}
 	return out, nil
+}
+
+// isDismissCommand reports whether body starts with an authorized "@bot /dismiss"
+// command (optionally followed by whitespace and a short rationale).
+func isDismissCommand(body, botHandle string) bool {
+	if botHandle == "" {
+		return false
+	}
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(body)))
+	return len(fields) >= 2 && fields[0] == "@"+strings.ToLower(strings.TrimPrefix(botHandle, "@")) && fields[1] == "/dismiss"
 }
 
 func boundedFeedback(s string, limit int) string {
@@ -789,20 +831,31 @@ func ValidReviewLocations(files []*FileInfo, comments []domain.Comment) bool {
 	return true
 }
 
-// MapCommentsToPositions maps review comments (path+new line) to GitHub diff positions.
+// MapCommentsToPositions maps review comments (path+side+line) to GitHub diff positions.
 func (c *Client) MapCommentsToPositions(files []*FileInfo, comments []domain.Comment) []FileComment {
-	lineSet := buildLineSet(files)
+	sideLines := BuildSideLineSet(files)
 	out := make([]FileComment, 0, len(comments))
 	for _, cm := range comments {
-		key := positionKey{path: cm.Path, line: cm.Line}
-		if !lineSet[key] {
+		side := strings.ToUpper(strings.TrimSpace(cm.Side))
+		if side != "LEFT" {
+			side = "RIGHT"
+		}
+		key := SideLineKey{Path: cm.Path, Side: side, Line: cm.Line}
+		if _, ok := sideLines[key]; !ok {
 			continue
 		}
-		out = append(out, FileComment{
+		fc := FileComment{
 			Path: cm.Path,
+			Side: side,
 			Line: cm.Line,
 			Body: fmt.Sprintf("**%s**: %s", strings.ToUpper(cm.Severity), cm.Markdown()),
-		})
+		}
+		if cm.StartLine > 0 && cm.StartLine < cm.Line {
+			if _, ok := sideLines[SideLineKey{Path: cm.Path, Side: side, Line: cm.StartLine}]; ok {
+				fc.StartLine = cm.StartLine
+			}
+		}
+		out = append(out, fc)
 	}
 	// Sort by path then line for deterministic output.
 	sort.Slice(out, func(i, j int) bool {
@@ -820,59 +873,16 @@ type positionKey struct {
 }
 
 // buildLineSet returns the set of (path, line) pairs that exist in the
-// diff's new side. A comment can be posted on any of these lines using
-// the Side+Line form.
+// diff's new side, delegating to BuildSideLineSet so CRLF, no-newline markers,
+// and zero-length hunks are handled consistently everywhere.
 func buildLineSet(files []*FileInfo) map[positionKey]bool {
 	m := make(map[positionKey]bool)
-	for _, f := range files {
-		if f.Patch == "" {
-			continue
-		}
-		newLine := 0
-		lines := strings.Split(f.Patch, "\n")
-		inHunk := false
-		for _, line := range lines {
-			if strings.HasPrefix(line, "@@") {
-				inHunk = true
-				newLine, _ = parseHunkNewStart(line)
-				continue
-			}
-			if !inHunk || line == "" {
-				continue
-			}
-			switch {
-			case strings.HasPrefix(line, "+"):
-				m[positionKey{path: f.Path, line: newLine}] = true
-				newLine++
-			case strings.HasPrefix(line, " "):
-				m[positionKey{path: f.Path, line: newLine}] = true
-				newLine++
-			case strings.HasPrefix(line, "-"):
-				// removed line, no new line number
-			}
+	for k := range BuildSideLineSet(files) {
+		if k.Side == "RIGHT" {
+			m[positionKey{path: k.Path, line: k.Line}] = true
 		}
 	}
 	return m
-}
-
-func parseHunkNewStart(header string) (int, error) {
-	// header format: "@@ -oldStart,oldCount +newStart,newCount @@"
-	parts := strings.Split(header, " ")
-	for i, p := range parts {
-		if strings.HasPrefix(p, "+") && i > 0 {
-			p = strings.TrimPrefix(p, "+")
-			p = strings.TrimSuffix(p, ",")
-			if idx := strings.Index(p, ","); idx > 0 {
-				p = p[:idx]
-			}
-			n, err := strconv.Atoi(p)
-			if err != nil {
-				return 0, err
-			}
-			return n, nil
-		}
-	}
-	return 0, fmt.Errorf("no new hunk start")
 }
 
 // FindMarkedIssue resolves an uncertain write without issuing another POST.

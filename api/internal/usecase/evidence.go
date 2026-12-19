@@ -24,7 +24,7 @@ func (p *reviewProgress) requirePatches(pr *github.PRInfo, missing []string) {
 		if _, ok := p.patches[file.Path]; !ok {
 			continue
 		}
-		if omitPatch(file) || file.Additions+file.Deletions == 0 && file.Patch == "" {
+		if omitFilePatch(pr, file) || isBinaryFile(file) || file.Additions+file.Deletions == 0 && file.Patch == "" {
 			delete(p.patches, file.Path)
 			continue
 		}
@@ -68,8 +68,8 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 	if !p.isChangedPath(path) || !fs.ValidPath(path) || path == "." || crushSensitivePath(path) {
 		return "", errors.New("invalid diff path")
 	}
-	patch := p.patches[path]
 	p.mu.Lock()
+	patch := p.patches[path]
 	if p.cachedPath == path {
 		patch = p.cachedDiff
 	}
@@ -93,10 +93,16 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 const diffPageBytes = 64 << 10
 
 func (p *reviewProgress) diffPage(path, patch string, offset int64) (string, error) {
+	if !utf8.ValidString(patch) {
+		return "", errors.New("invalid patch encoding")
+	}
 	if offset < 0 || offset >= int64(len(patch)) {
 		return "", errors.New("invalid patch offset")
 	}
 	start := int(offset)
+	if !utf8.RuneStart(patch[start]) {
+		return "", errors.New("offset must align to a UTF-8 character boundary")
+	}
 	end := min(len(patch), start+diffPageBytes)
 	for end > start && end < len(patch) && !utf8.RuneStart(patch[end]) {
 		end--

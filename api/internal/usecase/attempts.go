@@ -25,6 +25,29 @@ func (r *ReviewUsecase) recordAttempt(a queue.ReviewAttempt, err error) {
 	a.ElapsedMS = time.Since(a.Started).Milliseconds()
 	if r.metrics != nil {
 		r.metrics.IncReviewOutcome(a.Outcome)
+		if a.TimeoutCategory != "" && a.TimeoutCategory != timeoutNone {
+			r.metrics.IncTimeoutCategory(a.TimeoutCategory)
+		}
+		for range a.Retractions {
+			r.metrics.IncCheckpointRetraction()
+		}
+		for range a.Fixed {
+			r.metrics.IncRecheckStatus(lifecycleFixed)
+		}
+		for range a.StillPresent {
+			r.metrics.IncRecheckStatus(lifecycleStillPresent)
+		}
+		for range a.Unclear {
+			r.metrics.IncRecheckStatus(lifecycleUnclear)
+		}
+		for state, n := range a.LifecycleCounts {
+			for range n {
+				r.metrics.IncLifecycleState(state)
+			}
+		}
+		r.metrics.IncReviewTokens("input", a.InputTokens)
+		r.metrics.IncReviewTokens("output", a.OutputTokens)
+		r.metrics.IncReviewTokens("cached", a.CachedTokens)
 	}
 	if r.q == nil {
 		return
@@ -72,9 +95,14 @@ func reviewEvidence(a *queue.ReviewAttempt, out *domain.Output, freshCount int) 
 
 func calibrationRate(ctx context.Context, store *queue.Journal, repo, model string, fallback int) int {
 	if model == "" {
-		recent, err := store.Recent(ctx, "", 0, 1)
-		if err == nil && len(recent) > 0 {
-			model = recent[0].ResolvedModel
+		recent, err := store.Recent(ctx, "", 0, 20)
+		if err == nil {
+			for _, row := range recent {
+				if m := row.EffectiveModel(); m != "" {
+					model = m
+					break
+				}
+			}
 		}
 	}
 	local, err := store.ForModel(ctx, repo, model, calibrationWindow*2)
@@ -118,7 +146,12 @@ func historyRate(history []queue.ReviewAttempt, baseline int) int {
 		case "approved", "commented", "changes_requested":
 			rates = append(rates, int(int64(a.Effort)*60000/a.ModelMS))
 		case "timeout":
-			pressure++
+			// Only genuine budget/model timeouts provide valid right-censored
+			// duration pressure; cancellations, supersessions, shutdowns, and
+			// provider/attempt failures are excluded.
+			if a.TimeoutCategory == "" || isGenuineBudgetFailure(a.TimeoutCategory) {
+				pressure++
+			}
 		case "partial":
 			if a.BudgetMinutes > 0 && a.ModelMS >= (time.Duration(a.BudgetMinutes)*time.Minute*4/5).Milliseconds() {
 				pressure++
