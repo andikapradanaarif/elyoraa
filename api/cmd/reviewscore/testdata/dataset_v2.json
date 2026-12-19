@@ -1,0 +1,75 @@
+{
+  "schema_version": "v2",
+  "name": "synthetic-ci-fixtures",
+  "cases": [
+    {
+      "id": "fixture-repo-a-pr1-r1",
+      "round": 1,
+      "input": {
+        "repo": "example/alpha",
+        "pr": 1,
+        "base_sha": "1111111111111111111111111111111111111111",
+        "head_sha": "2222222222222222222222222222222222222222",
+        "title": "Add idempotent retry queue",
+        "body": "Handles duplicate delivery and worker restart.",
+        "manifest": [
+          {"path": "queue/worker.go", "additions": 85, "deletions": 10, "status": "modified"},
+          {"path": "queue/store.go", "additions": 40, "deletions": 5, "status": "modified"}
+        ],
+        "budget_minutes": 15
+      },
+      "ground_truth": {
+        "defects": [
+          {"id": "d1", "severity": "high", "path": "queue/worker.go", "line": 42, "family": "retry-idempotency", "root_cause": "non-atomic claim check", "introduced_rev": "2222222222222222222222222222222222222222"},
+          {"id": "d2", "severity": "medium", "path": "queue/store.go", "line": 19, "family": "retry-idempotency", "root_cause": "expired key counted as active", "introduced_rev": "2222222222222222222222222222222222222222"}
+        ],
+        "false_positives": ["fp-style-1"],
+        "adjudication_confidence": "high",
+        "future_revisions": ["3333333333333333333333333333333333333333"]
+      }
+    },
+    {
+      "id": "fixture-repo-a-pr1-r2",
+      "round": 2,
+      "input": {
+        "repo": "example/alpha",
+        "pr": 1,
+        "base_sha": "1111111111111111111111111111111111111111",
+        "head_sha": "3333333333333333333333333333333333333333",
+        "title": "Add idempotent retry queue",
+        "manifest": [
+          {"path": "queue/worker.go", "additions": 95, "deletions": 12, "status": "modified"},
+          {"path": "queue/store.go", "additions": 50, "deletions": 8, "status": "modified"}
+        ],
+        "budget_minutes": 15
+      },
+      "ground_truth": {
+        "defects": [
+          {"id": "d2", "severity": "medium", "path": "queue/store.go", "line": 19, "family": "retry-idempotency", "root_cause": "expired key counted as active", "introduced_rev": "2222222222222222222222222222222222222222"}
+        ],
+        "adjudication_confidence": "high",
+        "future_revisions": ["4444444444444444444444444444444444444444"]
+      }
+    },
+    {
+      "id": "fixture-repo-b-pr2-r1",
+      "round": 1,
+      "input": {
+        "repo": "example/beta",
+        "pr": 2,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "title": "Clean config refactor",
+        "manifest": [
+          {"path": "config/load.go", "additions": 30, "deletions": 20, "status": "modified"}
+        ],
+        "budget_minutes": 15
+      },
+      "ground_truth": {
+        "clean": true,
+        "false_positives": ["fp-beta-1"],
+        "adjudication_confidence": "high"
+      }
+    }
+  ]
+}

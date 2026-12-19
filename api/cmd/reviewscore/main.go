@@ -82,8 +82,14 @@ func score(rows []queue.ReviewAttempt, truth labels) (result, error) {
 }
 
 func run() error {
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "evaluate", "compare", "report", "replay", "backtest":
+			return runSubcommand(os.Args[1], os.Args[2:])
+		}
+	}
 	if len(os.Args) != 2 {
-		return errors.New("usage: reviewscore labels.json < attempts.json")
+		return errors.New("usage: reviewscore labels.json < attempts.json | reviewscore <evaluate|compare|report|replay|backtest> [flags]")
 	}
 	var input struct {
 		Attempts []queue.ReviewAttempt `json:"attempts"`

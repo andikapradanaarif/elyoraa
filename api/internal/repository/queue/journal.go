@@ -48,10 +48,49 @@ type ReviewAttempt struct {
 	Reviewed       int       `json:"reviewed"`
 	Fresh          int       `json:"fresh"`
 	Rechecked      int       `json:"rechecked"`
-	Fixed          int       `json:"fixed"`
-	StillPresent   int       `json:"still_present"`
-	Unclear        int       `json:"unclear"`
-	Causes         []string  `json:"causes,omitempty"`
+	Fixed                 int            `json:"fixed"`
+	StillPresent          int            `json:"still_present"`
+	Unclear               int            `json:"unclear"`
+	Causes                []string       `json:"causes,omitempty"`
+	PrepMS                int64          `json:"prep_ms,omitempty"`
+	PublishMS             int64          `json:"publish_ms,omitempty"`
+	TimeoutCategory       string         `json:"timeout_category,omitempty"`
+	RecheckState          string         `json:"recheck_state,omitempty"`
+	BinaryFiles           int            `json:"binary_files,omitempty"`
+	HighRiskFiles         int            `json:"high_risk_files,omitempty"`
+	EvidenceComplete      bool           `json:"evidence_complete,omitempty"`
+	PredictedMinutes      int            `json:"predicted_minutes,omitempty"`
+	CalibrationErrorMin   *float64       `json:"calibration_error_min,omitempty"`
+	DismissedRediscovered int            `json:"dismissed_rediscovered,omitempty"`
+	LifecycleCounts       map[string]int `json:"lifecycle_counts,omitempty"`
+	WebhookReceivedAt     *time.Time     `json:"webhook_received_at,omitempty"`
+	QueuedAt              *time.Time     `json:"queued_at,omitempty"`
+	AckedAt               *time.Time     `json:"acked_at,omitempty"`
+	PublishedAt           *time.Time     `json:"published_at,omitempty"`
+	OriginalFindings      int            `json:"original_findings,omitempty"`
+	InlineFindings        int            `json:"inline_findings,omitempty"`
+	SummaryFindings       int            `json:"summary_findings,omitempty"`
+	UnresolvedFindings    int            `json:"unresolved_findings,omitempty"`
+	LocationRecovery      []LocationDiag `json:"location_recovery,omitempty"`
+}
+
+// LocationDiag stores minimal location-resolution diagnostics (no source code).
+type LocationDiag struct {
+	OriginalPath string `json:"original_path"`
+	OriginalLine int    `json:"original_line"`
+	ResolvedPath string `json:"resolved_path,omitempty"`
+	ResolvedLine int    `json:"resolved_line,omitempty"`
+	Result       string `json:"result"`
+	Method       string `json:"method,omitempty"`
+}
+
+// EffectiveModel returns the resolved runtime model identifier when available,
+// falling back to the configured model name.
+func (a ReviewAttempt) EffectiveModel() string {
+	if a.ResolvedModel != "" {
+		return a.ResolvedModel
+	}
+	return a.Model
 }
 
 // Journal uses the same persistence boundary as the queue. Claims do not
@@ -213,7 +252,7 @@ func (j *Journal) recent(ctx context.Context, repo string, number, limit int, mo
 	limit = min(max(1, limit), 500)
 	out := make([]ReviewAttempt, 0, limit)
 	add := func(a ReviewAttempt) {
-		if (model == nil || a.Model == *model) && (repo == "" || a.Repo == repo) && (number == 0 || a.Number == number) {
+		if (model == nil || a.EffectiveModel() == *model) && (repo == "" || a.Repo == repo) && (number == 0 || a.Number == number) {
 			out = append(out, a)
 		}
 	}
@@ -227,7 +266,7 @@ func (j *Journal) recent(ctx context.Context, repo string, number, limit int, mo
 	}
 	switch {
 	case j.pool != nil:
-		rows, err := j.pool.Query(ctx, "SELECT payload FROM review_attempts WHERE ($1::text='' OR repo=$1) AND ($2::int=0 OR pr_number=$2) AND ($4::text IS NULL OR coalesce(payload->>'model','')=$4) ORDER BY id DESC LIMIT $3", repo, number, limit, model)
+		rows, err := j.pool.Query(ctx, "SELECT payload FROM review_attempts WHERE ($1::text='' OR repo=$1) AND ($2::int=0 OR pr_number=$2) AND ($4::text IS NULL OR coalesce(nullif(payload->>'resolved_model',''),payload->>'model','')=$4) ORDER BY id DESC LIMIT $3", repo, number, limit, model)
 		if err != nil {
 			return nil, err
 		}

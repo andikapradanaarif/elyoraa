@@ -1,0 +1,61 @@
+{
+  "schema_version": "v2",
+  "variant": "baseline",
+  "model": "fixture-model",
+  "prompt_version": "v1",
+  "cases": [
+    {
+      "case_id": "fixture-repo-a-pr1-r1",
+      "repo": "example/alpha",
+      "pr": 1,
+      "round": 1,
+      "head_sha": "2222222222222222222222222222222222222222",
+      "complete": true,
+      "evidence_done": 2,
+      "evidence_total": 2,
+      "usage_reported": true,
+      "input_tokens": 20000,
+      "output_tokens": 4000,
+      "tool_calls": 10,
+      "model_ms": 60000,
+      "elapsed_ms": 62000,
+      "findings": [
+        {"defect_id": "d1", "label": "valid", "severity": "high", "path": "queue/worker.go", "line": 42},
+        {"label": "false_positive", "severity": "medium", "path": "queue/worker.go", "line": 12, "normalized_id": "fp-style-1"}
+      ]
+    },
+    {
+      "case_id": "fixture-repo-a-pr1-r2",
+      "repo": "example/alpha",
+      "pr": 1,
+      "round": 2,
+      "head_sha": "3333333333333333333333333333333333333333",
+      "complete": true,
+      "evidence_done": 2,
+      "evidence_total": 2,
+      "usage_reported": true,
+      "input_tokens": 22000,
+      "output_tokens": 4500,
+      "tool_calls": 12,
+      "model_ms": 65000,
+      "elapsed_ms": 67000,
+      "failure_cause": "reviewer_miss",
+      "findings": [
+        {"defect_id": "d2", "label": "valid", "lifecycle": "previously_missed", "severity": "medium", "path": "queue/store.go", "line": 19}
+      ]
+    },
+    {
+      "case_id": "fixture-repo-b-pr2-r1",
+      "repo": "example/beta",
+      "pr": 2,
+      "round": 1,
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "complete": true,
+      "evidence_done": 1,
+      "evidence_total": 1,
+      "findings": [
+        {"label": "unadjudicated", "severity": "low", "path": "config/load.go", "line": 8}
+      ]
+    }
+  ]
+}

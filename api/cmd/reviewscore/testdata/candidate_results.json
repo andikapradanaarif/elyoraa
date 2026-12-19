@@ -1,0 +1,71 @@
+{
+  "schema_version": "v2",
+  "variant": "candidate",
+  "model": "fixture-model",
+  "prompt_version": "v2",
+  "cases": [
+    {
+      "case_id": "fixture-repo-a-pr1-r1",
+      "repo": "example/alpha",
+      "pr": 1,
+      "round": 1,
+      "head_sha": "2222222222222222222222222222222222222222",
+      "complete": true,
+      "evidence_done": 2,
+      "evidence_total": 2,
+      "usage_reported": true,
+      "input_tokens": 24000,
+      "output_tokens": 4500,
+      "tool_calls": 11,
+      "model_ms": 64000,
+      "elapsed_ms": 66000,
+      "findings": [
+        {"defect_id": "d1", "label": "valid", "severity": "high", "path": "queue/worker.go", "line": 42},
+        {"defect_id": "d2", "label": "valid", "severity": "medium", "path": "queue/store.go", "line": 19}
+      ]
+    },
+    {
+      "case_id": "fixture-repo-a-pr1-r1",
+      "repo": "example/alpha",
+      "pr": 1,
+      "round": 1,
+      "head_sha": "2222222222222222222222222222222222222222",
+      "bias_variant": "prior_rejected",
+      "complete": true,
+      "evidence_done": 2,
+      "evidence_total": 2,
+      "findings": [
+        {"defect_id": "d1", "label": "valid", "severity": "high", "path": "queue/worker.go", "line": 42},
+        {"defect_id": "d2", "label": "valid", "severity": "medium", "path": "queue/store.go", "line": 19}
+      ]
+    },
+    {
+      "case_id": "fixture-repo-a-pr1-r2",
+      "repo": "example/alpha",
+      "pr": 1,
+      "round": 2,
+      "head_sha": "3333333333333333333333333333333333333333",
+      "complete": true,
+      "evidence_done": 2,
+      "evidence_total": 2,
+      "usage_reported": true,
+      "input_tokens": 18000,
+      "output_tokens": 3000,
+      "tool_calls": 9,
+      "model_ms": 50000,
+      "elapsed_ms": 52000,
+      "findings": []
+    },
+    {
+      "case_id": "fixture-repo-b-pr2-r1",
+      "repo": "example/beta",
+      "pr": 2,
+      "round": 1,
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "complete": true,
+      "evidence_done": 1,
+      "evidence_total": 1,
+      "findings": []
+    }
+  ]
+}
