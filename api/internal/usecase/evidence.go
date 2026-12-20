@@ -196,6 +196,9 @@ func (p *reviewProgress) acceptPage(ctx context.Context, session uint64, path, p
 			delete(p.sessionOffsets, path)
 			delete(p.offsets, path)
 			p.completedPatches[path] = true
+			if p.sessionDelivered != nil {
+				p.sessionDelivered[path] = true
+			}
 		} else {
 			p.sessionOffsets[path] = max(next, end)
 		}

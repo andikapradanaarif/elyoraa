@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
@@ -24,8 +25,7 @@ func (p *reviewProgress) stageRecovery(obj recoveryObjective) (*reviewProgress, 
 		paths:            maps.Clone(p.paths), comments: cloneComments(p.comments),
 		checkpoints:   make(map[string]*checkpointRecord, len(p.checkpoints)),
 		checkpointSeq: p.checkpointSeq, observation: p.observation, retractions: p.retractions,
-		recoveryPasses: obj.continuation() && len(obj.MissingPasses) > 0,
-		recoveryKind:   obj.Kind, recoveryCheckpointIDs: make(map[string]bool),
+		recoveryKind: obj.Kind, recoveryCheckpointIDs: make(map[string]bool),
 	}
 	for _, id := range obj.CheckpointIDs {
 		stage.recoveryCheckpointIDs[id] = true
@@ -122,6 +122,8 @@ func mergeRecoveryOutput(base, delta *domain.Output, ledger []checkpointRecord, 
 	}
 	out := cloneOutput(base)
 	out.UnresolvedWork = out.UnresolvedWork || delta.UnresolvedWork
+	out.OutstandingFiles = unionStrings(out.OutstandingFiles, delta.OutstandingFiles)
+	out.OutstandingPasses = unionStrings(out.OutstandingPasses, delta.OutstandingPasses)
 	if out.Comments == nil {
 		out.Comments = []domain.Comment{}
 	}
@@ -138,14 +140,22 @@ func mergeRecoveryOutput(base, delta *domain.Output, ledger []checkpointRecord, 
 		}
 		out.FilesReviewed = unionStrings(base.FilesReviewed, delta.FilesReviewed)
 		out.PassesCompleted = unionStrings(base.PassesCompleted, delta.PassesCompleted)
+		out.OutstandingFiles = unionStrings(delta.OutstandingFiles, slices.DeleteFunc(out.OutstandingFiles, func(path string) bool {
+			return slices.Contains(obj.MissingFiles, path) && slices.Contains(delta.FilesReviewed, path)
+		}))
+		out.OutstandingPasses = unionStrings(delta.OutstandingPasses, slices.DeleteFunc(out.OutstandingPasses, func(pass string) bool {
+			return slices.Contains(obj.MissingPasses, pass) && slices.Contains(delta.PassesCompleted, pass)
+		}))
 		out.Partial = delta.Partial
 		out.Summary = appendAssessment(base.Summary, delta.Summary)
-		out.HighSeveritySweep = appendAssessment(base.HighSeveritySweep, delta.HighSeveritySweep)
+		if obj.SweepNeeded && strings.TrimSpace(delta.HighSeveritySweep) != "" {
+			out.HighSeveritySweep = delta.HighSeveritySweep
+		}
 		for _, c := range delta.Comments {
 			if containsComment(out.Comments, c) {
 				continue
 			}
-			if len(obj.MissingPasses) == 0 && !slices.Contains(obj.MissingFiles, c.Path) {
+			if !slices.Contains(obj.InspectionPaths, c.Path) && !slices.Contains(obj.MissingFiles, c.Path) {
 				return nil, fmt.Errorf("new finding at %s outside continuation scope", c.Path)
 			}
 			if !slices.ContainsFunc(pr.Files, func(f *github.FileInfo) bool { return f.Path == c.Path }) {
@@ -208,9 +218,6 @@ func mergeRecoveryOutput(base, delta *domain.Output, ledger []checkpointRecord, 
 	if out.Summary == "" {
 		out.Summary = delta.Summary
 	}
-	if out.HighSeveritySweep == "" {
-		out.HighSeveritySweep = delta.HighSeveritySweep
-	}
 	return out, nil
 }
 
@@ -223,6 +230,9 @@ func (p *reviewProgress) partialSnapshot(out *domain.Output) *domain.Output {
 	}
 	copy := cloneOutput(out)
 	copy.Partial = true
+	copy.FilesReviewed = slices.DeleteFunc(copy.FilesReviewed, func(path string) bool {
+		return slices.Contains(copy.OutstandingFiles, path)
+	})
 	p.includeUnconfirmed(copy)
 	p.unseen(copy)
 	return copy
@@ -303,4 +313,32 @@ func (p *reviewProgress) retainContinuationLeads(base, response *domain.Output, 
 		p.comments = append(p.comments, c)
 		active++
 	}
+}
+
+func (p *reviewProgress) validateInspectionEvidence(base, delta *domain.Output, obj recoveryObjective) error {
+	if !obj.continuation() {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	claimsPass := slices.ContainsFunc(obj.MissingPasses, func(pass string) bool {
+		return slices.Contains(delta.PassesCompleted, pass)
+	})
+	claimsSweep := obj.SweepNeeded && strings.TrimSpace(delta.HighSeveritySweep) != ""
+	if claimsPass || claimsSweep {
+		if len(obj.InspectionPaths) == 0 {
+			return errors.New("substantive audit completion has no reviewable diff scope")
+		}
+		for _, path := range obj.InspectionPaths {
+			if !p.sessionDelivered[path] {
+				return fmt.Errorf("substantive audit completion lacks current-session diff for %s", path)
+			}
+		}
+	}
+	for _, path := range base.OutstandingFiles {
+		if slices.Contains(obj.MissingFiles, path) && slices.Contains(delta.FilesReviewed, path) && !p.sessionDelivered[path] {
+			return fmt.Errorf("explicitly outstanding file %s lacks current-session diff", path)
+		}
+	}
+	return nil
 }

@@ -92,7 +92,7 @@ func TestReviewRecoveryPreservesConfirmedCheckpoint(t *testing.T) {
 	if err := os.Mkdir(worktree, 0755); err != nil {
 		t.Fatal(err)
 	}
-	base := &domain.Output{Comments: []domain.Comment{{Path: "a.go", Line: 3, Severity: "high", RootCause: "race on shared cache", Body: "Concurrent cache writes panic"}}}
+	base := &domain.Output{HighSeveritySweep: "checked shared cache concurrency", Comments: []domain.Comment{{Path: "a.go", Line: 3, Severity: "high", RootCause: "race on shared cache", Body: "Concurrent cache writes panic"}}}
 	budget := testRecoveryBudget(1)
 	obs := &queue.ReviewAttempt{Tries: 3, ModelMS: 100, InputTokens: 100, OutputTokens: 50, CachedTokens: 10, UsageReports: 1}
 	p.observation = obs
@@ -389,7 +389,7 @@ func TestCoverageContinuationRequiresMeasurableTargetedEvidence(t *testing.T) {
 		Comments:        []domain.Comment{},
 	}
 	candidate := &domain.Output{
-		Summary: "complete", HighSeveritySweep: "checked generated contract and all risk passes",
+		Summary: "complete", HighSeveritySweep: base.HighSeveritySweep,
 		FilesReviewed: []string{
 			"backend/internal/usecase/merchant_qr_sale_usecase.go",
 			"contract/src/generated/openapi.ts",

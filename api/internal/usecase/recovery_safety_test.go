@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
@@ -336,7 +337,7 @@ func TestRecoveryPromptScopedInputs(t *testing.T) {
 func TestExplicitIncompleteFieldsCannotApprove(t *testing.T) {
 	for _, extra := range []string{`"remaining_files":["a.go"]`, `"coverage_complete":false`, `"inspection_incomplete":true`} {
 		out, err := parseReviewOutput(`{"partial":false,"comments":[],` + extra + `}`)
-		if err != nil || !out.Partial || !out.UnresolvedWork {
+		if err != nil || !out.Partial || !outstandingReviewWork(out) {
 			t.Fatalf("ignored explicit incomplete work: %s, %v", extra, err)
 		}
 	}
@@ -382,5 +383,53 @@ func TestContinuationCannotEraseDeclaredUncertainty(t *testing.T) {
 	next, err := mergeRecoveryOutput(base, delta, nil, pr, recoveryObjective{Kind: "coverage", MissingFiles: delta.FilesReviewed, MissingPasses: delta.PassesCompleted})
 	if err != nil || !next.UnresolvedWork || fullCoverage(pr, next) {
 		t.Fatalf("an unrelated continuation cleared uncertainty: %+v, %v", next, err)
+	}
+}
+
+func TestRecoveryTerminalNoteDistinguishesSkipReasons(t *testing.T) {
+	for _, tc := range []struct{ result, code, want string }{
+		{"skipped", "recovery_disabled", "disabled"},
+		{"skipped", "budget_exhausted", "budget was exhausted"},
+		{"skipped", "unspecified_incomplete_work", "could not identify"},
+		{"skipped", "stale_target", "revision changed"},
+		{"skipped", "target_unverified", "could not be verified"},
+		{"skipped", "insufficient_time", "Too little time"},
+		{"skipped", "objective_too_broad", "scope exceeded"},
+		{"failed", "no_targeted_progress", "no measurable progress"},
+		{"failed", "inspection_evidence_missing", "did not retrieve all evidence"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			obs := &queue.ReviewAttempt{RecoveryEvents: []queue.RecoveryEvent{{Kind: "coverage", Result: tc.result, Detail: tc.code}}}
+			if got := recoveryTerminalNote(obs, "coverage"); !strings.Contains(got, tc.want) {
+				t.Fatalf("message %q does not explain %s", got, tc.code)
+			}
+		})
+	}
+}
+
+func TestRecoveredAuditRequiresReceiptFromCurrentSession(t *testing.T) {
+	p := &reviewProgress{patches: map[string]string{"a.go": "patch"}}
+	deadline := time.Now().Add(time.Minute)
+	p.start(deadline)
+	if _, err := p.diffPage("a.go", "patch", 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []recoveryObjective{
+		{Kind: "coverage", InspectionPaths: []string{"a.go"}, MissingPasses: []string{"security"}},
+		{Kind: "coverage", InspectionPaths: []string{"a.go"}, SweepNeeded: true},
+	} {
+		stage, _ := p.stageRecovery(obj)
+		stage.startTargeted(deadline, obj.InspectionPaths)
+		claims := &domain.Output{PassesCompleted: obj.MissingPasses, HighSeveritySweep: "impact checked"}
+		if err := stage.validateInspectionEvidence(&domain.Output{}, claims, obj); err == nil {
+			t.Fatal("previous model's complete receipt authorized a new audit")
+		}
+		if _, err := stage.diffPage("a.go", "patch", 0); err != nil {
+			t.Fatal(err)
+		}
+		stage.sealToolSession()
+		if err := stage.validateInspectionEvidence(&domain.Output{}, claims, obj); err != nil {
+			t.Fatalf("completed current receipt was rejected: %v", err)
+		}
 	}
 }

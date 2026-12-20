@@ -125,7 +125,11 @@ fi
 	t.Setenv("RECOVERY_ONE", recoveryOne)
 	t.Setenv("RECOVERY_TWO", recoveryTwo)
 	t.Setenv("FRESH_RESPONSE", freshResponse)
-	t.Setenv("RECOVERY_HOOK_TWO", writeResponse("coverage-hook", mcpFixtureCall("git", fmt.Sprintf(`{"args":["diff",%q,"--","b.go"]}`, base+"..."+head))))
+	inspectAll := mcpFixtureCall("git", fmt.Sprintf(`{"args":["diff",%q,"--","a.go"]}`, base+"..."+head)) +
+		mcpFixtureCall("git", fmt.Sprintf(`{"args":["diff",%q,"--","b.go"]}`, base+"..."+head))
+	coverageHook := writeResponse("coverage-hook", inspectAll)
+	t.Setenv("RECOVERY_HOOK_ONE", coverageHook)
+	t.Setenv("RECOVERY_HOOK_TWO", coverageHook)
 
 	patchA := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -3,1 +3,1 @@\n-func a() int { return 1 }\n+func a() int { return 2 }\n"
 	patchB := strings.ReplaceAll(patchA, "a.go", "b.go")
@@ -303,11 +307,32 @@ fi
 	generic.CheckpointID = ""
 	generic.CheckpointIDs = []string{"cp_0001", "cp_0002"}
 	full := makeOutput(false, files)
+	securityMissing := strings.Replace(full, `"security",`, "", 1)
+	securityMissing = strings.Replace(securityMissing, `"partial":false`, `"partial":true`, 1)
+	sweepMissing := strings.Replace(full, `"high_severity_sweep":"high impact checked"`, `"high_severity_sweep":""`, 1)
+	explicitFile := strings.TrimSuffix(makeOutput(true, []string{"a.go"}), "}") + `,"remaining_files":["b.go"]}`
+	explicitUnknown := strings.TrimSuffix(full, "}") + `,"remaining_uncertainties":["deployment applicability unknown"]}`
+
 	for _, tc := range []struct {
 		name, fresh, one, two, freshHook, hookOne, hookTwo, event, partialText string
 		limit, calls                                                           int
 		omit, stale, uncertain, recheck                                        bool
 	}{
+		{name: "audit_pass_without_evidence", fresh: securityMissing, one: full, calls: 1, partialText: "Partial review"},
+		{name: "audit_sweep_without_evidence", fresh: sweepMissing, one: full, calls: 1, partialText: "Partial review"},
+		{name: "audit_pass_with_incomplete_scope", fresh: securityMissing, one: full, hookOne: diff, calls: 1, partialText: "did not retrieve all evidence"},
+		{name: "audit_pass_with_evidence", fresh: securityMissing, one: full, hookOne: inspectAll, calls: 1, event: "APPROVE"},
+		{name: "audit_sweep_with_evidence", fresh: sweepMissing, one: full, hookOne: inspectAll, calls: 1, event: "APPROVE"},
+		{name: "audit_named_file_overrides_conflicting_claim", fresh: strings.TrimSuffix(full, "}") + `,"remaining_files":["b.go"]}`,
+			one: makeOutput(false, []string{"b.go"}), hookOne: diff, calls: 1, event: "APPROVE"},
+		{name: "audit_named_file_without_evidence", fresh: explicitFile, one: makeOutput(false, []string{"b.go"}), calls: 1, partialText: "did not retrieve all evidence"},
+		{name: "audit_named_pass_resolves_with_evidence", fresh: strings.TrimSuffix(full, "}") + `,"missing_passes":["security"]}`,
+			one: full, hookOne: inspectAll, calls: 1, event: "APPROVE"},
+		{name: "audit_named_file_preserves_unknown", fresh: strings.TrimSuffix(explicitFile, "}") + `,"remaining_uncertainties":["deployment applicability unknown"]}`,
+			one: makeOutput(false, []string{"b.go"}), hookOne: diff, calls: 1, partialText: "could not identify"},
+		{name: "audit_resolves_named_file", fresh: explicitFile, one: makeOutput(false, []string{"b.go"}), hookOne: diff, calls: 1, event: "APPROVE"},
+		{name: "audit_unclassified_uncertainty", fresh: explicitUnknown, calls: 0, partialText: "could not identify"},
+
 		{name: "A_checkpoint_retraction_leaves_unread_patch", fresh: full, freshHook: checkpoint(blocker), one: full, hookOne: show + retract, limit: 1, calls: 1, omit: true, partialText: "Missing diff evidence"},
 		{name: "B_truncated_blocker", fresh: strings.TrimSuffix(makeOutput(false, files, blocker), "}"), one: full, calls: 1, partialText: blocker.Body},
 		{name: "B_recovery_disabled", fresh: strings.TrimSuffix(makeOutput(false, files, blocker), "}"), limit: -1, partialText: blocker.Body},

@@ -451,6 +451,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			}
 			continuationTooBroad := false
 			if kind != "structured_output" {
+				obj.SweepNeeded = len(obj.MissingFiles)+len(obj.MissingPasses) > 0 && strings.TrimSpace(base.HighSeveritySweep) == ""
 				obj.PendingPatches = intersectStrings(progress.pendingPatchPaths(), obj.MissingFiles)
 				// Continuation is a bounded local repair, not a hidden second full
 				// review. Broad restarts remain terminal partials/failures.
@@ -588,9 +589,12 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if review.Partial {
 			debt++
 		}
+		if strings.TrimSpace(review.HighSeveritySweep) == "" {
+			debt++
+		}
 		return debt
 	}
-	for !fullCoverage(prInfo, review) {
+	for !fullCoverage(prInfo, review) || strings.TrimSpace(review.HighSeveritySweep) == "" {
 		observation.Outcome = "partial"
 		debtBefore := coverageDebt()
 		missingFiles, missingPasses := missingCoverage(prInfo, review)
@@ -599,6 +603,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			Reason:        "The review ended before all files and validation passes could be truthfully confirmed.",
 			MissingFiles:  missingFiles,
 			MissingPasses: missingPasses,
+			SweepNeeded:   strings.TrimSpace(review.HighSeveritySweep) == "",
 		}
 		if len(missingFiles) > recoveryMaxMissingFiles || len(missingFiles)+len(missingPasses) > recoveryMaxMissingItems {
 			r.recordRecovery(&observation, "coverage", "skipped", "objective_too_broad", 0)
@@ -615,7 +620,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			break
 		}
 	}
-	if !fullCoverage(prInfo, review) {
+	if !fullCoverage(prInfo, review) || strings.TrimSpace(review.HighSeveritySweep) == "" {
 		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), "The review ended before all checks could be confirmed."+recoveryTerminalNote(&observation, "coverage"), "coverage", nil)
 	}
 	if ctx.Err() == context.Canceled {
@@ -2193,8 +2198,10 @@ func parseReviewOutput(out string) (*domain.Output, error) {
 		RemainingFiles       json.RawMessage `json:"remaining_files"`
 		MissingFiles         json.RawMessage `json:"missing_files"`
 		MissingPasses        json.RawMessage `json:"missing_passes"`
+		RemainingPasses      json.RawMessage `json:"remaining_passes"`
 		Uncertainties        json.RawMessage `json:"remaining_uncertainties"`
 		UnresolvedFragments  json.RawMessage `json:"unresolved_fragments"`
+		UnresolvedFindings   json.RawMessage `json:"unresolved_findings"`
 		CoverageIncomplete   json.RawMessage `json:"coverage_incomplete"`
 		InspectionIncomplete json.RawMessage `json:"inspection_incomplete"`
 		CoverageComplete     json.RawMessage `json:"coverage_complete"`
@@ -2205,16 +2212,16 @@ func parseReviewOutput(out string) (*domain.Output, error) {
 	}
 	wire.Output.Partial = wire.Partial == nil || *wire.Partial
 	for name, value := range map[string]json.RawMessage{
-		"remaining_files": wire.RemainingFiles, "missing_files": wire.MissingFiles, "missing_passes": wire.MissingPasses,
-		"remaining_uncertainties": wire.Uncertainties, "unresolved_fragments": wire.UnresolvedFragments,
+		"remaining_files": wire.RemainingFiles, "missing_files": wire.MissingFiles, "missing_passes": wire.MissingPasses, "remaining_passes": wire.RemainingPasses,
+		"remaining_uncertainties": wire.Uncertainties, "unresolved_fragments": wire.UnresolvedFragments, "unresolved_findings": wire.UnresolvedFindings,
 		"coverage_incomplete": wire.CoverageIncomplete, "inspection_incomplete": wire.InspectionIncomplete,
 		"coverage_complete": wire.CoverageComplete, "evidence_complete": wire.EvidenceComplete,
 	} {
-		if value != nil && reportsUnfinishedWork(name, value) {
-			wire.Output.Partial = true
-			wire.Output.UnresolvedWork = true
+		if value != nil {
+			recordOutstandingWork(&wire.Output, name, value)
 		}
 	}
+	wire.Output.Partial = wire.Output.Partial || outstandingReviewWork(&wire.Output)
 	return &wire.Output, nil
 }
 

@@ -28,12 +28,12 @@ type reviewProgress struct {
 	patches                 map[string]string // omitted PR patches, indexed by exact manifest path
 	offsets                 map[string]int    // outstanding review-wide receipts, removed at EOF
 	sessionOffsets          map[string]int    // contiguous delivery in this invocation
+	sessionDelivered        map[string]bool   // completed delivery in this invocation
 	completedPatches        map[string]bool
 	patchIDs                map[string][32]byte // fixes content identity across pages
 	generation              uint64
 	sessionID               uint64
 	renames                 map[string]string
-	recoveryPasses          bool
 	recoveryKind            string
 	recoveryCheckpointIDs   map[string]bool
 	witnessed               map[string]string
@@ -86,6 +86,7 @@ func (p *reviewProgress) startTargeted(deadline time.Time, targets []string) {
 	p.sessionID++
 	p.recoveryTargets = make(map[string]bool, len(targets))
 	p.sessionOffsets = make(map[string]int)
+	p.sessionDelivered = make(map[string]bool)
 	if p.patchIDs == nil {
 		p.patchIDs = make(map[string][32]byte)
 	}
@@ -103,9 +104,6 @@ func (p *reviewProgress) startTargeted(deadline time.Time, targets []string) {
 	for path := range p.patches {
 		if p.completedPatches[path] {
 			p.recoveryTrustedPatches[path] = true
-			if p.recoveryPasses {
-				p.sessionOffsets[path] = 0
-			}
 		}
 	}
 	p.deadline = deadline
@@ -547,7 +545,7 @@ func (p *reviewProgress) checkpointLedger() []checkpointRecord {
 }
 
 func fullCoverage(pr *github.PRInfo, review *domain.Output) bool {
-	if pr.FilesTruncated || len(pr.Files) == 0 || review.Partial || review.UnresolvedWork {
+	if pr.FilesTruncated || len(pr.Files) == 0 || review.Partial || outstandingReviewWork(review) {
 		return false
 	}
 	for _, f := range pr.Files {
@@ -555,7 +553,7 @@ func fullCoverage(pr *github.PRInfo, review *domain.Output) bool {
 			return false
 		}
 	}
-	for _, pass := range []string{"correctness", "error_handling", "security", "concurrency", "compatibility", "maintainability"} {
+	for _, pass := range requiredReviewPasses {
 		if !slices.Contains(review.PassesCompleted, pass) {
 			return false
 		}

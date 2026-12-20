@@ -187,8 +187,10 @@ type PriorFindingStatus struct {
 
 // Output is the parsed Crush review output.
 type Output struct {
-	// UnresolvedWork is server-owned when the wire response declares work
-	// outside the audit fields. An unrelated continuation cannot clear it.
+	// Named obligations can be discharged by scoped inspection. Other
+	// uncertainties survive continuation until the review can verify them.
+	OutstandingFiles  []string             `json:"-"`
+	OutstandingPasses []string             `json:"-"`
 	UnresolvedWork    bool                 `json:"-"`
 	Partial           bool                 `json:"partial"`
 	Summary           string               `json:"summary"`

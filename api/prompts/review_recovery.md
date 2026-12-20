@@ -16,7 +16,9 @@ Reason: {{.Reason}}
 {{range .MissingFiles}}- `{{.}}`
 {{end}}{{end}}{{if .MissingPasses}}Risk passes requiring inspection:
 {{range .MissingPasses}}- `{{.}}`
-{{end}}{{end}}{{if .PendingPatches}}Retrieve these entire diffs with `git diff BASE...HEAD -- path` using the supplied revisions and page offsets:
+{{end}}{{end}}{{if .SweepNeeded}}The high-severity sweep is missing. Inspect the assigned diff scope for high-impact failures and report the sweep you perform here.
+{{end}}{{if .InspectionPaths}}Complete delivery of every assigned diff is required before claiming a risk pass or the sweep.
+{{end}}{{if .PendingPatches}}Retrieve these entire diffs with `git diff BASE...HEAD -- path` using the supplied revisions and page offsets:
 {{range .PendingPatches}}- `{{.}}`
 {{end}}{{end}}{{if .ValidationError}}Validation error: {{.ValidationError}}
 {{end}}
@@ -25,7 +27,7 @@ Reason: {{.Reason}}
 Inspect only the listed files and risk passes and their necessary dependencies.
 {{if .ManifestPaths}}Paths in the pinned comparison (for identifying scope of the listed risk passes):
 {{range .ManifestPaths}}- `{{.}}`
-{{end}}{{end}} Report newly completed files, passes and verified findings from this invocation. Retrieve assigned diffs from offset zero and continue to EOF. Include a short assessment and high-impact check for the work performed here. Set partial to true if any assigned work remains. The server retains earlier validated work.
+{{end}}{{end}} Report newly completed files, passes and verified findings from this invocation. Retrieve assigned diffs from offset zero and continue to EOF. Include a short assessment for the work performed here. Supply a high-severity sweep only when it is assigned. Use remaining_files or missing_passes for specific work you could not complete and remaining_uncertainties for unclassified blockers. Set partial to true if any assigned work remains. The server retains earlier validated work.
 {{else if eq .Kind "structured_output"}}
 Repair JSON syntax only. Keep every complete original finding, exact severity, assessment, partial flag, and the structurally recognized audit fields. Missing or ambiguous findings and coverage cannot be supplied by formatting. If the original contains an incomplete finding or conflicting fields, return partial.
 
@@ -53,7 +55,7 @@ Confirm with checkpoint_id or consolidate only demonstrably equivalent checkpoin
 {{else if eq .Kind "location"}}
 Correct only the path, line, side, range or code anchor for the listed findings. Preserve all other finding fields exactly.
 {{else}}
-Correct only the reported semantic defects. Preserve finding identity and severity. Supply the assessment and high-impact check if either was missing.
+Correct only the reported semantic defects. Preserve finding identity and severity. Supply the summary if it was missing. High-severity inspection belongs to evidence continuation.
 {{end}}
 {{end}}
 

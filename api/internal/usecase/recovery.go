@@ -49,6 +49,8 @@ type recoveryObjective struct {
 	FindingIndices   []int
 	Guidelines       string
 	ManifestPaths    []string
+	InspectionPaths  []string
+	SweepNeeded      bool
 }
 
 func cloneOutput(in *domain.Output) *domain.Output {
@@ -58,6 +60,8 @@ func cloneOutput(in *domain.Output) *domain.Output {
 	out := *in
 	out.PassesCompleted = slices.Clone(in.PassesCompleted)
 	out.FilesReviewed = slices.Clone(in.FilesReviewed)
+	out.OutstandingFiles = slices.Clone(in.OutstandingFiles)
+	out.OutstandingPasses = slices.Clone(in.OutstandingPasses)
 	out.Comments = cloneComments(in.Comments)
 	out.FollowUps = slices.Clone(in.FollowUps)
 	out.PriorFindings = slices.Clone(in.PriorFindings)
@@ -113,16 +117,33 @@ func recoveryTerminalNote(observation *queue.ReviewAttempt, kind string) string 
 			continue
 		}
 		switch event.Result {
-		case "failed":
-			return " Bounded recovery was attempted but could not validate a complete result."
-		case "skipped":
-			if event.Detail == "uncertain_original_output" {
+		case "failed", "skipped":
+			switch event.Detail {
+			case "recovery_disabled":
+				return " Optional model recovery is disabled for this review."
+			case "budget_exhausted":
+				return " The shared recovery budget was exhausted."
+			case "insufficient_time", "deadline_before_invocation", "deadline_before_commit":
+				return " Too little time remained to complete recovery within its deadline."
+			case "uncertain_original_output":
 				return " The original response contained uncertain finding content that formatting could not safely resolve."
+			case "objective_too_broad":
+				return " The missing inspection scope exceeded the local-repair limit."
+			case "inspection_scope_unavailable":
+				return " No reviewable diff was available for the missing substantive audit."
+			case "unspecified_incomplete_work":
+				return " The coordinator could not identify additional bounded work for the remaining uncertainty."
+			case "stale_target":
+				return " The PR revision changed before recovery could run."
+			case "target_unverified":
+				return " The current PR revision could not be verified before recovery."
+			case "no_targeted_progress":
+				return " The recovery pass made no measurable progress on the outstanding work."
+			case "inspection_evidence_missing", "patch_evidence_missing":
+				return " Recovery did not retrieve all evidence required for its completion claim."
+			default:
+				return " Bounded recovery could not validate a complete result."
 			}
-			if event.Detail == "objective_too_broad" {
-				return " Bounded recovery was not run because the missing scope exceeded the local-repair limit."
-			}
-			return " Bounded recovery was not run because its recovery budget or time bound was exhausted."
 		default:
 			return ""
 		}
@@ -200,6 +221,8 @@ func (r *ReviewUsecase) renderRecoveryPrompt(j *domain.Review, review *domain.Ou
 		"Reason":           obj.Reason,
 		"MissingFiles":     obj.MissingFiles,
 		"MissingPasses":    obj.MissingPasses,
+		"SweepNeeded":      obj.SweepNeeded,
+		"InspectionPaths":  obj.InspectionPaths,
 		"PendingPatches":   obj.PendingPatches,
 		"CheckpointIDs":    obj.CheckpointIDs,
 		"ValidationError":  obj.ValidationError,
@@ -251,7 +274,11 @@ func (r *ReviewUsecase) attemptReviewRecovery(
 			}
 		}()
 	}
-	if budget == nil || budget.attempts <= 0 || budget.timeLeft <= 0 || r.cfg.ReviewRecoveryAttempts <= 0 {
+	if r.cfg.ReviewRecoveryAttempts <= 0 {
+		r.recordRecovery(observation, obj.Kind, "skipped", "recovery_disabled", 0)
+		return nil, errors.New("optional recovery disabled")
+	}
+	if budget == nil || budget.attempts <= 0 || budget.timeLeft <= 0 {
 		r.recordRecovery(observation, obj.Kind, "skipped", "budget_exhausted", 0)
 		return nil, errors.New("recovery budget exhausted")
 	}
@@ -297,15 +324,30 @@ func (r *ReviewUsecase) attemptReviewRecovery(
 	targets := unionStrings(obj.MissingFiles, obj.PendingPatches)
 	reload := make(map[string]string)
 	if obj.continuation() {
+		auditNeeded := obj.SweepNeeded || len(obj.MissingPasses) > 0
 		for _, file := range prInfo.Files {
 			obj.ManifestPaths = append(obj.ManifestPaths, file.Path)
-			if slices.Contains(obj.MissingFiles, file.Path) &&
-				!omitFilePatch(prInfo, file) && !isBinaryFile(file) &&
-				(file.Patch != "" || file.Additions+file.Deletions > 0) {
+			if omitFilePatch(prInfo, file) || isBinaryFile(file) ||
+				(file.Patch == "" && file.Additions+file.Deletions == 0) {
+				continue
+			}
+			if auditNeeded {
+				obj.InspectionPaths = append(obj.InspectionPaths, file.Path)
+			}
+			if auditNeeded || slices.Contains(obj.MissingFiles, file.Path) {
 				reload[file.Path] = file.Patch
 				obj.PendingPatches = unionStrings(obj.PendingPatches, []string{file.Path})
 			}
 		}
+		if auditNeeded && len(obj.InspectionPaths) == 0 && len(obj.MissingFiles) == 0 {
+			r.recordRecovery(observation, obj.Kind, "skipped", "inspection_scope_unavailable", time.Since(started).Milliseconds())
+			return nil, errors.New("substantive inspection has no reviewable diff scope")
+		}
+		if len(unionStrings(targets, obj.InspectionPaths)) > recoveryMaxMissingFiles {
+			r.recordRecovery(observation, obj.Kind, "skipped", "objective_too_broad", time.Since(started).Milliseconds())
+			return nil, errors.New("substantive inspection exceeds the bounded recovery scope")
+		}
+		targets = unionStrings(targets, obj.PendingPatches)
 	}
 	for _, c := range scopedFindings(base, ledgerBefore, obj) {
 		if _, omitted := progress.patches[c.Path]; omitted {
@@ -313,7 +355,7 @@ func (r *ReviewUsecase) attemptReviewRecovery(
 			obj.PendingPatches = unionStrings(obj.PendingPatches, []string{c.Path})
 		}
 	}
-	if obj.continuation() && len(obj.MissingFiles)+len(obj.MissingPasses) == 0 && (base.Partial || base.UnresolvedWork) {
+	if obj.continuation() && !obj.SweepNeeded && len(obj.MissingFiles)+len(obj.MissingPasses) == 0 && (base.Partial || outstandingReviewWork(base)) {
 		r.recordRecovery(observation, obj.Kind, "skipped", "unspecified_incomplete_work", 0)
 		return nil, errors.New("partial review provided no bounded outstanding work to complete")
 	}
@@ -396,6 +438,10 @@ func (r *ReviewUsecase) attemptReviewRecovery(
 	// are still outstanding; this is the same machine-checked evidence rule as
 	// the fresh review, not model self-attestation.
 	response = cloneOutput(candidate)
+	if err := stage.validateInspectionEvidence(base, candidate, obj); err != nil {
+		r.recordRecovery(observation, obj.Kind, "failed", "inspection_evidence_missing", time.Since(started).Milliseconds())
+		return nil, err
+	}
 	pendingNow := stage.pendingPatchPaths()
 	if obj.continuation() {
 		for _, c := range candidate.Comments {
@@ -578,22 +624,32 @@ func validateRecoveryCandidate(original, candidate *domain.Output, before, after
 	if !continuation && obj.Kind != "structured_output" && candidate.Partial != original.Partial {
 		return errors.New("adjudication cannot change review completeness")
 	}
+	if obj.Kind != "structured_output" && obj.Kind != "formatted" && !obj.SweepNeeded &&
+		original.HighSeveritySweep != candidate.HighSeveritySweep {
+		return errors.New("recovery changed the high-severity sweep outside an inspection objective")
+	}
 	if strings.TrimSpace(original.Summary) != "" && strings.TrimSpace(candidate.Summary) == "" ||
 		strings.TrimSpace(original.HighSeveritySweep) != "" && strings.TrimSpace(candidate.HighSeveritySweep) == "" {
 		return errors.New("recovery erased the assessment or high-impact check")
 	}
 	completedTargets := 0
 	for _, path := range obj.MissingFiles {
-		if slices.Contains(candidate.FilesReviewed, path) {
+		if slices.Contains(candidate.FilesReviewed, path) && !slices.Contains(candidate.OutstandingFiles, path) {
 			completedTargets++
 		}
 	}
 	for _, pass := range obj.MissingPasses {
-		if slices.Contains(candidate.PassesCompleted, pass) {
+		if slices.Contains(candidate.PassesCompleted, pass) && !slices.Contains(candidate.OutstandingPasses, pass) {
 			completedTargets++
 		}
 	}
 	totalTargets := len(obj.MissingFiles) + len(obj.MissingPasses)
+	if obj.SweepNeeded {
+		totalTargets++
+		if strings.TrimSpace(candidate.HighSeveritySweep) != "" {
+			completedTargets++
+		}
+	}
 	if continuation && totalTargets > 0 {
 		// A continuation may legitimately complete only part of a large local
 		// objective; the outer coordinator can spend another bounded pass when
@@ -689,17 +745,19 @@ func validateRecoveryCandidate(original, candidate *domain.Output, before, after
 	return nil
 }
 
+var requiredReviewPasses = []string{"correctness", "error_handling", "security", "concurrency", "compatibility", "maintainability"}
+
 func missingCoverage(pr *github.PRInfo, review *domain.Output) (files, passes []string) {
 	if review == nil {
 		return nil, nil
 	}
 	for _, f := range pr.Files {
-		if !slices.Contains(review.FilesReviewed, f.Path) {
+		if !slices.Contains(review.FilesReviewed, f.Path) || slices.Contains(review.OutstandingFiles, f.Path) {
 			files = append(files, f.Path)
 		}
 	}
-	for _, pass := range []string{"correctness", "error_handling", "security", "concurrency", "compatibility", "maintainability"} {
-		if !slices.Contains(review.PassesCompleted, pass) {
+	for _, pass := range requiredReviewPasses {
+		if !slices.Contains(review.PassesCompleted, pass) || slices.Contains(review.OutstandingPasses, pass) {
 			passes = append(passes, pass)
 		}
 	}

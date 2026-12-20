@@ -134,7 +134,7 @@ func salvageReview(raw string) salvagedReview {
 	for d.More() {
 		if strings.TrimSpace(body[d.InputOffset():]) == "" {
 			result.Complete = closedComments
-			result.Output.Partial = result.Output.Partial || result.Output.UnresolvedWork
+			result.Output.Partial = result.Output.Partial || outstandingReviewWork(&result.Output)
 			return result
 		}
 		key, err := d.Token()
@@ -171,7 +171,7 @@ func salvageReview(raw string) salvagedReview {
 		if d.Decode(&value) != nil || uniqueReviewJSON(value) != nil {
 			return result
 		}
-		result.Output.UnresolvedWork = result.Output.UnresolvedWork || reportsUnfinishedWork(field, value)
+		recordOutstandingWork(&result.Output, field, value)
 		var dest any
 		switch field {
 		case "summary":
@@ -200,24 +200,39 @@ func salvageReview(raw string) salvagedReview {
 	}
 	// A missing outer brace is recoverable only at a field boundary.
 	result.Complete = closedComments && err == io.EOF
-	result.Output.Partial = result.Output.Partial || result.Output.UnresolvedWork
+	result.Output.Partial = result.Output.Partial || outstandingReviewWork(&result.Output)
 	return result
 }
 
-// Recognize common explicit declarations of unfinished work even when a
-// provider accidentally also claims partial:false. Unknown extra fields do
-// not supply audit evidence.
-func reportsUnfinishedWork(field string, value json.RawMessage) bool {
+func outstandingReviewWork(out *domain.Output) bool {
+	return out.UnresolvedWork || len(out.OutstandingFiles)+len(out.OutstandingPasses) > 0
+}
+
+// Decode named obligations separately from work whose scope cannot be
+// assigned or cleared by an ordinary coverage continuation.
+func recordOutstandingWork(out *domain.Output, field string, value json.RawMessage) {
+	var destination *[]string
 	switch field {
-	case "remaining_files", "missing_files", "missing_passes", "remaining_uncertainties", "unresolved_fragments":
+	case "remaining_files", "missing_files":
+		destination = &out.OutstandingFiles
+	case "missing_passes", "remaining_passes":
+		destination = &out.OutstandingPasses
+	case "remaining_uncertainties", "unresolved_fragments", "unresolved_findings":
 		var items []json.RawMessage
-		return json.Unmarshal(value, &items) != nil || len(items) > 0
+		out.UnresolvedWork = out.UnresolvedWork || json.Unmarshal(value, &items) != nil || len(items) > 0
 	case "coverage_incomplete", "inspection_incomplete":
-		return string(value) != "false"
+		out.UnresolvedWork = out.UnresolvedWork || string(value) != "false"
 	case "coverage_complete", "evidence_complete":
-		return string(value) != "true"
+		out.UnresolvedWork = out.UnresolvedWork || string(value) != "true"
 	}
-	return false
+	if destination != nil {
+		var values []string
+		if json.Unmarshal(value, &values) != nil || slices.ContainsFunc(values, func(value string) bool { return strings.TrimSpace(value) == "" }) {
+			out.UnresolvedWork = true
+			return
+		}
+		*destination = unionStrings(*destination, values)
+	}
 }
 
 func validateStructuredRepairEvidence(original, candidate *domain.Output, before []checkpointRecord, raw string) error {
@@ -227,7 +242,9 @@ func validateStructuredRepairEvidence(original, candidate *domain.Output, before
 	}
 	source := &extracted.Output
 	if (source.Partial || original.Partial) && !candidate.Partial ||
-		(source.UnresolvedWork || original.UnresolvedWork) && !candidate.UnresolvedWork {
+		(source.UnresolvedWork || original.UnresolvedWork) && !candidate.UnresolvedWork ||
+		!slices.Equal(candidate.OutstandingFiles, unionStrings(source.OutstandingFiles, original.OutstandingFiles)) ||
+		!slices.Equal(candidate.OutstandingPasses, unionStrings(source.OutstandingPasses, original.OutstandingPasses)) {
 		return errors.New("structural repair cannot complete a partial review")
 	}
 	for _, field := range []struct {
