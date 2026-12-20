@@ -1,6 +1,6 @@
 # Review budget and independence
 
-> **Review Intelligence V2 update (2026-12-19):** See [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md), [REVIEW_INTELLIGENCE_RESEARCH.md](REVIEW_INTELLIGENCE_RESEARCH.md), and [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md) for verified citations, risk-aware coverage ordering, explicit `.gitattributes` negation, binary-file separation, deterministic defect-lifecycle matching, timeout taxonomy, and `reviewscore` V2.
+> **Review Intelligence V2 update (2026-12-20):** See [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md), [REVIEW_INTELLIGENCE_RESEARCH.md](REVIEW_INTELLIGENCE_RESEARCH.md), [REVIEW_RECOVERY.md](REVIEW_RECOVERY.md), and [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md) for verified citations, risk-aware coverage ordering, explicit `.gitattributes` negation, binary-file separation, deterministic defect-lifecycle matching, timeout taxonomy, bounded recovery, and `reviewscore` V2.
 
 ## Why this workflow
 
@@ -136,18 +136,34 @@ The following defaults are engineering choices to evaluate locally.
   without a checkpoint and ask for final output in the last 30 seconds.
   Small reviews can skip checkpoints.
 - A checkpoint stores changed paths and up to 30 model-reported findings
-  in this process. No GitHub write happens during the model run. Final JSON
-  supersedes checkpoints unless it omits all saved blockers. That conflict
-  produces a partial comment. A failed run with saved work stops retrying and
-  publishes progress without changing the PR verdict. Superseded jobs
-  discard progress. A server crash or failure before the first checkpoint
-  can still lose work.
+  in this process. The server issues attempt-scoped checkpoint IDs
+  (`cp_0001`, …); byte-identical redelivery is idempotent, replacement content
+  updates the record, and retraction requires concrete code evidence. No
+  GitHub write happens during the model run. Final JSON can confirm one or
+  more records by ID. Ambiguous or omitted unretracted blockers trigger
+  deterministic reconciliation plus bounded checkpoint recovery rather than
+  immediate loss of all work.
+- Structured-output, checkpoint, evidence, coverage, semantic, and unsafe
+  location failures use validation-driven continuation passes. The default
+  cross-objective budget is `REVIEW_RECOVERY_ATTEMPTS=2`, each pass is capped
+  by `REVIEW_RECOVERY_TIMEOUT=4m`, and the enclosing `REVIEW_TIMEOUT` remains
+  a hard ceiling. A repeat continuation requires measurable durable progress;
+  broad or impossible objectives fail closed. Superseded jobs discard
+  progress. A server crash or failure before the first checkpoint can still
+  lose work.
+- Recovery cost is recorded separately from the original independent pass in
+  the attempt journal. If no candidate passes the ordinary validators, the
+  result is a category-specific partial comment or failure — never an
+  approval. A failed run with saved work stops blind whole-run retrying when
+  recovery is enabled because retrying the same broad prompt would spend
+  substantially more without targeting the validation defect.
 - Without saved work, skip a retry if backoff would leave less than a
   quarter of an attempt or 30 seconds, whichever is smaller. Recognized
   permanent quota and context errors stop immediately.
-- Incomplete reviews remain failed for manual retry and never count as
-  completed work. Coverage is model-reported. The server checks the paths and
-  categories but cannot establish how thoroughly they were inspected.
+- Incomplete reviews remain failed or partial for manual retry and never count
+  as completed work. Coverage is model-reported. The server checks the paths,
+  categories, and evidence receipts but cannot establish how thoroughly they
+  were inspected.
 
 ## How to evaluate
 

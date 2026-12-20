@@ -17,12 +17,16 @@ implemented — and enforced — in Go.
   A verdict requires all six checks and every listed file on a complete manifest.
 - **Independent re-review.** Both PR review sessions exclude mem0. Only after
   it finishes does a separate session recheck previous findings.
-- **Partial results.** Long reviews can save findings and coverage in memory.
-  If Crush fails after a checkpoint, the bot posts that progress as a PR
-  comment without a verdict. The job stays failed and retryable. See the
+- **Bounded recovery, then honest partials.** Long reviews can save findings
+  and coverage through server-identified in-memory checkpoints. Recoverable
+  validation, evidence, checkpoint, and location failures receive narrowly
+  scoped continuation passes inside the existing job deadline. Only when
+  recovery is unsafe or exhausted does the bot post progress as a PR comment
+  without a verdict. The job stays failed and retryable. See the
+  [recovery architecture](docs/plan/REVIEW_RECOVERY.md),
   [review budget notes](docs/plan/REVIEW_BUDGET.md),
   [Review Intelligence V2](docs/plan/REVIEW_INTELLIGENCE_V2.md),
-  [research synthesis](docs/plan/REVIEW_INTELLIGENCE_RESEARCH.md), and
+  [recovery research](docs/plan/REVIEW_RECOVERY_RESEARCH.md), and
   [offline evaluation (`reviewscore` V2)](docs/plan/REVIEW_EVALUATION.md).
 - **Size gate.** The [early effort estimate](#before-the-model-runs)
   combines file spread, patch structure and historical review speed.
@@ -226,8 +230,8 @@ A failed metadata check fails the job. Reviews target the exact reviewed SHA.
 | --- | --- |
 | Complete review with no blockers | COMMENT by default. APPROVE only when enabled by repository policy. |
 | Complete review with blockers | Request changes with actionable findings |
-| Incomplete coverage, failed finding checks or a clean answer that drops all saved blockers | Partial PR comment with no verdict |
-| Interrupted run with a checkpoint | Partial PR comment with saved findings and coverage |
+| Incomplete coverage, failed finding checks or unresolved checkpoint blockers after bounded recovery | Partial PR comment with no verdict |
+| Interrupted run with checkpointed work | Targeted continuation when safe; otherwise partial PR comment with saved findings and coverage |
 | Failed run without usable output or a checkpoint | Failure status after applicable retries |
 
 Example `.elyoraa.yml` on the default branch
@@ -251,8 +255,8 @@ contain misleading text.
 A collaborator can reply exactly `@elyoraa /dismiss` to a bot finding.
 While the reply remains visible in the bounded history window, the
 recheck omits that finding. Discovery can independently report the same
-defect. A checkpoint retraction must identify the original finding and
-provide a disproof rationale.
+defect. A checkpoint retraction must identify the server-issued checkpoint
+and provide concrete code evidence in its disproof rationale.
 
 A complete review requires a full file manifest, all listed paths, all six
 checks, a summary and the high-impact check. Coverage is self-reported.
@@ -269,9 +273,16 @@ at three minutes within the time still available to the model. With a
 If the fresh pass uses 28 minutes, the recheck has about one minute left.
 
 Long runs can call `mcp__elyoraa__checkpoint` to save assessed paths and
-up to 30 findings in memory. A failed attempt with saved progress stops
-retrying. A crash or interruption before the first save can still lose work.
-See [budget and retry details](docs/plan/REVIEW_BUDGET.md).
+up to 30 findings in memory. The server returns attempt-scoped checkpoint
+IDs; final findings can confirm or consolidate those records explicitly.
+Validation-incomplete reviews can use bounded targeted recovery for missing
+evidence, checkpoint conflicts, formatting, semantics or finding locations.
+Updates preserve existing findings and evidence obligations. Complete formal
+reviews pass a final validation and current-revision check before publication.
+`REVIEW_RECOVERY_ATTEMPTS=0` disables optional model calls while retaining
+these safeguards.
+See [recovery architecture](docs/plan/REVIEW_RECOVERY.md) and
+[budget and retry details](docs/plan/REVIEW_BUDGET.md).
 
 **Custom prompts** should follow the bundled JSON examples. Include
 `root_cause`, `baseline` and `verification` on each blocking comment and `high_severity_sweep` on every
@@ -307,7 +318,7 @@ findings by failure mechanism. Count each root cause once.
   runs ending without useful output. Include retries and rechecks.
 
 Run the automated checks from `api/` with `go test ./...`. They exercise
-coverage, location checks, checkpoint recovery and reconciliation. Measuring
+coverage, location checks, checkpoint identity/reconciliation, and bounded recovery. Measuring
 model accuracy requires labeled PRs and actual model runs.
 
 ## Architecture

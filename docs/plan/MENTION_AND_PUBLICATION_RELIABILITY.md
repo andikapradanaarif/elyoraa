@@ -1,6 +1,6 @@
 # Mention UX and Review Publication Reliability
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 This document describes elyoraa's hybrid mention-acknowledgement lifecycle,
 mention-detection grammar, Check Run state machine, conservative finding
@@ -29,11 +29,16 @@ flowchart TD
     H --> I
     I --> J["Independent discovery + optional reconciliation"]
     J --> K["Semantic validation (checkFindingSemantics)"]
+    K -->|Recoverable inconsistency| KR["Bounded targeted semantic/checkpoint recovery"]
     K --> L["Location resolution (resolveReviewLocations)"]
+    KR -->|Validated candidate| L
+    KR -->|Budget exhausted / no progress| OP["Category-specific partial report (no verdict)"]
     L -->|Exact| M["Inline comment"]
     L -->|Unique code_anchor in hunk| M
     L -->|Verified file / outside hunk| N["Summary-only section in formal review"]
-    L -->|Invalid path / contradicting anchor| O["Location partial report (no /split, no approve)"]
+    L -->|Invalid path / contradicting anchor| LR["One bounded location-recovery pass"]
+    LR -->|Corrected/validated| M
+    LR -->|Still unsafe| O["Location partial report (no /split, no approve)"]
     M --> P["Fail-closed verdict across inline + summary"]
     N --> P
     P --> Q["CreateReview with hidden publication marker"]
@@ -119,14 +124,30 @@ publishability (`resolveReviewLocations`):
    PR #303's `payment_usecase.go:687`). Published in the formal review body
    under `### Additional verified findings` without fabricating an inline line.
 4. `invalid_path` / `unresolved_location` — unknown/protected path, out-of-bounds
-   line, or contradicting `code_anchor`. Blocks approval and posts a tailored
-   **location partial report** (does **not** suggest `/split`).
+   line, or contradicting `code_anchor`. Before giving up, elyoraa runs one
+   bounded location-recovery continuation containing only the invalid findings
+   and deterministic location diagnostics. The candidate must pass the same
+   semantic and location validators. If it does not, approval remains blocked
+   and elyoraa posts a tailored **location partial report** (does **not**
+   suggest `/split`).
 
 **Verdict rule:** `verdict()` evaluates **all verified findings** (inline AND
 summary-only). A verified medium/high summary-only finding produces
 `REQUEST_CHANGES` even if the inline comments array is empty.
 
+**Bounded validation recovery:** malformed structured output, checkpoint
+conflicts, missing evidence/coverage, semantic inconsistencies, and unsafe
+locations are first classified in Go and given a bounded targeted continuation
+when enough job budget remains. Recovery cannot approve or erase checkpointed
+work by itself; it can only produce a candidate that passes the ordinary
+validators or explicitly retract a disproven checkpoint. Partial reports remain
+the last-resort truthful outcome, not the first response to any validation
+failure.
+
 **`CreateReview` recovery:**
+- Before the first POST, one bounded `FindMarkedReview` read checks the stable
+  logical delivery/head marker. A hit suppresses the write; a failed read is
+  treated as an uncertain outcome and prevents a blind write.
 - `422 invalid_location` (confirmed uncreated): re-verify target, retry **once**
   with all inline findings moved to the summary body (no model rerun).
 - `422 stale_revision`: cancel cleanly without retry or stale verdict.

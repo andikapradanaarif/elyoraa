@@ -122,6 +122,10 @@ stdout separately from stderr. `CRUSH_MODEL`, `RESPOND_MODEL`, and `GATE_MODEL`
 can override model selection. Retry controls are `CRUSH_MAX_RETRIES`,
 `CRUSH_RETRY_BACKOFFS`, `CRUSH_ATTEMPT_TIMEOUT`, and `CRUSH_PREFLIGHT_CHECK`
 (the preflight checks `crush --version`; the run validates provider access).
+Scoped review recovery shares one call and time budget across all objectives. It is configured by
+`REVIEW_RECOVERY_ATTEMPTS` (default 2 total passes per job) and
+`REVIEW_RECOVERY_TIMEOUT` (default 4m combined); targeted passes do not
+inherit broad whole-run retries.
 
 Your trusted global JSON and `crushrc` configuration load normally from
 `CRUSH_CONFIG_DIR` (default `CRUSH_GLOBAL_CONFIG`, then

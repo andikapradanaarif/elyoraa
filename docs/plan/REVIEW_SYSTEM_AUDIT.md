@@ -2,7 +2,7 @@
 
 December 19, 2026
 
-> **Review Intelligence V2 update:** Subsequent V2 safeguards (explicit `.gitattributes` negation, binary-asset separation, UTF-8 rune checks, blocking-checkpoint partial omission checks, fail-closed `verdict`, dismissal rediscovery transparency, deterministic defect identity/lifecycle, timeout categorization, `EffectiveModel()` calibration, migration `006`, bounded Prometheus metrics, and `reviewscore` V2) are documented in [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md) and [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md). For mention acknowledgement, Check Run lifecycle, location recovery, and publication reliability (PR #303 and PR #290), see [MENTION_AND_PUBLICATION_RELIABILITY.md](MENTION_AND_PUBLICATION_RELIABILITY.md).
+> **Review Intelligence V2 update:** Subsequent V2 safeguards (explicit `.gitattributes` negation, binary-asset separation, UTF-8 rune checks, blocking-checkpoint partial omission checks, fail-closed `verdict`, dismissal rediscovery transparency, deterministic defect identity/lifecycle, timeout categorization, `EffectiveModel()` calibration, migration `006`, bounded Prometheus metrics, and `reviewscore` V2) are documented in [REVIEW_INTELLIGENCE_V2.md](REVIEW_INTELLIGENCE_V2.md) and [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md). For mention acknowledgement, Check Run lifecycle, location recovery, and publication reliability (PR #303 and PR #290), see [MENTION_AND_PUBLICATION_RELIABILITY.md](MENTION_AND_PUBLICATION_RELIABILITY.md). For bounded autonomous recovery, stable checkpoint identity, and recovery telemetry, see [REVIEW_RECOVERY.md](REVIEW_RECOVERY.md).
 
 ## Incident and reproduction
 
@@ -114,10 +114,13 @@ does not affect discovery or approval.
   credential only to memory-enabled runs. Provider configuration remains
   trusted. Git content requests require one file. Non-review sessions can
   also inspect summary statistics and commit history without patches.
-- A saved blocker followed by an empty final verdict records
-  `checkpoint_conflict` and produces a partial report. This signal includes
-  legitimate corrections. It needs human evaluation before changing the
-  approval rule.
+- A saved blocker omitted from final output no longer discards the review
+  immediately. Server-issued checkpoint IDs and deterministic reconciliation
+  decide whether the blocker was explicitly confirmed, updated, or retracted.
+  Genuine conflicts enter bounded checkpoint recovery; only an unresolved
+  conflict records a checkpoint-category partial report. This signal still
+  includes legitimate corrections and needs human evaluation before changing
+  the approval rule.
 
 ## Issue write recovery
 
@@ -166,3 +169,14 @@ and a failed comment write. Delivery replacement tests run on memory,
 BoltDB and PostgreSQL. Set TEST_DATABASE_URL only to a disposable database.
 The integration tests truncate queue tables. Run the packages serially
 with `go test -p 1 ./...` when they share one database.
+
+
+## Recovery authority and publication
+
+Review-wide patch debt survives scoped model sessions. Formatting repair must
+preserve a structurally known finding inventory. Recovery commits validated
+changes to a private ledger, and each formal verdict passes final validation
+and a current-target check. PostgreSQL workers also check their active lease
+before submission. Reviewers should track missing provider usage, unresolved
+evidence, retraction correctness, and ambiguous publication separately.
+[Recovery architecture](REVIEW_RECOVERY.md)

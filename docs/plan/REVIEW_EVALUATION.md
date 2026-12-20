@@ -1,6 +1,6 @@
 # Offline Evaluation Framework (`reviewscore` V2)
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 `api/cmd/reviewscore` provides read-only, reproducible offline evaluation for
 review quality, convergence, cost efficiency, calibration error, and bias
@@ -48,11 +48,33 @@ Tracked metrics:
 - `evidence_coverage`, `complete_review_rate`, `timeout_rate`
 - `convergence` (`median_distinct_revisions`, breakdown by failure cause)
 - `cost_efficiency` (tokens, tool calls, durations, valid defects per 100k tokens)
+- `recovery` (`recovery_attempts`, `recovery_successes`, `recovery_progress`, `recovery_ms`,
+  `recovery_model_calls`, `recovery_tool_calls`, `recovery_input_tokens`,
+  `recovery_output_tokens`, `recovery_cached_tokens`,
+  `recovery_usage_reports`, `attempts_with_recovery`,
+  `recovered_completions`, pass success and recovered-completion rates)
 - `bias_sensitivity`
 - `calibration` backtest (`mae_minutes`, `median_ae_minutes`,
   `timeout_prediction_recall`, `false_oversize_rate`, `underestimated_rate`)
 
 ---
+
+## Recovery Measurement Rules
+
+- Recovered completions require a new, validated formal publication. Count
+  incremental progress and per-objective resolution separately. Exclude
+  replayed publications and terminal partials from recovered completions.
+- Keep primary discovery tokens/tool calls separate from recovery deltas.
+  `recovery_usage_reports` identifies whether providers returned usage data;
+  missing reports mean unknown cost, not zero cost.
+- Include recovery duration and calls in end-to-end cost, while reporting them
+  separately so reviewers can distinguish ordinary review cost from localized
+  repair overhead.
+- A successful ordinary first-pass review should have zero recovery model
+  calls. Alert on nonzero recovery cost for runs that never entered a
+  validation-failure path.
+- Finding preservation, duplicate rate, and false approvals still require
+  human-adjudicated labels; telemetry counters alone cannot prove correctness.
 
 ## CLI Workflows (from `api/`)
 

@@ -1,12 +1,14 @@
 # elyoraa Review Intelligence V2
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 This document describes the Review Intelligence V2 architecture, invariants,
 algorithms, limitations, migration notes, and rollback procedures. For primary
 research verification see [REVIEW_INTELLIGENCE_RESEARCH.md](REVIEW_INTELLIGENCE_RESEARCH.md);
-for offline benchmarking see [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md); for
-existing operational safeguards see [REVIEW_SYSTEM_AUDIT.md](REVIEW_SYSTEM_AUDIT.md)
+for bounded recovery details see [REVIEW_RECOVERY.md](REVIEW_RECOVERY.md) and
+[REVIEW_RECOVERY_RESEARCH.md](REVIEW_RECOVERY_RESEARCH.md); for offline
+benchmarking see [REVIEW_EVALUATION.md](REVIEW_EVALUATION.md); for existing
+operational safeguards see [REVIEW_SYSTEM_AUDIT.md](REVIEW_SYSTEM_AUDIT.md)
 and [REVIEW_BUDGET.md](REVIEW_BUDGET.md).
 
 ---
@@ -25,11 +27,15 @@ flowchart TD
     G --> G2["Relevant Dependency Inspection"]
     G --> G3["Bounded Defect-Family Exploration"]
     G --> G4["Active Candidate Disproof & Checkpoints"]
-    G1 --> H["Validated Fresh Findings & Checkpoint Check"]
+    G1 --> H["Validated Fresh Findings & Checkpoint Reconciliation"]
     G2 --> H
     G3 --> H
     G4 --> H
-    H --> I["Isolated Post-Discovery Reconciliation"]
+    H --> V{"Complete and consistent?"}
+    V -->|Yes| I["Isolated Post-Discovery Reconciliation"]
+    V -->|No| R["Classify failure + bounded targeted recovery"]
+    R -->|Validated candidate| H
+    R -->|No truthful progress / budget exhausted| X["Honest partial report (last resort)"]
     I --> J["Defect Identity & Lifecycle Classification"]
     J --> K["Fail-Closed Severity & Completeness Verdict Policy"]
     K --> L["GitHub Publication & Target Re-Check"]
@@ -137,11 +143,42 @@ labels.
   (`PreviousReview.Findings`), stored on `PreviousReview.Dismissed` (never
   exposed to fresh discovery), and if independently rediscovered on current
   code, **preserved with a transparency note** rather than suppressed.
-- **Blocking checkpoint protection (`checkSavedFindings`):** Preserves
-  unretracted `high`/`medium` checkpoints even when final JSON emits *other*
-  findings, matching equivalents via deterministic identity so legitimate
-  rewording does not trigger false conflicts. Explicit retraction still requires
-  exact match and 20–1200 bytes of concrete disproof rationale.
+- **Stable checkpoint identity and deterministic reconciliation
+  (`checkpoint.go`):** The MCP checkpoint tool now returns server-issued,
+  attempt-scoped IDs (`cp_0001`, …). A byte-identical redelivery is idempotent;
+  the ID permits a bounded refinement only after identity and severity checks.
+  A separate retraction requires a cited excerpt from the pinned head. Final output may confirm
+  one checkpoint with `checkpoint_id` or consolidate several with
+  `checkpoint_ids`, but Go strips and rejects unknown, inactive, duplicate, or
+  visibly unrelated references. Backward-compatible implicit matching remains
+  deterministic: exact/strong identity can confirm a reworded checkpoint, while
+  ambiguity or opposite polarity remains unresolved. Checkpoint reconciliation
+  never silently lowers severity and preserves the stronger verification or
+  regression-test evidence. Unretracted high/medium checkpoints cannot disappear
+  merely because final JSON omitted them.
+- **Autonomous bounded recovery (`recovery.go`, `prompts/review_recovery.md`):**
+  Validation failure is classified before termination. Recoverable classes are
+  structured output, provider/transport failure after partial work, checkpoint
+  conflict, missing patch evidence, incomplete coverage, semantic validation,
+  and unsafe finding location. Genuine job-budget exhaustion, over-broad
+  objectives, cancellations, supersession, and protected/incomplete manifests do
+  not consume recovery budget. A machine-generated objective (never model
+  self-description) bounds the missing files/passes, pending patch receipts,
+  checkpoint IDs, validation error, and tightly clipped malformed-output
+  excerpt. The default cross-objective budget is `REVIEW_RECOVERY_ATTEMPTS=2`;
+  all passes share the `REVIEW_RECOVERY_TIMEOUT=4m` budget and the enclosing
+  job deadline. Formatting/location and checkpoint/semantic passes have
+  shorter per-pass limits. A continuation can repeat only when the previous candidate made
+  measurable durable progress.
+- **Recovery candidate invariants:** validated candidates pass the same output
+  and semantic validation as a fresh review. They may not erase prior truthful
+  file/pass evidence, silently drop or downgrade any existing finding, invent
+  coverage during structural repair, create cross-attempt checkpoint references,
+  or add unrelated findings outside evidence-continuation scope. A finding may
+  disappear only when its active checkpoint was explicitly retracted with
+  concrete evidence. Raw malformed output is treated as untrusted diagnostic
+  evidence, never as proof. If no validated complete candidate emerges, the
+  system posts an honest category-specific partial review rather than a verdict.
 
 ### 7. Adaptive Budget, Timeout Taxonomy & Calibration (`budget.go`, `attempts.go`)
 
@@ -197,20 +234,62 @@ SHA, body, user, or arbitrary model strings):
 - `elyoraa_split_proposals_total{event}`
 - `elyoraa_growth_advisories_total`
 - `elyoraa_review_tokens_total{kind}`
+- `elyoraa_review_recovery_total{kind,result}` (`kind`: `structured_output`,
+  `checkpoint`, `evidence`, `coverage`, `semantic`, `location`, `provider`;
+  `result`: `success`/`failed`/`skipped`)
+- `elyoraa_review_partial_total{category}` now distinguishes checkpoint,
+  structured-output, coverage, semantic, evidence, location, budget, provider,
+  publication, cancellation, and supersession categories (plus `other`) instead of
+  collapsing all validation failures together.
 
 High-cardinality analysis lives in `review_attempts` (additive optional JSONB
 fields — pre-existing records remain readable without backfill).
 
 ---
 
+## Residual Limitations and Failure Boundaries
+
+Recovery improves completion within one live job; it is not durable step
+execution. A process crash, forced shutdown, or cancellation can still abandon
+in-memory checkpoint state, and a requeued job starts a fresh independent
+review. This is deliberate: checkpoint IDs are attempt-scoped, so a future job
+cannot spoof or inherit an unverified ledger.
+
+Checkpoint matching is conservative rather than semantic-perfect. Strongly
+reworded but genuinely equivalent findings can remain separate, while
+server-side evidence merging intentionally keeps the higher severity. This
+favors duplicate disclosure and human adjudication over silent deletion.
+
+The recovery system cannot prove that the model actually inspected every byte
+of a file. `files_reviewed` and `passes_completed` remain model attestations
+constrained by deterministic evidence receipts, not independent proof of
+cognitive coverage. Oversized repositories can still exceed the hard
+whole-job budget, and provider outages or systemic malformed-output behavior
+can consume recovery budget without producing a publishable candidate.
+
+Unresolved checkpoint leads are deliberately labeled unconfirmed. They may be
+false positives, but they are not silently erased; conversely, a successful
+recovery should not be interpreted as proof that every checkpoint was a true
+defect. Offline replay and human adjudication remain the measurement path.
+
+---
+
 ## Migration & Rollback
 
-- **New env vars:** None required. All V2 improvements reuse existing config
-  and `.elyoraa.yml` settings.
+- **New env vars:** `REVIEW_RECOVERY_ATTEMPTS` (default `2`, `0` disables
+  targeted recovery) and `REVIEW_RECOVERY_TIMEOUT` (default `4m`). Both are
+  optional; existing deployments inherit safe bounded defaults. Recovery never
+  extends `REVIEW_TIMEOUT`, so operators increasing recovery depth should also
+  preserve adequate finalization and reconciliation headroom in the whole-job
+  timeout.
 - **Database migration:** `006_review_attempt_effective_model_idx.up.sql` adds
   two non-destructive expression indexes on `review_attempts` for
   `EffectiveModel()` calibration lookups. Existing `001`–`005` rows and
   in-flight BoltDB/Postgres jobs remain fully readable.
-- **Rollback:** Deploy previous image SHA; optionally run down migration `006`
-  (dropping the two indexes is safe and reversible). Existing `ReviewAttempt`
-  fields use `omitempty` and are ignored cleanly by older binaries.
+- **Rollback:** Deploy previous image SHA and optionally set
+  `REVIEW_RECOVERY_ATTEMPTS=0` to disable optional model calls while
+  retaining deterministic safeguards. Migration `006` can
+  also be rolled back by dropping its two indexes; that is safe and reversible.
+  Additive `ReviewAttempt` recovery fields use `omitempty` and are ignored
+  cleanly by older binaries. In-memory checkpoints never persist across a
+  rollback or restart, so rollback cannot create stale cross-attempt identity.
