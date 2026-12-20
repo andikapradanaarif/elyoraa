@@ -81,7 +81,7 @@ func TestReplayLeakageFirewallAndZeroDenominators(t *testing.T) {
 
 func TestBacktestAttempts(t *testing.T) {
 	rows := []queue.ReviewAttempt{
-		{Outcome: "approved", Effort: 1000, Rate: 100, BudgetMinutes: 15, ModelMS: 600000}, // pred 10, actual 10
+		{Outcome: "approved", Effort: 1000, Rate: 100, BudgetMinutes: 15, ModelMS: 600000, RecoveryAttempts: 2, RecoverySuccesses: 1, RecoveryModelCalls: 2, RecoveryInputTokens: 100, RecoveryOutputTokens: 40, RecoveryCachedTokens: 10, RecoveryUsageReports: 2, RecoveryToolCalls: 6, RecoveryEvents: []queue.RecoveryEvent{{ElapsedMS: 30000}, {ElapsedMS: 20000}}}, // pred 10, actual 10
 		{Outcome: "approved", Effort: 1600, Rate: 100, BudgetMinutes: 15, ModelMS: 720000}, // pred 16 (>15), actual 12 (false oversize)
 		{Outcome: "timeout", Effort: 2000, Rate: 100, BudgetMinutes: 15, ModelMS: 900000},  // pred 20 (>15), timeout hit
 		{Outcome: "cancelled", Effort: 9000, Rate: 100, BudgetMinutes: 15, ModelMS: 5000},  // excluded
@@ -92,5 +92,8 @@ func TestBacktestAttempts(t *testing.T) {
 	}
 	if bt.MAE == nil || *bt.MAE != 2.0 || bt.FalseOversizeRate == nil || *bt.FalseOversizeRate != 1.0 || bt.TimeoutPredictionRecall == nil || *bt.TimeoutPredictionRecall != 1.0 {
 		t.Fatalf("unexpected backtest: %+v", bt)
+	}
+	if bt.RecoveryAttempts != 2 || bt.RecoverySuccesses != 1 || bt.RecoveryMS != 50000 || bt.RecoveryModelCalls != 2 || bt.RecoveryInputTokens != 100 || bt.RecoveryOutputTokens != 40 || bt.RecoveryCachedTokens != 10 || bt.RecoveryUsageReports != 2 || bt.RecoveryToolCalls != 6 || bt.AttemptsWithRecovery != 1 || bt.RecoveredCompletions != 1 || bt.RecoveryPassSuccessRate == nil || *bt.RecoveryPassSuccessRate != 0.5 || bt.RecoveredCompletionRate == nil || *bt.RecoveredCompletionRate != 1.0 {
+		t.Fatalf("unexpected recovery backtest telemetry: %+v", bt)
 	}
 }

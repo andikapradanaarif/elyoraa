@@ -133,21 +133,21 @@ type ResultFinding struct {
 // EvalReport aggregates per-PR, grouped, micro, and macro evaluation metrics.
 // Undefined ratios are nil (marshaled as JSON null), never 1.0.
 type EvalReport struct {
-	Dataset        string                   `json:"dataset,omitempty"`
-	Variant        string                   `json:"variant,omitempty"`
-	Model          string                   `json:"model,omitempty"`
-	PromptVersion  string                   `json:"prompt_version,omitempty"`
-	Summary        AggregateMetrics         `json:"summary"`
-	MacroPR        MacroMetrics             `json:"macro_pr"`
-	ByPR           map[string]PRMetrics     `json:"by_pr"`
-	ByRepo         map[string]MetricCounts  `json:"by_repo"`
-	ByModel        map[string]MetricCounts  `json:"by_model"`
-	ByPrompt       map[string]MetricCounts  `json:"by_prompt_version"`
-	BySeverity     map[string]MetricCounts  `json:"by_severity"`
-	Convergence    ConvergenceSummary       `json:"convergence"`
+	Dataset         string                   `json:"dataset,omitempty"`
+	Variant         string                   `json:"variant,omitempty"`
+	Model           string                   `json:"model,omitempty"`
+	PromptVersion   string                   `json:"prompt_version,omitempty"`
+	Summary         AggregateMetrics         `json:"summary"`
+	MacroPR         MacroMetrics             `json:"macro_pr"`
+	ByPR            map[string]PRMetrics     `json:"by_pr"`
+	ByRepo          map[string]MetricCounts  `json:"by_repo"`
+	ByModel         map[string]MetricCounts  `json:"by_model"`
+	ByPrompt        map[string]MetricCounts  `json:"by_prompt_version"`
+	BySeverity      map[string]MetricCounts  `json:"by_severity"`
+	Convergence     ConvergenceSummary       `json:"convergence"`
 	BiasSensitivity *BiasSensitivityReport   `json:"bias_sensitivity,omitempty"`
-	MissingData    MissingDataCounts        `json:"missing_data"`
-	Calibration    *CalibrationBacktestResp `json:"calibration,omitempty"`
+	MissingData     MissingDataCounts        `json:"missing_data"`
+	Calibration     *CalibrationBacktestResp `json:"calibration,omitempty"`
 }
 
 type MetricCounts struct {
@@ -262,6 +262,20 @@ type CalibrationBacktestResp struct {
 	TimeoutPredictionRecall *float64 `json:"timeout_prediction_recall"`
 	FalseOversizeRate       *float64 `json:"false_oversize_rate"`
 	UnderestimatedRate      *float64 `json:"underestimated_rate"`
+	RecoveryAttempts        int      `json:"recovery_attempts"`
+	RecoveryProgress        int      `json:"recovery_progress"`
+	RecoverySuccesses       int      `json:"recovery_successes"`
+	RecoveryModelCalls      int      `json:"recovery_model_calls"`
+	RecoveryInputTokens     int64    `json:"recovery_input_tokens"`
+	RecoveryOutputTokens    int64    `json:"recovery_output_tokens"`
+	RecoveryCachedTokens    int64    `json:"recovery_cached_tokens"`
+	RecoveryUsageReports    int      `json:"recovery_usage_reports"`
+	RecoveryToolCalls       int      `json:"recovery_tool_calls"`
+	RecoveryMS              int64    `json:"recovery_ms"`
+	AttemptsWithRecovery    int      `json:"attempts_with_recovery"`
+	RecoveredCompletions    int      `json:"recovered_completions"`
+	RecoveryPassSuccessRate *float64 `json:"recovery_pass_success_rate"`
+	RecoveredCompletionRate *float64 `json:"recovered_completion_rate"`
 }
 
 func runSubcommand(cmd string, args []string) error {
@@ -426,6 +440,8 @@ func runSubcommand(cmd string, args []string) error {
 		_, _ = fmt.Fprintf(os.Stdout, "Calibration backtest: %d samples (%d completed, %d timeouts)\n", bt.Samples, bt.CompletedSamples, bt.TimeoutSamples)
 		_, _ = fmt.Fprintf(os.Stdout, "  MAE (min): %s | Median AE (min): %s\n", fmtFloat(bt.MAE), fmtFloat(bt.MedianAE))
 		_, _ = fmt.Fprintf(os.Stdout, "  Timeout recall: %s | False oversize: %s | Underestimated: %s\n", fmtPct(bt.TimeoutPredictionRecall), fmtPct(bt.FalseOversizeRate), fmtPct(bt.UnderestimatedRate))
+		_, _ = fmt.Fprintf(os.Stdout, "  Recovery: %d/%d passes succeeded across %d attempt(s); recovered completions: %s\n", bt.RecoverySuccesses, bt.RecoveryAttempts, bt.AttemptsWithRecovery, fmtPct(bt.RecoveredCompletionRate))
+		_, _ = fmt.Fprintf(os.Stdout, "  Recovery cost: %d model call(s), %d tool call(s), %d input/%d output/%d cached tokens across %d usage report(s)\n", bt.RecoveryModelCalls, bt.RecoveryToolCalls, bt.RecoveryInputTokens, bt.RecoveryOutputTokens, bt.RecoveryCachedTokens, bt.RecoveryUsageReports)
 		return nil
 	default:
 		return fmt.Errorf("unknown subcommand %q", cmd)
@@ -980,7 +996,25 @@ func backtestAttempts(rows []queue.ReviewAttempt, fallbackRate int) CalibrationB
 	underestimated := 0
 
 	for _, a := range rows {
-		if a.Truncated || a.Effort <= 0 || a.ModelMS <= 0 {
+		out.RecoveryAttempts += a.RecoveryAttempts
+		out.RecoverySuccesses += a.RecoverySuccesses
+		out.RecoveryProgress += a.RecoveryProgress
+		out.RecoveryModelCalls += a.RecoveryModelCalls
+		out.RecoveryInputTokens += a.RecoveryInputTokens
+		out.RecoveryOutputTokens += a.RecoveryOutputTokens
+		out.RecoveryCachedTokens += a.RecoveryCachedTokens
+		out.RecoveryUsageReports += a.RecoveryUsageReports
+		out.RecoveryToolCalls += a.RecoveryToolCalls
+		for _, event := range a.RecoveryEvents {
+			out.RecoveryMS += event.ElapsedMS
+		}
+		if a.RecoveryAttempts > 0 {
+			out.AttemptsWithRecovery++
+			if !a.PublicationReplayed && (a.RecoverySuccesses > 0 || a.RecoveryProgress > 0) && (a.Outcome == "approved" || a.Outcome == "commented" || a.Outcome == "changes_requested") {
+				out.RecoveredCompletions++
+			}
+		}
+		if a.Truncated || a.PublicationReplayed || a.Effort <= 0 || a.ModelMS <= 0 {
 			continue
 		}
 		rate := a.Rate
@@ -1022,6 +1056,8 @@ func backtestAttempts(rows []queue.ReviewAttempt, fallbackRate int) CalibrationB
 	}
 	out.TimeoutPredictionRecall = ratio(timeoutPred, timeoutTotal)
 	out.FalseOversizeRate = ratio(oversizeFalse, oversizeTotal)
+	out.RecoveryPassSuccessRate = ratio(out.RecoverySuccesses, out.RecoveryAttempts)
+	out.RecoveredCompletionRate = ratio(out.RecoveredCompletions, out.AttemptsWithRecovery)
 	return out
 }
 
