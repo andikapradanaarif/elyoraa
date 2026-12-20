@@ -141,7 +141,7 @@ func TestCrushChildAndRetryBoundary(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "provider-value")
 	r := ReviewUsecase{cfg: &config.Config{CrushBin: "env"}}
 	for _, memory := range []bool{false, true} {
-		out, err := r.execCrush(t.Context(), t.TempDir(), nil, "", 1, memory)
+		out, err := r.execCrush(t.Context(), t.TempDir(), nil, "", 1, memory, 0)
 		if err != nil || strings.Contains(out, "MEM0_API_KEY=server-value") != memory || strings.Contains(strings.ReplaceAll(out, "MEM0_API_KEY=server-value", ""), "server-value") || !strings.Contains(out, "OPENAI_API_KEY=provider-value") {
 			t.Fatal("incorrect child environment")
 		}

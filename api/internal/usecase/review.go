@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -339,11 +340,23 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		defer progress.mu.Unlock()
 		observation.ToolCalls = progress.totalCalls
 		observation.Retractions = progress.retractions
+		for _, rec := range progress.checkpoints {
+			switch rec.State {
+			case checkpointConsolidated:
+				observation.CheckpointConsolidated++
+				observation.CheckpointResolved++
+			case checkpointConfirmed:
+				observation.CheckpointResolved++
+			case checkpointSaved, checkpointUpdated, checkpointUnresolved:
+				observation.CheckpointUnresolved++
+			}
+		}
 	}()
 	if raw, e := os.ReadFile(filepath.Join(r.cfg.PromptsDir, "review.md")); e == nil {
 		observation.PromptRevision = fingerprint(string(raw))[:16]
 	}
 	progress.observation = &observation
+	recoveryBudget := newRecoveryBudget(r.cfg.ReviewRecoveryAttempts, r.cfg.ReviewRecoveryTimeout)
 	progress.guidelines = reviewGuidelines(ctx, r.cache, &j, rc)
 	extraCtx, stopExtra := context.WithTimeout(ctx, 3*time.Second)
 	progress.intent = r.gh.IntentContext(extraCtx, &j, r.cfg.CheckRuns)
@@ -373,6 +386,19 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	observation.PrepMS = freshStart.Sub(start).Milliseconds()
 	out, attempts, _, err := r.runCrushWithProgress(modelCtx, &j, worktree, prompt, validateReviewOutput, progress)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
+	discoveryMS := observation.ModelMS
+	observation.DiscoveryModelMS = &discoveryMS
+	parsedFresh, parseErr := parseReviewOutput(out)
+	var review, failedOutput *domain.Output
+	if parseErr == nil {
+		observation.OriginalFindings = len(dedupeExactFindings(parsedFresh.Comments))
+		failedOutput = parsedFresh
+	} else if strings.TrimSpace(out) != "" {
+		extracted := salvageReview(out)
+		observation.OriginalFindings = len(extracted.Output.Comments)
+		failedOutput = &extracted.Output
+	}
+
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			observation.TimeoutCategory = timeoutCancelled
@@ -384,73 +410,233 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if isGenuineBudgetFailure(observation.TimeoutCategory) {
 			observation.Outcome = "timeout"
 		}
-		extraGuidance := ""
-		if isGenuineBudgetFailure(observation.TimeoutCategory) && r.q != nil {
-			extraGuidance = repeatedTimeoutGuidance(repeatedBudgetFailures(ctx, r.q.Journal(), observation.Repo, observation.Number, observation.Head)+1, r.cfg.BotHandle)
-		}
-		partCategory := "provider"
-		if isGenuineBudgetFailure(observation.TimeoutCategory) {
-			partCategory = "budget"
-		}
-		if saved := progress.snapshot(); saved != nil {
-			observation.Reviewed = countReviewed(prInfo, saved)
-			return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, saved, "Progress was saved before the run stopped because "+humanCrushReason(reason)+"."+extraGuidance, partCategory, nil)
-		}
-		message := r.crushFailureStatus(&j, "Review", err, attempts) + extraGuidance
-		if isGenuineBudgetFailure(observation.TimeoutCategory) {
-			message += r.stackHint(ctx, worktree, &j, prInfo)
-		}
-		if r.metrics != nil {
-			r.metrics.IncReviewPartial(partCategory)
-		}
-		if writeErr := r.publishResult(ctx, j, message); writeErr != nil {
-			if errors.Is(writeErr, queue.ErrJobCancelled) {
-				return attempts, writeErr
+
+		// Recoverable provider/structured-output failures use checkpointed work
+		// as evidence continuation. Genuine job-budget exhaustion is not recovered:
+		// there is no truthful time left in which to complete missing evidence.
+		if !isGenuineBudgetFailure(observation.TimeoutCategory) {
+			base := progress.snapshot()
+			if base == nil {
+				base = &domain.Output{Comments: []domain.Comment{}}
 			}
-			observation.TimeoutCategory = timeoutPublicationFailed
-			r.markFailed(ctx, j, "post review failure")
-			return attempts, fmt.Errorf("post review failure: %w", writeErr)
+			kind := "provider"
+			obj := recoveryObjective{
+				Kind:   kind,
+				Reason: "The independent run stopped because " + humanCrushReason(reason) + ". Complete only the missing evidence using verified checkpointed work.",
+			}
+			if reason == "malformed output" || reason == "no output" || strings.TrimSpace(out) != "" {
+				if parsedFresh != nil && parsedFresh.Comments != nil {
+					// Syntactically valid but validation-incomplete output is evidence
+					// continuation, not mere text repair: missing audit fields must be
+					// truthfully inspected rather than invented during reformatting.
+					base = cloneOutput(parsedFresh)
+					progress.unseen(base)
+					failedOutput = base
+					kind = "coverage"
+					obj.Kind = kind
+					obj.Reason = "The independent run produced structured output that failed validation. Complete the missing audit evidence truthfully without inventing coverage."
+					obj.MissingFiles, obj.MissingPasses = missingCoverage(prInfo, base)
+				} else if strings.TrimSpace(out) == "" && len(base.FilesReviewed)+len(base.Comments) > 0 {
+					// Empty provider output cannot be structurally repaired, but
+					// checkpointed work can bound a continuation.
+					obj.MissingFiles, obj.MissingPasses = missingCoverage(prInfo, base)
+				} else {
+					kind = "structured_output"
+					obj.Kind = kind
+					obj.Reason = "The independent run produced unusable structured output. Repair the structure without inventing evidence, then preserve validation truthfully."
+					obj.MalformedExcerpt = out
+				}
+			} else if len(base.FilesReviewed)+len(base.Comments) > 0 {
+				obj.MissingFiles, obj.MissingPasses = missingCoverage(prInfo, base)
+			}
+			continuationTooBroad := false
+			if kind != "structured_output" {
+				obj.PendingPatches = intersectStrings(progress.pendingPatchPaths(), obj.MissingFiles)
+				// Continuation is a bounded local repair, not a hidden second full
+				// review. Broad restarts remain terminal partials/failures.
+				if len(obj.MissingFiles) > recoveryMaxMissingFiles || len(obj.MissingFiles)+len(obj.MissingPasses) > recoveryMaxMissingItems {
+					continuationTooBroad = true
+					obj.MissingFiles, obj.MissingPasses, obj.PendingPatches = nil, nil, nil
+				}
+			}
+			if kind == "structured_output" || len(obj.MissingFiles)+len(obj.MissingPasses) > 0 {
+				if candidate, recErr := r.attemptReviewRecovery(modelCtx, &j, worktree, prInfo, progress, base, obj, recoveryBudget, &observation); recErr == nil {
+					review = candidate
+					slog.Info("review recovered after independent run failure", "job", j.JobKey, "kind", kind)
+				} else {
+					slog.Warn("review recovery after independent run failure was unsuccessful", "job", j.JobKey, "kind", kind, "error", recErr)
+				}
+			} else if continuationTooBroad {
+				r.recordRecovery(&observation, kind, "skipped", "objective_too_broad", 0)
+			}
 		}
-		r.markFailed(ctx, j, crushFailureMark("run crush", err))
-		return attempts, fmt.Errorf("run crush: %w", err)
-	}
-	review, err := parseReviewOutput(out)
-	if err != nil {
-		// Should not happen — runCrush validates the output — but never
-		// approve on a parse failure.
-		observation.TimeoutCategory = timeoutMalformedOutput
-		r.updatePending(ctx, &j, "Review failed: could not parse Crush output.")
-		r.markFailed(ctx, j, "parse output")
-		return attempts, fmt.Errorf("parse output: %w", err)
+		if review == nil {
+			extraGuidance := ""
+			if isGenuineBudgetFailure(observation.TimeoutCategory) && r.q != nil {
+				extraGuidance = repeatedTimeoutGuidance(repeatedBudgetFailures(ctx, r.q.Journal(), observation.Repo, observation.Number, observation.Head)+1, r.cfg.BotHandle)
+			}
+			partCategory := "provider"
+			if reason == "malformed output" || reason == "no output" || failedOutput != nil {
+				partCategory = "structured_output"
+			}
+			if isGenuineBudgetFailure(observation.TimeoutCategory) {
+				partCategory = "budget"
+			}
+			if saved := progress.partialSnapshot(failedOutput); saved != nil {
+				observation.Reviewed = countReviewed(prInfo, saved)
+				return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, saved, "The run stopped before the result could be validated because "+humanCrushReason(reason)+"."+extraGuidance+recoveryTerminalNote(&observation, ""), partCategory, nil)
+			}
+			message := r.crushFailureStatus(&j, "Review", err, attempts) + extraGuidance
+			if isGenuineBudgetFailure(observation.TimeoutCategory) {
+				message += r.stackHint(ctx, worktree, &j, prInfo)
+			}
+			if r.metrics != nil {
+				r.metrics.IncReviewPartial(partCategory)
+			}
+			if writeErr := r.publishResult(ctx, j, message); writeErr != nil {
+				if errors.Is(writeErr, queue.ErrJobCancelled) {
+					return attempts, writeErr
+				}
+				observation.TimeoutCategory = timeoutPublicationFailed
+				r.markFailed(ctx, j, "post review failure")
+				return attempts, fmt.Errorf("post review failure: %w", writeErr)
+			}
+			r.markFailed(ctx, j, crushFailureMark("run crush", err))
+			return attempts, fmt.Errorf("run crush: %w", err)
+		}
+	} else {
+		review = parsedFresh
+		if parseErr != nil {
+			// Should not happen — runCrush validates the output — but never
+			// approve on a parse failure.
+			observation.TimeoutCategory = timeoutMalformedOutput
+			r.updatePending(ctx, &j, "Review failed: could not parse Crush output.")
+			r.markFailed(ctx, j, "parse output")
+			return attempts, fmt.Errorf("parse output: %w", parseErr)
+		}
 	}
 
 	// Second pass: reconcile previous-review findings against the fresh
 	// review. Merges still-present findings the fresh review missed and
 	// records each prior finding's status.
 	observation.Outcome = "invalid_output"
+	review.Comments = dedupeExactFindings(review.Comments)
 	review.PriorFindings = nil
-	if reason := checkSavedFindings(review, progress.snapshot()); reason != "" {
+	checkpointRec, checkpointReason := applyCheckpointReconciliation(review, progress.checkpointLedger(), prInfo.Files)
+	progress.noteCheckpointDispositions(checkpointRec.Dispositions)
+	if checkpointReason != "" {
 		observation.Outcome = "checkpoint_conflict"
-		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, reason)
+		observation.CheckpointConflicts += len(checkpointRec.Unresolved) + len(checkpointRec.Invalid)
+		ids := make([]string, 0, len(checkpointRec.Unresolved))
+		for _, rec := range checkpointRec.Unresolved {
+			ids = append(ids, rec.ID)
+		}
+		obj := recoveryObjective{
+			Kind:            "checkpoint",
+			Reason:          checkpointReason,
+			CheckpointIDs:   ids,
+			ValidationError: strings.Join(checkpointRec.Invalid, "; "),
+		}
+		if candidate, recErr := r.attemptReviewRecovery(modelCtx, &j, worktree, prInfo, progress, review, obj, recoveryBudget, &observation); recErr == nil {
+			review = candidate
+			checkpointRec, checkpointReason = applyCheckpointReconciliation(review, progress.checkpointLedger(), prInfo.Files)
+			progress.noteCheckpointDispositions(checkpointRec.Dispositions)
+		} else {
+			slog.Warn("checkpoint recovery unsuccessful", "job", j.JobKey, "error", recErr, "unresolved", len(checkpointRec.Unresolved), "invalid", len(checkpointRec.Invalid))
+		}
+		if checkpointReason != "" {
+			return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), checkpointReason+recoveryTerminalNote(&observation, "checkpoint"), "checkpoint", nil)
+		}
 	}
 	missing := progress.unseen(review)
 	observation.Reviewed = countReviewed(prInfo, review)
-	if missing > 0 {
+	for missing > 0 {
 		observation.Outcome = "missing_evidence"
 		observation.TimeoutCategory = timeoutEvidenceFailure
-		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, fmt.Sprintf("Missing diff evidence for %d file(s). See remaining paths below.", missing))
+		pending := progress.pendingPatchPaths()
+		if len(pending) > recoveryMaxMissingFiles {
+			r.recordRecovery(&observation, "evidence", "skipped", "objective_too_broad", 0)
+			break
+		}
+		obj := recoveryObjective{
+			Kind:           "evidence",
+			Reason:         fmt.Sprintf("Missing complete diff evidence for %d file(s).", missing),
+			MissingFiles:   pending,
+			PendingPatches: pending,
+		}
+		candidate, recErr := r.attemptReviewRecovery(modelCtx, &j, worktree, prInfo, progress, review, obj, recoveryBudget, &observation)
+		if recErr != nil {
+			slog.Warn("evidence continuation unsuccessful", "job", j.JobKey, "error", recErr, "pending", pending)
+			break
+		}
+		review = candidate
+		nextMissing := progress.unseen(review)
+		observation.Reviewed = countReviewed(prInfo, review)
+		if nextMissing >= missing {
+			slog.Warn("evidence continuation made no durable progress", "job", j.JobKey, "before", missing, "after", nextMissing)
+			missing = nextMissing
+			break
+		}
+		missing = nextMissing
+	}
+	if missing > 0 {
+		return attempts, r.postPartial(ctx, j, worktree, prInfo, progress.partialSnapshot(review), fmt.Sprintf("Missing diff evidence for %d file(s). See remaining paths below.", missing)+recoveryTerminalNote(&observation, "evidence"))
+	}
+	coverageDebt := func() int {
+		files, passes := missingCoverage(prInfo, review)
+		debt := len(files) + len(passes)
+		if review.Partial {
+			debt++
+		}
+		return debt
+	}
+	for !fullCoverage(prInfo, review) {
+		observation.Outcome = "partial"
+		debtBefore := coverageDebt()
+		missingFiles, missingPasses := missingCoverage(prInfo, review)
+		obj := recoveryObjective{
+			Kind:          "coverage",
+			Reason:        "The review ended before all files and validation passes could be truthfully confirmed.",
+			MissingFiles:  missingFiles,
+			MissingPasses: missingPasses,
+		}
+		if len(missingFiles) > recoveryMaxMissingFiles || len(missingFiles)+len(missingPasses) > recoveryMaxMissingItems {
+			r.recordRecovery(&observation, "coverage", "skipped", "objective_too_broad", 0)
+			break
+		}
+		candidate, recErr := r.attemptReviewRecovery(modelCtx, &j, worktree, prInfo, progress, review, obj, recoveryBudget, &observation)
+		if recErr != nil {
+			slog.Warn("coverage continuation unsuccessful", "job", j.JobKey, "error", recErr, "missing_files", len(missingFiles), "missing_passes", len(missingPasses))
+			break
+		}
+		review = candidate
+		if debtAfter := coverageDebt(); debtAfter >= debtBefore {
+			slog.Warn("coverage continuation made no durable progress", "job", j.JobKey, "before", debtBefore, "after", debtAfter)
+			break
+		}
 	}
 	if !fullCoverage(prInfo, review) {
-		observation.Outcome = "partial"
-		return attempts, r.postPartial(ctx, j, worktree, prInfo, review, "The review ended before all checks could be confirmed.")
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), "The review ended before all checks could be confirmed."+recoveryTerminalNote(&observation, "coverage"), "coverage", nil)
 	}
-	observation.EvidenceComplete = true
 	if ctx.Err() == context.Canceled {
 		observation.TimeoutCategory = timeoutCancelled
 		return attempts, queue.ErrJobCancelled
 	}
 	if reason := checkFindingSemantics(review); reason != "" {
-		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, review, reason, "location", nil)
+		obj := recoveryObjective{Kind: "semantic", Reason: "A finding failed server-side semantic validation.", ValidationError: reason}
+		for i, c := range review.Comments {
+			if findingSemantics(c) != "" {
+				obj.FindingIndices = append(obj.FindingIndices, i)
+			}
+		}
+		if candidate, recErr := r.attemptReviewRecovery(modelCtx, &j, worktree, prInfo, progress, review, obj, recoveryBudget, &observation); recErr == nil {
+			review = candidate
+		} else {
+			slog.Warn("semantic validation recovery unsuccessful", "job", j.JobKey, "error", recErr, "validation", reason)
+		}
+		if reason := checkFindingSemantics(review); reason != "" {
+			return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), reason+recoveryTerminalNote(&observation, "semantic"), "semantic", nil)
+		}
 	}
 	freshCount := len(review.Comments)
 	freshSnapshot := append([]domain.Comment(nil), review.Comments...)
@@ -472,7 +658,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		slog.Warn("review history unavailable before recheck deadline", "job", j.JobKey)
 	}
 	delta := prepareRecheck(priorCtx, worktree, &j, prInfo, prevReview, r.cfg.MaxPatchBytes)
-	plan, recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo.Files, prevReview, review, delta)
+	plan, recOK, unaccountedHistory := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo.Files, prevReview, review, delta)
 	stopPrior()
 	if recheckState == "completed" && !recOK {
 		recheckState = "reconciliation_unavailable"
@@ -485,15 +671,60 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, queue.ErrJobCancelled
 	}
 
-	if reason := finishRecheck(prInfo, review, freshCount); reason != "" {
-		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, review, reason, "location", nil)
+	if unaccountedHistory {
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), "An earlier finding was marked still present without a corresponding current finding.", "semantic", nil)
+	}
+	if reason := finishRecheck(review, freshCount); reason != "" {
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), reason, "location", nil)
 	}
 	// Separate semantic validity from inline publishability: recover exact
 	// anchors deterministically and publish verified out-of-hunk findings in
-	// the formal review body instead of forcing a partial review.
-	review.Comments = groupFindings(review.Comments)
-	observation.OriginalFindings = len(review.Comments)
-	locPlan := resolveReviewLocations(prInfo, worktree, review.Comments)
+	// the formal review body instead of forcing a partial review. If a location
+	// remains unsafe, one bounded targeted validation pass may correct the
+	// finding; the deterministic resolver is rerun before anything publishes.
+	var locPlan locationPlan
+	locationFailureFingerprint := ""
+	for {
+		locPlan = resolveReviewLocations(ctx, prInfo, worktree, review.Comments)
+		if len(locPlan.Unresolved) == 0 {
+			break
+		}
+		parts := make([]string, 0, len(locPlan.Unresolved))
+		for _, unresolved := range locPlan.Unresolved {
+			parts = append(parts, fmt.Sprintf("%s:%d:%s:%s", unresolved.Original.Path, unresolved.Original.Line, unresolved.Result, unresolved.ReasonDetail))
+		}
+		slices.Sort(parts)
+		currentFingerprint := fingerprint(parts...)
+		if currentFingerprint == locationFailureFingerprint {
+			slog.Warn("location recovery made no durable progress", "job", j.JobKey, "unresolved", len(locPlan.Unresolved))
+			break
+		}
+		locationFailureFingerprint = currentFingerprint
+		details := make([]string, 0, min(5, len(locPlan.Unresolved)))
+		for _, unresolved := range locPlan.Unresolved {
+			if len(details) >= 5 {
+				break
+			}
+			details = append(details, fmt.Sprintf("%s:%d — %s", unresolved.Original.Path, unresolved.Original.Line, unresolved.ReasonDetail))
+		}
+		obj := recoveryObjective{
+			Kind:            "location",
+			Reason:          "One or more verified findings could not be tied safely to the current diff. Correct their accurate locations or preserve them; never drop them silently.",
+			ValidationError: strings.Join(details, "; "),
+		}
+		for i, c := range review.Comments {
+			if slices.ContainsFunc(locPlan.Unresolved, func(item resolvedFinding) bool { return sameComment(c, item.Original) }) {
+				obj.FindingIndices = append(obj.FindingIndices, i)
+			}
+		}
+		candidate, recErr := r.attemptReviewRecovery(modelCtx, &j, worktree, prInfo, progress, review, obj, recoveryBudget, &observation)
+		if recErr != nil {
+			slog.Warn("location recovery unsuccessful", "job", j.JobKey, "error", recErr, "unresolved", len(locPlan.Unresolved))
+			break
+		}
+		candidate.PriorFindings = slices.Clone(review.PriorFindings)
+		review = candidate
+	}
 	observation.InlineFindings = len(locPlan.Inline)
 	observation.SummaryFindings = len(locPlan.Summary)
 	observation.UnresolvedFindings = len(locPlan.Unresolved)
@@ -511,44 +742,29 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	if len(locPlan.Unresolved) > 0 {
 		observation.Outcome = "invalid_output"
-		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, review, locPlan.Unresolved[0].ReasonDetail, "location", locPlan.Unresolved)
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), locPlan.Unresolved[0].ReasonDetail+recoveryTerminalNote(&observation, "location"), "location", locPlan.Unresolved)
 	}
+
 	// Group only validated findings. History can suggest tests, never a verdict.
 	lifecycleCounts, rediscovered := classifyLifecycle(observation.Repo, observation.Number, prInfo.Files, freshSnapshot, prevReview, review.PriorFindings)
 	observation.LifecycleCounts = lifecycleCounts
 	observation.DismissedRediscovered = len(rediscovered)
-	verifiedAll := locPlan.verifiedFindings()
-	review.Comments = verifiedAll
+	validated, validationErr := validateFinalReview(ctx, &j, prInfo, progress, review, freshSnapshot, rc, locPlan)
+	if validationErr != nil {
+		if errors.Is(validationErr, queue.ErrJobCancelled) {
+			return attempts, validationErr
+		}
+		return attempts, r.postPartialForCategory(ctx, j, worktree, prInfo, progress.partialSnapshot(review), validationErr.Error(), "semantic", nil)
+	}
+	review = validated.output
+	observation.EvidenceComplete = true
+	observation.Reviewed = countReviewed(prInfo, review)
+	verifiedAll := review.Comments
 	reviewEvidence(&observation, review, freshCount)
+	observation.Fresh = observation.OriginalFindings
 	observation.Outcome = "publication_failed"
 	advice := stabilizationAdvice(prevReview, j.HeadSHA, verifiedAll, plan)
-	// Map ONLY inline-eligible findings to GitHub diff positions; verified
-	// out-of-hunk findings publish explicitly in the formal review body.
-	fileComments := r.gh.MapCommentsToPositions(prInfo.Files, locPlan.Inline)
-	// Any inline comment unexpectedly dropped by MapCommentsToPositions moves to summary-only
-	// so no verified finding can ever vanish silently.
-	type locationKey struct {
-		path, side string
-		line       int
-	}
-	mapped := make(map[locationKey]bool, len(fileComments))
-	for _, fc := range fileComments {
-		side := fc.Side
-		if side != "LEFT" {
-			side = "RIGHT"
-		}
-		mapped[locationKey{fc.Path, side, fc.Line}] = true
-	}
-	summaryOnly := append([]domain.Comment(nil), locPlan.Summary...)
-	for _, c := range locPlan.Inline {
-		side := c.Side
-		if side != "LEFT" {
-			side = "RIGHT"
-		}
-		if !mapped[locationKey{c.Path, side, c.Line}] {
-			summaryOnly = append(summaryOnly, c)
-		}
-	}
+	summaryOnly := validated.locations.Summary
 
 	summary := review.Summary
 	{
@@ -603,7 +819,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	summary += advice
 	// Growth is presentation-only. Neither model sees this comparison.
 	// Verdict runs across ALL verified findings (both inline and summary-only).
-	state, outcome := verdict(rc, verifiedAll)
+	state, outcome := validated.state, validated.outcome
 	if state != "REQUEST_CHANGES" {
 		summary = "**No blocking issues found.**\n\n" + summary
 	}
@@ -616,15 +832,13 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	summary += growth
 	pubMarker := buildPublicationMarker(observation.Repo, observation.Number, j.HeadSHA, j.DeliveryID)
-	summary += "\n\n" + pubMarker
-
-	if err := r.verifyTarget(ctx, &j, prInfo); err != nil {
-		observation.TimeoutCategory = timeoutSuperseded
-		return attempts, err
-	}
 
 	publishStart := time.Now()
-	reviewID, finalOutcome, pubErr := r.publishReviewWithRecovery(ctx, &j, prInfo, summary, fileComments, locPlan.Inline, state, outcome, pubMarker)
+	skipLabel := ""
+	if j.TriggerAuthor == "" && j.TriggerComment == "" && (j.Origin == "" || j.Origin == domain.OriginAuto) {
+		skipLabel = skipLabelFor(r.cfg, rc)
+	}
+	publication, pubErr := r.publishValidatedReview(ctx, &j, prInfo, validated, summary, pubMarker, skipLabel)
 	observation.PublishMS = time.Since(publishStart).Milliseconds()
 	if pubErr != nil {
 		if errors.Is(pubErr, queue.ErrJobCancelled) {
@@ -632,21 +846,29 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			return attempts, pubErr
 		}
 		observation.TimeoutCategory = timeoutPublicationFailed
-		r.updatePending(ctx, &j, "Review failed: could not post review comments.")
+		status := "Review failed: could not post review comments."
+		if strings.Contains(pubErr.Error(), "uncertain publication outcome") {
+			status = "Review analysis completed, but GitHub did not confirm whether the review was published. I did not repeat the write because that could duplicate the review. Check whether a review appeared; if none did, ask the bot operator to retry the existing job."
+		}
+		r.updatePending(ctx, &j, status)
 		r.markFailed(ctx, j, "post review")
 		return attempts, fmt.Errorf("post review: %w", pubErr)
 	}
-	pubNow := time.Now()
-	observation.PublishedAt = &pubNow
-	observation.ReviewID = reviewID
-	outcome = finalOutcome
+	if publication.replayed {
+		observation.PublicationReplayed = true
+	} else {
+		pubNow := time.Now()
+		observation.PublishedAt = &pubNow
+	}
+	observation.ReviewID = publication.id
+	outcome = publication.outcome
 
 	if j.PendingCommentID != 0 {
 		_ = r.gh.DeleteComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
 	}
 
-	if observation.ModelMS > 0 && observation.PredictedMinutes > 0 {
-		calErr := float64(observation.PredictedMinutes) - float64(observation.ModelMS)/60000.0
+	if !publication.replayed && observation.RecoveryModelCalls == 0 && discoveryMS > 0 && observation.PredictedMinutes > 0 {
+		calErr := float64(observation.PredictedMinutes) - float64(discoveryMS)/60000.0
 		observation.CalibrationErrorMin = &calErr
 	}
 	observation.Outcome = outcome
@@ -654,6 +876,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		observation.Reviewed, len(prInfo.Files), len(verifiedAll))
 	if len(summaryOnly) > 0 {
 		checkSummary += fmt.Sprintf(" (%d published in review summary.)", len(summaryOnly))
+	}
+	if publication.replayed {
+		checkSummary = "An existing review for this delivery was found on GitHub."
 	}
 	checkCtrl.finish("neutral", checkSummary)
 	r.markStatus(ctx, j, "completed")
@@ -671,20 +896,46 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	summary string,
 	fileComments []github.FileComment,
 	inlineFindings []domain.Comment,
-	state, outcome, marker string,
-) (int64, string, error) {
+	state, outcome, marker, skipLabel string,
+) (reviewPublication, error) {
+	// The marker is stable for this logical delivery/head across worker retries.
+	// Check it before the first POST as well as after an uncertain POST: a crash
+	// or manual retry may otherwise repeat a non-idempotent write that already
+	// committed but whose completion state never reached the worker.
+	found, markerErr := r.findMarkedPublicationOnce(ctx, j, marker)
+	if markerErr != nil {
+		// A retry of this logical delivery may already have committed. When even
+		// the reconciliation read is unavailable, the safe outcome is an explicit
+		// publication failure rather than a blind non-idempotent write.
+		if r.metrics != nil {
+			r.metrics.IncPublicationFailure(github.PubErrUncertain)
+		}
+		return reviewPublication{}, fmt.Errorf("uncertain publication outcome: pre-write marker reconciliation failed: %w", markerErr)
+	}
+	if found.ID != 0 {
+		slog.Info("review publication already reconciled via marker", "job", j.JobKey, "review_id", found.ID)
+		return reviewPublication{id: found.ID, outcome: found.Outcome, replayed: true}, nil
+	}
+	// The duplicate-check read can itself take seconds. Revalidate the pinned
+	// target after it so no stale formal verdict is published.
+	if err := r.verifyPublicationTarget(ctx, j, prInfo, skipLabel); err != nil {
+		return reviewPublication{}, err
+	}
 	if r.metrics != nil {
 		r.metrics.IncPublicationAttempt("inline")
 	}
 	id, err := r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
 	if err != nil && j.IsBot() && state == "APPROVE" && github.ClassifyPublicationError(err) == github.PubErrMalformed {
+		if err := r.verifyPublicationTarget(ctx, j, prInfo, skipLabel); err != nil {
+			return reviewPublication{}, err
+		}
 		state = "COMMENT"
 		outcome = "commented"
 		summary = "<!-- elyoraa-verdict -->\n" + summary
 		id, err = r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
 	}
 	if err == nil {
-		return id, outcome, nil
+		return reviewPublication{id: id, outcome: outcome}, nil
 	}
 	cat := github.ClassifyPublicationError(err)
 	if r.metrics != nil {
@@ -694,54 +945,131 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	case github.PubErrStaleRevision:
 		r.updatePending(ctx, j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
 		r.markStatus(ctx, *j, "cancelled")
-		return 0, "", queue.ErrJobCancelled
+		return reviewPublication{}, queue.ErrJobCancelled
 
 	case github.PubErrInvalidLocation:
 		if len(fileComments) == 0 {
-			return 0, "", err
+			return reviewPublication{}, err
 		}
 		// Confirmed uncreated HTTP 422 due to inline location rejection:
 		// re-verify the target revision and retry once with summary-only findings.
-		if verr := r.verifyTarget(ctx, j, prInfo); verr != nil {
-			return 0, "", verr
+		if verr := r.verifyPublicationTarget(ctx, j, prInfo, skipLabel); verr != nil {
+			return reviewPublication{}, verr
 		}
-		fallbackSummary := summary + formatSummaryFindings(inlineFindings)
+		fallbackSummary := strings.TrimSpace(strings.TrimSuffix(summary, marker)) + formatSummaryFindings(inlineFindings) + "\n\n" + marker
 		if r.metrics != nil {
 			r.metrics.IncPublicationAttempt("summary_fallback")
 		}
 		id2, err2 := r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, fallbackSummary, nil, j.HeadSHA, state)
 		if err2 == nil {
 			slog.Info("review published via summary fallback after inline location rejection", "job", j.JobKey, "findings", len(inlineFindings))
-			return id2, outcome, nil
+			return reviewPublication{id: id2, outcome: outcome}, nil
 		}
+		cat2 := github.ClassifyPublicationError(err2)
 		if r.metrics != nil {
-			r.metrics.IncPublicationFailure(github.ClassifyPublicationError(err2))
+			r.metrics.IncPublicationFailure(cat2)
 		}
-		return 0, "", err2
+		switch cat2 {
+		case github.PubErrStaleRevision:
+			r.updatePending(ctx, j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
+			r.markStatus(ctx, *j, "cancelled")
+			return reviewPublication{}, queue.ErrJobCancelled
+		case github.PubErrUncertain:
+			if found := r.reconcileMarkedPublication(ctx, j, marker); found.ID != 0 {
+				slog.Info("reconciled uncertain summary-fallback publication via marker", "job", j.JobKey, "review_id", found.ID)
+				return reviewPublication{id: found.ID, outcome: found.Outcome}, nil
+			}
+			return reviewPublication{}, fmt.Errorf("uncertain publication outcome after summary fallback: %w", err2)
+		}
+		return reviewPublication{}, err2
 
 	case github.PubErrUncertain:
 		// Never blindly retry a non-idempotent POST after timeout/EOF/5xx.
 		// Check whether GitHub already recorded this exact review marker.
-		if r.metrics != nil {
-			r.metrics.IncPublicationAttempt("reconcile")
+		if found := r.reconcileMarkedPublication(ctx, j, marker); found.ID != 0 {
+			slog.Info("reconciled uncertain review publication via marker", "job", j.JobKey, "review_id", found.ID)
+			return reviewPublication{id: found.ID, outcome: found.Outcome}, nil
 		}
-		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(r.cfg.CommentTimeout, 10*time.Second))
-		defer cancel()
-		foundID, found, ferr := r.gh.FindMarkedReview(recCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.BotHandle, j.HeadSHA, marker)
-		if ferr == nil && found {
-			slog.Info("reconciled uncertain review publication via marker", "job", j.JobKey, "review_id", foundID)
-			return foundID, outcome, nil
-		}
-		return 0, "", fmt.Errorf("uncertain publication outcome (not retried to avoid duplicate review): %w", err)
+		return reviewPublication{}, fmt.Errorf("uncertain publication outcome (not retried to avoid duplicate review): %w", err)
 
 	default:
-		return 0, "", err
+		return reviewPublication{}, err
 	}
+}
+
+// findMarkedPublicationOnce performs the cheap pre-write duplicate check. It
+// deliberately does not use the eventual-consistency read backoff needed after
+// an uncertain POST; an ordinary first publication must not pay a latency tax.
+func (r *ReviewUsecase) findMarkedPublicationOnce(ctx context.Context, j *domain.Review, marker string) (github.MarkedReview, error) {
+	if r.metrics != nil {
+		r.metrics.IncPublicationAttempt("prewrite_reconcile")
+	}
+	readCtx, cancel := context.WithTimeout(ctx, min(r.cfg.CommentTimeout, 10*time.Second))
+	defer cancel()
+	return r.gh.FindMarkedPublication(readCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.BotHandle, j.HeadSHA, marker)
+}
+
+// reconcileMarkedPublication performs the only safe retry after an uncertain
+// non-idempotent review POST: a bounded read looking for the hidden marker.
+// It deliberately never re-POSTs when the outcome cannot be confirmed.
+func (r *ReviewUsecase) reconcileMarkedPublication(ctx context.Context, j *domain.Review, marker string) github.MarkedReview {
+	if r.metrics != nil {
+		r.metrics.IncPublicationAttempt("reconcile")
+	}
+	recCtx, cancel := context.WithTimeout(ctx, min(r.cfg.CommentTimeout, 10*time.Second))
+	defer cancel()
+	// A non-idempotent POST cannot safely be repeated, but the reconciliation
+	// read can. GitHub may briefly lag after returning a gateway error for a
+	// committed review, so perform a tiny bounded read retry inside the existing
+	// publication timeout before declaring an explicit publication failure.
+	for attempt := 0; attempt < 3; attempt++ {
+		found, err := r.gh.FindMarkedPublication(recCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.BotHandle, j.HeadSHA, marker)
+		if err == nil && found.ID != 0 {
+			return found
+		}
+		if attempt == 2 {
+			break
+		}
+		delay := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}[attempt]
+		timer := time.NewTimer(delay)
+		select {
+		case <-recCtx.Done():
+			timer.Stop()
+			return github.MarkedReview{}
+		case <-timer.C:
+		}
+	}
+	return github.MarkedReview{}
+}
+
+func (r *ReviewUsecase) verifyPublicationTarget(ctx context.Context, j *domain.Review, pr *github.PRInfo, skipLabel string) error {
+	if err := r.verifyTargetWithPolicy(ctx, j, pr, skipLabel); err != nil {
+		return err
+	}
+	if owner, ok := r.d.(interface {
+		OwnsPublication(context.Context, domain.Review) (bool, error)
+	}); ok {
+		owned, err := owner.OwnsPublication(ctx, *j)
+		if err != nil {
+			return fmt.Errorf("verify publication ownership: %w", err)
+		}
+		if !owned {
+			return queue.ErrJobCancelled
+		}
+	}
+	if ctx.Err() != nil {
+		return queue.ErrJobCancelled
+	}
+	return nil
 }
 
 // A push or retarget need not enqueue a new job. Check before publishing
 // model output, including partial results and split proposals.
 func (r *ReviewUsecase) verifyTarget(ctx context.Context, j *domain.Review, prInfo *github.PRInfo) error {
+	return r.verifyTargetWithPolicy(ctx, j, prInfo, "")
+}
+
+func (r *ReviewUsecase) verifyTargetWithPolicy(ctx context.Context, j *domain.Review, prInfo *github.PRInfo, skipLabel string) error {
 	if ctx.Err() != nil {
 		return queue.ErrJobCancelled
 	}
@@ -753,6 +1081,11 @@ func (r *ReviewUsecase) verifyTarget(ctx context.Context, j *domain.Review, prIn
 		r.updatePending(ctx, j, "Review stopped: could not verify the current PR revision. Re-mention me to retry.")
 		r.markFailed(ctx, *j, "verify PR revision")
 		return fmt.Errorf("verify PR revision: %w", err)
+	}
+	if skipLabel != "" && slices.Contains(current.Labels, skipLabel) {
+		r.updatePending(ctx, j, "Review skipped because this PR now opts out of automatic review.")
+		r.markStatus(ctx, *j, "cancelled")
+		return queue.ErrJobCancelled
 	}
 	if !sameReviewTarget(prInfo, current) {
 		r.updatePending(ctx, j, "Review skipped because the PR changed during review. Re-mention me on the current version.")
@@ -1223,8 +1556,10 @@ const crushPreflightTimeout = 60 * time.Second
 
 // runCrush invokes the Crush CLI, retrying transient failures with exponential
 // backoff. When validate is non-nil, a zero-exit run whose output fails
-// validation is retried as a transient failure — a malformed response must
-// never silently reach the caller (e.g. an unparseable review approving a PR).
+// validation never reaches the caller as a success. Fresh reviews with bounded
+// recovery enabled return that localized structured-output failure to the
+// recovery coordinator; with recovery disabled they preserve the legacy
+// whole-run retry behavior.
 // It returns the combined output, the number of attempts used, and the final
 // error (if any).
 // The lastDuration return is the final attempt's wall time (preflight +
@@ -1240,25 +1575,6 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Run from a trusted, per-job directory. Never let Crush load a PR's
-	// crush.json/crushrc (which can execute code during configuration).
-	repo, err := startReviewRepo(ctx, worktree, func(syncCtx context.Context) error {
-		if r.gh == nil || r.cache == nil {
-			return errors.New("repository sync unavailable")
-		}
-		token, err := r.gh.InstallationToken(syncCtx, j.InstallationID)
-		if err != nil {
-			return err
-		}
-		return r.cache.Fetch(syncCtx, j.Owner, j.Repo, token)
-	}, progress)
-	if err != nil {
-		return "", 0, 0, err
-	}
-	defer repo.Close()
-	if err := writeCrushConfig(tmpDir, repo, !j.IsReview()); err != nil {
-		return "", 0, 0, err
-	}
 	model := r.jobModel(j)
 	args := []string{"run", "--quiet"}
 	if model != "" {
@@ -1267,6 +1583,11 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 	prompt = "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, mcp__elyoraa__git (read-only argv, without a shell), and mcp__elyoraa__sync. Paths are relative to the repository worktree. Use these tools to inspect code within the advertised scope. Shell execution, edits, and direct network access are unavailable.\n\n" + prompt
 
 	maxRetries := r.cfg.CrushMaxRetries
+	if progress != nil {
+		if _, targeted := progress.recoveryTargetSnapshot(); targeted {
+			maxRetries = 0 // one bounded targeted pass; outer validation decides terminal status
+		}
+	}
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
@@ -1295,31 +1616,87 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 			}
 		}
 		if runErr == nil {
+			// Run from a trusted, per-job directory. Never let Crush load a PR's
+			// crush.json/crushrc (which can execute code during configuration).
+			repo, err := startReviewRepo(attemptCtx, worktree, func(syncCtx context.Context) error {
+				if r.gh == nil || r.cache == nil {
+					return errors.New("repository sync unavailable")
+				}
+				token, err := r.gh.InstallationToken(syncCtx, j.InstallationID)
+				if err != nil {
+					return err
+				}
+				return r.cache.Fetch(syncCtx, j.Owner, j.Repo, token)
+			}, progress)
+			if err != nil {
+				cancel()
+				return "", attempt - 1, 0, err
+			}
+
+			if err := writeCrushConfig(tmpDir, repo, !j.IsReview()); err != nil {
+				repo.Close()
+				cancel()
+				return "", attempt - 1, 0, err
+			}
 			log.Info("crush run started")
 			input := prompt
 			if progress != nil {
-				progress.start(attemptDeadline)
+				if targets, targeted := progress.recoveryTargetSnapshot(); targeted {
+					progress.startTargeted(attemptDeadline, targets)
+				} else {
+					progress.start(attemptDeadline)
+				}
 				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + prompt
 			}
-			out, runErr = r.execCrush(attemptCtx, tmpDir, args, input, attempt, !j.IsReview() && progress == nil)
+			execCtx := attemptCtx
+			targeted := progress != nil && progress.recoveryKind != ""
+			if targeted {
+				// Reserve the subprocess pipe-drain interval inside the model
+				// deadline. A child retaining an output pipe cannot hold up
+				// the recovery coordinator for the normal 30-second delay.
+				var stopExec context.CancelFunc
+				execCtx, stopExec = context.WithDeadline(attemptCtx, attemptDeadline.Add(-recoveryPipeDrain))
+				if execCtx.Err() == nil && progress.observation != nil {
+					progress.observation.RecoveryModelCalls++
+				}
+				out, runErr = r.execCrush(execCtx, tmpDir, args, input, attempt, false, recoveryPipeDrain)
+				if execCtx.Err() != nil {
+					runErr = execCtx.Err()
+				}
+				stopExec()
+			} else {
+				out, runErr = r.execCrush(execCtx, tmpDir, args, input, attempt, !j.IsReview() && progress == nil, 0)
+			}
+			if progress != nil {
+				progress.sealToolSession()
+			}
+			repo.Close()
 			switch {
 			case runErr != nil:
 				transient, reason = classifyCrushError(runErr, attemptCtx, out)
-				if reason == "attempt timeout" && deadlineIsJobBudget {
+				if targeted && errors.Is(runErr, context.DeadlineExceeded) {
+					reason = "attempt timeout"
+				}
+				if !targeted && reason == "attempt timeout" && deadlineIsJobBudget {
 					reason = "job timeout"
 				}
 			case validate != nil:
 				if verr := validate(out); verr != nil {
-					runErr, transient, reason = verr, true, "malformed output"
+					// The coordinator handles malformed review output. Only
+					// an empty response can use the no-recovery retry path.
+					transient = progress == nil || r.cfg.ReviewRecoveryAttempts == 0 && strings.TrimSpace(out) == ""
+					runErr, reason = verr, "malformed output"
 				}
 			}
 		}
 		cancel()
 		if progress != nil && progress.observation != nil {
 			a := progress.observation
-			a.Tries = attempt
-			a.ModelMS = time.Since(attemptStart).Milliseconds()
-			a.ModelTriesMS = append(a.ModelTriesMS, a.ModelMS)
+			baseTries, baseModelMS := progress.telemetryBase()
+			attemptMS := time.Since(attemptStart).Milliseconds()
+			a.Tries = baseTries + attempt
+			a.ModelMS = baseModelMS + attemptMS
+			a.ModelTriesMS = append(a.ModelTriesMS, attemptMS)
 			readUsage(tmpDir, attempt, a)
 		}
 
@@ -1327,10 +1704,16 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 			return out, attempt, time.Since(attemptStart), nil
 		}
 
-		tail := tailString(out, maxOutputLogBytes)
+		// Review output can contain private code and unfiltered findings.
+		// Use the classified failure for operations and keep the response in
+		// the coordinator for salvage.
+		tail := ""
+		if progress == nil && !j.IsReview() {
+			tail = tailString(out, maxOutputLogBytes)
+		}
 		wait := r.backoff(attempt)
 		stopEarly := progress != nil && (progress.snapshot() != nil || (parentHasDeadline && time.Until(parentDeadline) <= wait+min(attemptTimeout/4, 30*time.Second)))
-		if stopEarly || !transient || attempt > maxRetries || ctx.Err() != nil {
+		if stopEarly || progress != nil && strings.TrimSpace(out) != "" || !transient || attempt > maxRetries || ctx.Err() != nil {
 			if reason == "canceled" {
 				log.Info("crush run canceled", "output", tail)
 			} else {
@@ -1511,10 +1894,15 @@ func (r *ReviewUsecase) crushPreflight(ctx context.Context, dir string) error {
 	return nil
 }
 
+const recoveryPipeDrain = 100 * time.Millisecond
+
 // execCrush sends the prompt on stdin and parses stdout alone: diagnostics on
 // stderr must never be mistaken for an agent's JSON review or action block.
-func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int, allowMemory bool) (string, error) {
+func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int, allowMemory bool, waitDelay time.Duration) (string, error) {
 	cmd := r.crushCommand(ctx, dir, args, attempt)
+	if waitDelay > 0 {
+		cmd.WaitDelay = waitDelay
+	}
 	cmd.Env = append(cmd.Env, "CRUSH_EVAL_TELEMETRY="+filepath.Join(dir, fmt.Sprintf("usage-%d.json", attempt)))
 	if key := os.Getenv("MEM0_API_KEY"); allowMemory && key != "" {
 		cmd.Env = append(cmd.Env, "MEM0_API_KEY="+key)
@@ -1523,14 +1911,18 @@ func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
-	if err != nil {
-		if stderr.Len() > 0 {
-			return stderr.String(), err
-		}
-		return stdout.String(), err
+	if err != nil && stderr.Len() > 0 {
+		err = &crushProcessError{error: err, diagnostics: tailString(stderr.String(), maxOutputLogBytes)}
 	}
-	return stdout.String(), nil
+	return stdout.String(), err
 }
+
+type crushProcessError struct {
+	error
+	diagnostics string
+}
+
+func (e *crushProcessError) Unwrap() error { return e.error }
 
 func (r *ReviewUsecase) crushCommand(ctx context.Context, dir string, args []string, attempt int) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, r.cfg.CrushBin, args...)
@@ -1709,6 +2101,10 @@ func classifyCrushError(err error, attemptCtx context.Context, out string) (bool
 		// retry path as malformed output.
 		return true, exitErr.ProcessState.String()
 	}
+	var processErr *crushProcessError
+	if errors.As(err, &processErr) {
+		out = processErr.diagnostics
+	}
 	if rsn, det := deterministicCrushReason(err, out); det {
 		return false, rsn
 	}
@@ -1780,20 +2176,46 @@ func isSecretFlag(a string) bool {
 
 var jsonBlockRegex = regexp.MustCompile("(?s)```json\\s*(.*?)\\s*```")
 
-// parseReviewOutput extracts the last ```json block from Crush's output. It
-// is strict: a missing block or unparseable JSON is an error — treating prose
-// as "no comments" would silently approve the PR.
+// parseReviewOutput requires a single unambiguous JSON object. Prose,
+// multiple inventories, and malformed JSON cannot supply a verdict.
 func parseReviewOutput(out string) (*domain.Output, error) {
-	matches := jsonBlockRegex.FindAllStringSubmatch(out, -1)
-	if len(matches) == 0 {
-		return nil, errors.New("no json block in crush output")
+	body, err := reviewJSON(out, false)
+	if err != nil {
+		return nil, err
 	}
-	last := matches[len(matches)-1][1]
-	var result domain.Output
-	if err := json.Unmarshal([]byte(last), &result); err != nil {
+	last := []byte(body)
+	if err := uniqueReviewJSON(last); err != nil {
 		return nil, fmt.Errorf("invalid review json: %w", err)
 	}
-	return &result, nil
+	var wire struct {
+		domain.Output
+		Partial              *bool           `json:"partial"`
+		RemainingFiles       json.RawMessage `json:"remaining_files"`
+		MissingFiles         json.RawMessage `json:"missing_files"`
+		MissingPasses        json.RawMessage `json:"missing_passes"`
+		Uncertainties        json.RawMessage `json:"remaining_uncertainties"`
+		UnresolvedFragments  json.RawMessage `json:"unresolved_fragments"`
+		CoverageIncomplete   json.RawMessage `json:"coverage_incomplete"`
+		InspectionIncomplete json.RawMessage `json:"inspection_incomplete"`
+		CoverageComplete     json.RawMessage `json:"coverage_complete"`
+		EvidenceComplete     json.RawMessage `json:"evidence_complete"`
+	}
+	if err := json.Unmarshal(last, &wire); err != nil {
+		return nil, fmt.Errorf("invalid review json: %w", err)
+	}
+	wire.Output.Partial = wire.Partial == nil || *wire.Partial
+	for name, value := range map[string]json.RawMessage{
+		"remaining_files": wire.RemainingFiles, "missing_files": wire.MissingFiles, "missing_passes": wire.MissingPasses,
+		"remaining_uncertainties": wire.Uncertainties, "unresolved_fragments": wire.UnresolvedFragments,
+		"coverage_incomplete": wire.CoverageIncomplete, "inspection_incomplete": wire.InspectionIncomplete,
+		"coverage_complete": wire.CoverageComplete, "evidence_complete": wire.EvidenceComplete,
+	} {
+		if value != nil && reportsUnfinishedWork(name, value) {
+			wire.Output.Partial = true
+			wire.Output.UnresolvedWork = true
+		}
+	}
+	return &wire.Output, nil
 }
 
 // validateReviewOutput rejects Crush runs that produced unusable review
@@ -1816,6 +2238,17 @@ func validateReviewOutput(out string) error {
 
 // validateReconcileOutput rejects reconcile runs that produced no parseable
 // JSON block.
+func validateRecoveryOutput(out string) error {
+	review, err := parseReviewOutput(out)
+	if err != nil {
+		return err
+	}
+	if review.Comments == nil {
+		return errors.New("missing comments array")
+	}
+	return nil
+}
+
 func validateReconcileOutput(out string) error {
 	_, err := parseReconcileOutput(out)
 	return err
@@ -1825,9 +2258,9 @@ func validateReconcileOutput(out string) error {
 // each finding from the previous bot review against the current code, then merges
 // still-present findings the fresh review missed back into the output. It runs
 // AFTER the unbiased fresh review so prior findings cannot bias it.
-func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, files []*github.FileInfo, prev *github.PreviousReview, review *domain.Output, delta string) (*stabilizationPlan, bool) {
+func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, files []*github.FileInfo, prev *github.PreviousReview, review *domain.Output, delta string) (*stabilizationPlan, bool, bool) {
 	if prev == nil || len(prev.Findings) == 0 {
-		return nil, true
+		return nil, true, false
 	}
 
 	markUnclear := func() {
@@ -1840,33 +2273,35 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil, false
+		return nil, false, false
 	}
 
 	out, _, _, err := r.runCrush(ctx, j, worktree, prompt, validateReconcileOutput)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			return nil, false
+			return nil, false, false
 		}
 		slog.Warn("reconcile pass failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil, false
+		return nil, false, false
 	}
 
 	rec, err := parseReconcileOutput(out)
 	if err != nil {
 		slog.Warn("reconcile output parse failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil, false
+		return nil, false, false
 	}
 
-	mergeRecheckWithFiles(prev, review, rec, files)
+	if !mergeRecheckWithFiles(prev, review, rec, files) {
+		return nil, false, true
+	}
 	// An invalid optional suggestion must never invalidate prior statuses.
 	var plan stabilizationPlan
 	if len(rec.Plan) == 0 || json.Unmarshal(rec.Plan, &plan) != nil {
-		return nil, true
+		return nil, true, false
 	}
-	return &plan, true
+	return &plan, true, false
 }
 
 // reconcileOutput is the parsed result of the reconcile pass.
@@ -1877,12 +2312,15 @@ type reconcileOutput struct {
 }
 
 func parseReconcileOutput(out string) (*reconcileOutput, error) {
-	matches := jsonBlockRegex.FindAllStringSubmatch(out, -1)
-	if len(matches) == 0 {
-		return nil, errors.New("no json block in reconcile output")
+	body, err := reviewJSON(out, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := uniqueReviewJSON([]byte(body)); err != nil {
+		return nil, err
 	}
 	var rec reconcileOutput
-	if err := json.Unmarshal([]byte(matches[len(matches)-1][1]), &rec); err != nil {
+	if err := json.Unmarshal([]byte(body), &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil

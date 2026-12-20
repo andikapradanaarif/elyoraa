@@ -13,10 +13,10 @@ import (
 )
 
 func sameReviewTarget(before, now *github.PRInfo) bool {
-	return now != nil && !now.IsDraft && !now.Merged && !now.Closed &&
+	return before != nil && now != nil && !now.IsDraft && !now.Merged && !now.Closed &&
 		now.HeadSHA != "" && now.HeadSHA == before.HeadSHA &&
 		now.BaseSHA != "" && now.BaseSHA == before.BaseSHA && now.BaseRef == before.BaseRef &&
-		now.Title == before.Title && now.Body == before.Body
+		now.Title == before.Title && now.Body == before.Body && now.Author == before.Author && now.ChangedFiles == before.ChangedFiles
 }
 
 func protectedPatch(f *github.FileInfo) bool {

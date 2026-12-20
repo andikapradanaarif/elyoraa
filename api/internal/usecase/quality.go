@@ -2,7 +2,6 @@ package usecase
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
@@ -16,6 +15,7 @@ func checkFindings(pr *github.PRInfo, review *domain.Output) string {
 	if reason := checkFindingSemantics(review); reason != "" {
 		return reason
 	}
+	review.Comments = dedupeExactFindings(review.Comments)
 	if !github.ValidReviewLocations(pr.Files, review.Comments) {
 		return "A finding could not be tied to the current diff. Check the reported locations."
 	}
@@ -26,60 +26,18 @@ func checkFindings(pr *github.PRInfo, review *domain.Output) string {
 // partial replacement omits an unretracted high/medium checkpoint.
 // Keep missing leads for human review, never as an automatic verdict.
 func checkSavedFindings(review, saved *domain.Output) string {
-	if saved == nil || len(saved.Comments) == 0 {
-		return ""
-	}
-	if len(review.Comments) == 0 {
-		review.Comments = saved.Comments
-		return "The final answer omitted all checkpointed findings. Treat these leads as unconfirmed."
-	}
-	finalIDs := make([]DefectIdentity, 0, len(review.Comments))
-	for _, c := range review.Comments {
-		finalIDs = append(finalIDs, defectIDFromComment("", 0, c))
-	}
-	var missing []domain.Comment
-	for _, sc := range saved.Comments {
-		if sc.Severity != "high" && sc.Severity != "medium" {
-			continue
-		}
-		scID := defectIDFromComment("", 0, sc)
-		idx, conf := findBestDefectMatch(scID, finalIDs, nil)
-		if idx >= 0 && (conf == matchExact || conf == matchStrong) {
-			continue
-		}
-		if slices.Contains(review.Comments, sc) {
-			continue
-		}
-		missing = append(missing, sc)
-	}
-	if len(missing) > 0 {
-		review.Comments = append(review.Comments, missing...)
-		return "The final answer omitted one or more unretracted blocking checkpoints. Treat these leads as unconfirmed."
-	}
-	return ""
+	_, reason := applyCheckpointReconciliation(review, checkpointRecordsFromOutput(saved), nil)
+	return reason
 }
 
 // Keep valid fresh blockers actionable even if the optional pass submits
 // malformed evidence. Never publish a clean summary after adding a blocker.
-func finishRecheck(pr *github.PRInfo, review *domain.Output, freshCount int) string {
+func finishRecheck(review *domain.Output, freshCount int) string {
 	if len(review.Comments) > freshCount {
-		// The normal path validates all locations against one diff index.
-		// Isolate malformed extras only when that batch failed.
-		incomplete := false
-		if reason := checkFindings(pr, review); reason != "" {
-			valid := review.Comments[:freshCount:freshCount]
-			for _, extra := range review.Comments[freshCount:] {
-				candidate := *review
-				candidate.Comments = []domain.Comment{extra}
-				if checkFindings(pr, &candidate) == "" {
-					valid = append(valid, extra)
-				}
-			}
-			if len(valid) == 0 {
+		for _, extra := range review.Comments[freshCount:] {
+			if reason := findingSemantics(extra); reason != "" {
 				return reason
 			}
-			review.Comments = valid
-			incomplete = true
 		}
 		if len(review.Comments) > freshCount {
 			if len(review.Comments) == 1 {
@@ -88,9 +46,7 @@ func finishRecheck(pr *github.PRInfo, review *domain.Output, freshCount int) str
 				review.Summary = fmt.Sprintf("The combined review identified %d blocking issues, including findings from earlier feedback.", len(review.Comments))
 			}
 		}
-		if incomplete {
-			review.Summary += "\n\nSome findings from the recheck could not be validated. Only verified findings are shown."
-		}
+
 	}
 	if len(review.Comments) == 0 {
 		for _, pf := range review.PriorFindings {
@@ -113,7 +69,7 @@ func mergeRecheck(prev *github.PreviousReview, review *domain.Output, rec *recon
 	mergeRecheckWithFiles(prev, review, rec, nil)
 }
 
-func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) {
+func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) bool {
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
@@ -140,19 +96,30 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 			continue
 		}
 		used[i] = true
-		if slices.Contains(review.Comments, extra.Comment) {
+		if containsComment(review.Comments, extra.Comment) {
 			continue
 		}
 		// Deduplicate exact or unique strong matches against fresh findings so
 		// reworded or line-shifted equivalents are not reported twice. Ambiguous
 		// matches remain separate.
 		extraID := defectIDFromComment("", 0, extra.Comment)
-		if idx, conf := findBestDefectMatch(extraID, freshIDs, renames); idx >= 0 && (conf == matchExact || conf == matchStrong) {
+		if idx, conf := findBestDefectMatch(extraID, freshIDs, renames); idx >= 0 && (conf == matchExact || conf == matchStrong) &&
+			checkpointSeverityRank(extra.Severity) > 0 && checkpointSeverityRank(extra.Severity) <= checkpointSeverityRank(review.Comments[idx].Severity) {
 			continue
 		}
 		review.Comments = append(review.Comments, extra.Comment)
 		freshIDs = append(freshIDs, extraID)
 	}
+	for i, status := range review.PriorFindings {
+		if status.Status != "still_present" || used[i] {
+			continue
+		}
+		idx, conf := findBestDefectMatch(defectIDFromPrior("", 0, prev.Findings[i]), freshIDs, renames)
+		if idx < 0 || conf != matchExact && conf != matchStrong {
+			return false
+		}
+	}
+	return true
 }
 
 // Publication policy is independent of the model's choice of wording.

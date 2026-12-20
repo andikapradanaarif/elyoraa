@@ -13,13 +13,13 @@ import (
 
 // Config holds all application configuration loaded from the environment.
 type Config struct {
-	CheckRuns             bool
-	ReviewThreadAck       bool          // post thread-visible lifecycle comments for auto-reviews (default true)
-	MasterAdminEmail      string        // console bootstrap account — first login sets the PIN
-	MentionAckMode        string        // "reaction" (default), "comment", or "disabled"
-	MentionBareCommands   bool          // opt-in strict leading bare-handle commands (default false)
-	CheckProgressInterval time.Duration // minimum interval between in-progress Check Run updates (default 2m; 0 disables)
-	MaxConcurrentResponds int
+	CheckRuns               bool
+	ReviewThreadAck         bool          // post thread-visible lifecycle comments for auto-reviews (default true)
+	MasterAdminEmail        string        // console bootstrap account — first login sets the PIN
+	MentionAckMode          string        // "reaction" (default), "comment", or "disabled"
+	MentionBareCommands     bool          // opt-in strict leading bare-handle commands (default false)
+	CheckProgressInterval   time.Duration // minimum interval between in-progress Check Run updates (default 2m; 0 disables)
+	MaxConcurrentResponds   int
 	RegisteredRepos         string
 	Port                    string
 	DatabaseURL             string
@@ -57,6 +57,12 @@ type Config struct {
 	CrushRetryBackoffs    []time.Duration
 	CrushAttemptTimeout   time.Duration
 	CrushPreflightCheck   bool
+	// ReviewRecoveryAttempts bounds targeted validator/continuation passes per
+	// review job across all recoverable failure classes. 0 disables recovery.
+	ReviewRecoveryAttempts int
+	// ReviewRecoveryTimeout bounds combined targeted recovery time per job. The
+	// enclosing job deadline still applies, so recovery can never extend the job budget.
+	ReviewRecoveryTimeout time.Duration
 	MentionRouter         string        // "keywords" (default) or "agent"
 	SizeGateMode          string        // "deterministic" (default) or "agent"
 	RespondModel          string        // default CrushModel
@@ -106,63 +112,65 @@ func Load() (*Config, error) {
 	_ = godotenv.Load(envFile)
 
 	cfg := &Config{
-		Port:                  getEnv("PORT", "8080"),
-		DatabaseURL:           os.Getenv("DATABASE_URL"),
-		CrushBin:              getEnv("CRUSH_BIN", "crush"),
-		CrushConfigDir:        getEnv("CRUSH_CONFIG_DIR", crushConfigDir()),
-		CrushModel:            os.Getenv("CRUSH_MODEL"),
-		CrushDataDir:          getEnv("CRUSH_AUTH_DATA_DIR", crushDataDir()),
-		PromptsDir:            getEnv("PROMPTS_DIR", "/app/prompts"),
-		BotHandle:             getEnv("BOT_HANDLE", "elyoraa"),
-		TokenDir:              getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
-		WorkspaceBase:         getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
-		CheckRuns:             getBool("GITHUB_CHECK_RUNS", false),
-		ReviewThreadAck:       getBool("REVIEW_THREAD_ACK", true),
-		MasterAdminEmail:      os.Getenv("MASTER_ADMIN_EMAIL"),
-		MentionAckMode:        strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
-		MentionBareCommands:   getBool("MENTION_BARE_COMMANDS", false),
-		CheckProgressInterval: getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
-		MaxConcurrentResponds: getInt("MAX_CONCURRENT_RESPONDS", 1),
-		RegisteredRepos:       os.Getenv("REGISTERED_REPOS"),
-		MaxConcurrentReviews:  getInt("MAX_CONCURRENT_REVIEWS", 2),
-		WorktreeTTLHours:      time.Duration(getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
-		WorkspaceDiskBudgetGB: getInt("WORKSPACE_DISK_BUDGET_GB", 0),
-		QueueBackend:          getEnv("QUEUE_BACKEND", "memory"),
-		QueueFilePath:         getEnv("QUEUE_FILE_PATH", "/var/lib/elyoraa/queue.db"),
-		QueueJobLease:         getDuration("QUEUE_JOB_LEASE", 0),
-		MaxPatchBytes:         getInt("MAX_PATCH_BYTES", 100_000),
-		MaxChangedFiles:       getInt("MAX_CHANGED_FILES", 50),
-		PRSizeGate:            getBool("PR_SIZE_GATE", true),
-		PRReviewBudgetMinutes: getInt("PR_REVIEW_BUDGET_MINUTES", 15),
-		PRLinesPerMinute:      getInt("PR_LINES_PER_MINUTE", 100),
-		LogLevel:              getEnv("LOG_LEVEL", "info"),
-		MetricsPath:           getEnv("METRICS_PATH", "/metrics"),
-		ReviewTimeout:         getDuration("REVIEW_TIMEOUT", 30*time.Minute),
-		CommentTimeout:        getDuration("COMMENT_TIMEOUT", time.Minute),
-		HTTPReadTimeout:       getDuration("HTTP_READ_TIMEOUT", 10*time.Second),
-		HTTPWriteTimeout:      getDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
-		CrushMaxRetries:       getInt("CRUSH_MAX_RETRIES", 3),
-		CrushRetryBackoffs:    getDurationList("CRUSH_RETRY_BACKOFFS", []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}),
-		CrushAttemptTimeout:   getDuration("CRUSH_ATTEMPT_TIMEOUT", 0),
-		CrushPreflightCheck:   getBool("CRUSH_PREFLIGHT_CHECK", true),
-		MentionRouter:         getEnv("MENTION_ROUTER", "keywords"),
-		SizeGateMode:          getEnv("SIZE_GATE_MODE", "deterministic"),
-		RespondModel:          getEnv("RESPOND_MODEL", ""),
-		RespondTimeout:        getDuration("RESPOND_TIMEOUT", 0),
-		RespondMaxActions:     getInt("RESPOND_MAX_ACTIONS", 4),
-		GateModel:             getEnv("GATE_MODEL", ""),
-		GateTimeout:           getDuration("GATE_TIMEOUT", 5*time.Minute),
-		AdminToken:            os.Getenv("ADMIN_TOKEN"),
-		MentionRateLimit:      getInt("MENTION_RATE_LIMIT", 20),
-		MentionRateWindow:     getDuration("MENTION_RATE_WINDOW", time.Hour),
-		ShutdownDrainTimeout:  getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
-		WebhookMaxBytes:       int64(getInt("WEBHOOK_MAX_BYTES", 5<<20)),
-		AuditRetentionDays:    getInt("AUDIT_RETENTION_DAYS", 30),
-		DailyJobCapPerRepo:    getInt("DAILY_JOB_CAP_PER_REPO", 0),
-		Paused:                getBool("ELYORAA_PAUSED", false),
-		PRSkipLabel:           getEnv("PR_SKIP_LABEL", "elyoraa:skip"),
-		GitBaseURL:            getEnv("GIT_BASE_URL", ""),
-		GitAskpassPath:        getEnv("GIT_ASKPASS_PATH", "/app/git-askpass.sh"),
+		Port:                   getEnv("PORT", "8080"),
+		DatabaseURL:            os.Getenv("DATABASE_URL"),
+		CrushBin:               getEnv("CRUSH_BIN", "crush"),
+		CrushConfigDir:         getEnv("CRUSH_CONFIG_DIR", crushConfigDir()),
+		CrushModel:             os.Getenv("CRUSH_MODEL"),
+		CrushDataDir:           getEnv("CRUSH_AUTH_DATA_DIR", crushDataDir()),
+		PromptsDir:             getEnv("PROMPTS_DIR", "/app/prompts"),
+		BotHandle:              getEnv("BOT_HANDLE", "elyoraa"),
+		TokenDir:               getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
+		WorkspaceBase:          getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
+		CheckRuns:              getBool("GITHUB_CHECK_RUNS", false),
+		ReviewThreadAck:        getBool("REVIEW_THREAD_ACK", true),
+		MasterAdminEmail:       os.Getenv("MASTER_ADMIN_EMAIL"),
+		MentionAckMode:         strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
+		MentionBareCommands:    getBool("MENTION_BARE_COMMANDS", false),
+		CheckProgressInterval:  getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
+		MaxConcurrentResponds:  getInt("MAX_CONCURRENT_RESPONDS", 1),
+		RegisteredRepos:        os.Getenv("REGISTERED_REPOS"),
+		MaxConcurrentReviews:   getInt("MAX_CONCURRENT_REVIEWS", 2),
+		WorktreeTTLHours:       time.Duration(getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
+		WorkspaceDiskBudgetGB:  getInt("WORKSPACE_DISK_BUDGET_GB", 0),
+		QueueBackend:           getEnv("QUEUE_BACKEND", "memory"),
+		QueueFilePath:          getEnv("QUEUE_FILE_PATH", "/var/lib/elyoraa/queue.db"),
+		QueueJobLease:          getDuration("QUEUE_JOB_LEASE", 0),
+		MaxPatchBytes:          getInt("MAX_PATCH_BYTES", 100_000),
+		MaxChangedFiles:        getInt("MAX_CHANGED_FILES", 50),
+		PRSizeGate:             getBool("PR_SIZE_GATE", true),
+		PRReviewBudgetMinutes:  getInt("PR_REVIEW_BUDGET_MINUTES", 15),
+		PRLinesPerMinute:       getInt("PR_LINES_PER_MINUTE", 100),
+		LogLevel:               getEnv("LOG_LEVEL", "info"),
+		MetricsPath:            getEnv("METRICS_PATH", "/metrics"),
+		ReviewTimeout:          getDuration("REVIEW_TIMEOUT", 30*time.Minute),
+		CommentTimeout:         getDuration("COMMENT_TIMEOUT", time.Minute),
+		HTTPReadTimeout:        getDuration("HTTP_READ_TIMEOUT", 10*time.Second),
+		HTTPWriteTimeout:       getDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
+		CrushMaxRetries:        getInt("CRUSH_MAX_RETRIES", 3),
+		CrushRetryBackoffs:     getDurationList("CRUSH_RETRY_BACKOFFS", []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}),
+		CrushAttemptTimeout:    getDuration("CRUSH_ATTEMPT_TIMEOUT", 0),
+		CrushPreflightCheck:    getBool("CRUSH_PREFLIGHT_CHECK", true),
+		ReviewRecoveryAttempts: getInt("REVIEW_RECOVERY_ATTEMPTS", 2),
+		ReviewRecoveryTimeout:  getDuration("REVIEW_RECOVERY_TIMEOUT", 4*time.Minute),
+		MentionRouter:          getEnv("MENTION_ROUTER", "keywords"),
+		SizeGateMode:           getEnv("SIZE_GATE_MODE", "deterministic"),
+		RespondModel:           getEnv("RESPOND_MODEL", ""),
+		RespondTimeout:         getDuration("RESPOND_TIMEOUT", 0),
+		RespondMaxActions:      getInt("RESPOND_MAX_ACTIONS", 4),
+		GateModel:              getEnv("GATE_MODEL", ""),
+		GateTimeout:            getDuration("GATE_TIMEOUT", 5*time.Minute),
+		AdminToken:             os.Getenv("ADMIN_TOKEN"),
+		MentionRateLimit:       getInt("MENTION_RATE_LIMIT", 20),
+		MentionRateWindow:      getDuration("MENTION_RATE_WINDOW", time.Hour),
+		ShutdownDrainTimeout:   getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
+		WebhookMaxBytes:        int64(getInt("WEBHOOK_MAX_BYTES", 5<<20)),
+		AuditRetentionDays:     getInt("AUDIT_RETENTION_DAYS", 30),
+		DailyJobCapPerRepo:     getInt("DAILY_JOB_CAP_PER_REPO", 0),
+		Paused:                 getBool("ELYORAA_PAUSED", false),
+		PRSkipLabel:            getEnv("PR_SKIP_LABEL", "elyoraa:skip"),
+		GitBaseURL:             getEnv("GIT_BASE_URL", ""),
+		GitAskpassPath:         getEnv("GIT_ASKPASS_PATH", "/app/git-askpass.sh"),
 	}
 
 	if cfg.RespondTimeout <= 0 {
@@ -191,6 +199,12 @@ func Load() (*Config, error) {
 	}
 	if cfg.RespondMaxActions < 1 {
 		return nil, fmt.Errorf("RESPOND_MAX_ACTIONS must be >= 1, got %d", cfg.RespondMaxActions)
+	}
+	if cfg.ReviewRecoveryAttempts < 0 {
+		return nil, fmt.Errorf("REVIEW_RECOVERY_ATTEMPTS must be >= 0, got %d", cfg.ReviewRecoveryAttempts)
+	}
+	if cfg.ReviewRecoveryTimeout <= 0 {
+		return nil, fmt.Errorf("REVIEW_RECOVERY_TIMEOUT must be > 0, got %s", cfg.ReviewRecoveryTimeout)
 	}
 
 	switch cfg.MentionRouter {

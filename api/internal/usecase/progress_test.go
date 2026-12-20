@@ -97,6 +97,47 @@ exit 1
 	}
 }
 
+func TestMalformedFreshOutputUsesTargetedRecoveryNotWholeRetry(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "crush")
+	script := `#!/bin/sh
+set -eu
+cat >> "$COUNT_FILE" <<'EOF'
+x
+EOF
+printf 'not-json'
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	countFile := filepath.Join(dir, "count")
+	t.Setenv("COUNT_FILE", countFile)
+	pr := &github.PRInfo{Files: []*github.FileInfo{{Path: "a.go"}}}
+
+	// With bounded recovery available, malformed structure is localized damage:
+	// the coordinator receives it after one pass instead of paying for repeated
+	// independent discovery runs.
+	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin, ReviewTimeout: 10 * time.Second, CrushMaxRetries: 2, CrushRetryBackoffs: []time.Duration{time.Millisecond}, ReviewRecoveryAttempts: 1, ReviewRecoveryTimeout: time.Second}}
+	if err := os.Remove(countFile); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	_, attempts, _, err := r.runCrushWithProgress(context.Background(), &domain.Review{}, dir, "review", validateReviewOutput, newReviewProgress(pr))
+	if err == nil || attempts != 1 {
+		t.Fatalf("malformed output with recovery enabled: attempts=%d err=%v", attempts, err)
+	}
+
+	// A failed nonempty response may contain a finding. A whole-run retry
+	// would discard that evidence even when optional recovery is disabled.
+	r.cfg.ReviewRecoveryAttempts = 0
+	if err := os.Remove(countFile); err != nil {
+		t.Fatal(err)
+	}
+	_, attempts, _, err = r.runCrushWithProgress(context.Background(), &domain.Review{}, dir, "review", validateReviewOutput, newReviewProgress(pr))
+	if err == nil || attempts != 1 {
+		t.Fatalf("malformed output with recovery disabled: attempts=%d err=%v", attempts, err)
+	}
+}
+
 func TestProgressClock(t *testing.T) {
 	p := newReviewProgress(&github.PRInfo{})
 	p.start(time.Now().Add(time.Minute))

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 	"github.com/andikapradanaarif/elyoraa/migration"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -228,5 +229,30 @@ func TestPostgresDedup_LiveClaimNotOrphaned(t *testing.T) {
 	}
 	if superseded {
 		t.Fatal("claim with a live queue row must not be expired")
+	}
+}
+
+func TestPostgresPublicationOwnership(t *testing.T) {
+	pool := testPool(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := newPostgres(ctx, pool, "worker", time.Minute, time.Minute)
+	q := queue.NewPostgresBackend(pool, "worker", time.Minute)
+	t.Cleanup(func() { _ = q.Close() })
+	j := pgDedupJob("o/r/7/abc", "first-delivery", domain.OriginMentionKeyword)
+	if _, _, ok := d.TryStart(ctx, j); !ok || !q.Put(ctx, j) {
+		t.Fatal("could not enqueue owned test job")
+	}
+	if _, ok := q.Next(ctx); !ok || !d.BindCancel(j, cancel) {
+		t.Fatal("could not claim owned test job")
+	}
+	if owned, err := d.OwnsPublication(ctx, j); err != nil || !owned {
+		t.Fatalf("live claim rejected: %v, owned=%v", err, owned)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE job_queue SET lease_until = now() - interval '1 second' WHERE job_key = $1", j.JobKey); err != nil {
+		t.Fatal(err)
+	}
+	if owned, err := d.OwnsPublication(ctx, j); err != nil || owned {
+		t.Fatalf("expired claim authorized a write: %v, owned=%v", err, owned)
 	}
 }

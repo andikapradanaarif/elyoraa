@@ -39,7 +39,7 @@ func checkJournal(t *testing.T, j *Journal) {
 	if err := j.Confirm(ctx, "id", "wrong"); err == nil {
 		t.Fatal("overwritten confirmation")
 	}
-	for _, v := range []ReviewAttempt{{Repo: "o/r", Number: 1, Head: "same", Outcome: "timeout"}, {Repo: "o/r", Number: 1, Head: "same", Outcome: "approved"}, {Repo: "o/r", Number: 2}, {Repo: "other/r", Number: 1}} {
+	for _, v := range []ReviewAttempt{{Repo: "o/r", Number: 1, Head: "same", Outcome: "timeout"}, {Repo: "o/r", Number: 1, Head: "same", Outcome: "approved", RecoveryAttempts: 2, RecoverySuccesses: 1, RecoveryModelCalls: 2, RecoveryInputTokens: 30, RecoveryOutputTokens: 12, RecoveryCachedTokens: 4, RecoveryUsageReports: 2, RecoveryToolCalls: 5, CheckpointConflicts: 1, CheckpointResolved: 2, RecoveryEvents: []RecoveryEvent{{Kind: "checkpoint", Result: "failed", Detail: "checkpoint_unresolved", ElapsedMS: 10}, {Kind: "checkpoint", Result: "success", ElapsedMS: 20}}}, {Repo: "o/r", Number: 2}, {Repo: "other/r", Number: 1}} {
 		if err := j.Record(ctx, v); err != nil {
 			t.Fatal(err)
 		}
@@ -55,6 +55,9 @@ func checkReplay(t *testing.T, j *Journal) {
 	rows, err := j.Recent(t.Context(), "o/r", 1, 10)
 	if err != nil || len(rows) != 2 || rows[0].Outcome != "approved" || rows[1].Outcome != "timeout" {
 		t.Fatalf("rows %+v %v", rows, err)
+	}
+	if rows[0].RecoveryAttempts != 2 || rows[0].RecoverySuccesses != 1 || rows[0].RecoveryModelCalls != 2 || rows[0].RecoveryInputTokens != 30 || rows[0].RecoveryOutputTokens != 12 || rows[0].RecoveryCachedTokens != 4 || rows[0].RecoveryUsageReports != 2 || rows[0].RecoveryToolCalls != 5 || rows[0].CheckpointConflicts != 1 || rows[0].CheckpointResolved != 2 || len(rows[0].RecoveryEvents) != 2 || rows[0].RecoveryEvents[1].Result != "success" {
+		t.Fatalf("recovery telemetry did not round-trip: %+v", rows[0])
 	}
 }
 func TestJournal(t *testing.T) {

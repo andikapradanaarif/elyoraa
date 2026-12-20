@@ -247,6 +247,16 @@ func TestValidateReviewOutput(t *testing.T) {
 		t.Fatal("invalid json should fail validation")
 	}
 
+	// Exactly one bare JSON object is unambiguous and can be extracted
+	// deterministically; prose around bare JSON remains malformed.
+	bare := `{"summary":"ok","passes_completed":["correctness"],"files_reviewed":["a.go"],"comments":[]}`
+	if err := validateReviewOutput(bare); err != nil {
+		t.Fatalf("exact bare JSON object rejected: %v", err)
+	}
+	if err := validateReviewOutput("prose before\n" + bare); err == nil {
+		t.Fatal("ambiguous prose plus bare JSON accepted")
+	}
+
 	// An approval with no audit trail is suspicious — reject.
 	if err := validateReviewOutput("```json\n{\"summary\": \"ok\", \"comments\": []}\n```"); err == nil {
 		t.Fatal("approval without audit fields should fail validation")

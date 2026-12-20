@@ -377,3 +377,19 @@ func (d *PostgresDedup) reconcile(ctx context.Context) {
 		DELETE FROM job_claims
 		WHERE superseded AND superseded_at < now() - interval '10 minutes'`)
 }
+
+// OwnsPublication checks the live lease and supersession flag synchronously.
+// The polling watcher is sufficient for cancellation during review, while a
+// non-idempotent submission needs a current ownership check.
+func (d *PostgresDedup) OwnsPublication(ctx context.Context, j domain.Review) (bool, error) {
+	var owned bool
+	err := d.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM job_claims c JOIN job_queue q USING (job_key)
+			WHERE c.job_key = $1 AND c.instance = $2 AND c.delivery_id = $3
+			  AND NOT c.superseded AND q.locked_by = $2
+			  AND q.status = 'running' AND q.lease_until > clock_timestamp()
+			  AND COALESCE(q.payload->>'DeliveryID', '') = $3
+		)`, j.JobKey, d.instance, j.DeliveryID).Scan(&owned)
+	return owned, err
+}

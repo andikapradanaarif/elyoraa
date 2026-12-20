@@ -256,7 +256,7 @@ func TestBudgetCalibrationAndTimeoutCategories(t *testing.T) {
 	if cat := classifyTimeoutCategory("job timeout", nil); cat != timeoutBudgetExhausted || !isGenuineBudgetFailure(cat) {
 		t.Fatalf("unexpected job timeout category: %s", cat)
 	}
-	for _, nonBudget := range []string{"canceled", "deterministic: insufficient_quota", "transient: 503", "attempt timeout"} {
+	for _, nonBudget := range []string{"canceled", "deterministic: insufficient_quota", "transient: 503", "transient: i/o timeout", "attempt timeout"} {
 		if cat := classifyTimeoutCategory(nonBudget, nil); isGenuineBudgetFailure(cat) {
 			t.Fatalf("%q misclassified as genuine budget failure: %s", nonBudget, cat)
 		}

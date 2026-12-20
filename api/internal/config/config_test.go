@@ -3,6 +3,7 @@ package config
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCrushSettingsDirectories(t *testing.T) {
@@ -40,7 +41,7 @@ func TestCrushConfigurationDefaultsAndOverrides(t *testing.T) {
 	t.Setenv("GITHUB_APP_ID", "1")
 	t.Setenv("GITHUB_APP_PRIVATE_KEY", "/test/key.pem")
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "test")
-	for _, key := range []string{"CRUSH_BIN", "CRUSH_MODEL", "CRUSH_CONFIG_DIR", "CRUSH_AUTH_DATA_DIR"} {
+	for _, key := range []string{"CRUSH_BIN", "CRUSH_MODEL", "CRUSH_CONFIG_DIR", "CRUSH_AUTH_DATA_DIR", "REVIEW_RECOVERY_ATTEMPTS", "REVIEW_RECOVERY_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	cfg, err := Load()
@@ -50,15 +51,32 @@ func TestCrushConfigurationDefaultsAndOverrides(t *testing.T) {
 	if cfg.CrushBin != "crush" || cfg.CrushModel != "" {
 		t.Fatalf("runtime defaults: binary=%q model=%q", cfg.CrushBin, cfg.CrushModel)
 	}
+	if cfg.ReviewRecoveryAttempts != 2 || cfg.ReviewRecoveryTimeout != 4*time.Minute {
+		t.Fatalf("recovery defaults: attempts=%d timeout=%s", cfg.ReviewRecoveryAttempts, cfg.ReviewRecoveryTimeout)
+	}
 	t.Setenv("CRUSH_BIN", "/custom/crush")
 	t.Setenv("CRUSH_MODEL", "provider/model")
 	t.Setenv("CRUSH_CONFIG_DIR", "/custom/config")
 	t.Setenv("CRUSH_AUTH_DATA_DIR", "/custom/data")
+	t.Setenv("REVIEW_RECOVERY_ATTEMPTS", "3")
+	t.Setenv("REVIEW_RECOVERY_TIMEOUT", "90s")
 	cfg, err = Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.CrushBin != "/custom/crush" || cfg.CrushModel != "provider/model" || cfg.CrushConfigDir != "/custom/config" || cfg.CrushDataDir != "/custom/data" {
 		t.Fatal("Crush environment overrides were not applied")
+	}
+	if cfg.ReviewRecoveryAttempts != 3 || cfg.ReviewRecoveryTimeout != 90*time.Second {
+		t.Fatal("review recovery environment overrides were not applied")
+	}
+	t.Setenv("REVIEW_RECOVERY_ATTEMPTS", "-1")
+	if _, err = Load(); err == nil {
+		t.Fatal("negative recovery attempt budget accepted")
+	}
+	t.Setenv("REVIEW_RECOVERY_ATTEMPTS", "1")
+	t.Setenv("REVIEW_RECOVERY_TIMEOUT", "0s")
+	if _, err = Load(); err == nil {
+		t.Fatal("zero recovery timeout accepted")
 	}
 }

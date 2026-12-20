@@ -13,10 +13,11 @@ import (
 type MatchConfidence string
 
 const (
-	matchExact     MatchConfidence = "exact"
-	matchStrong    MatchConfidence = "strong_candidate"
-	matchAmbiguous MatchConfidence = "ambiguous"
-	matchUnmatched MatchConfidence = "unmatched"
+	matchExact         MatchConfidence = "exact"
+	matchStrong        MatchConfidence = "strong_candidate"
+	matchAmbiguous     MatchConfidence = "ambiguous"
+	matchContradictory MatchConfidence = "contradictory"
+	matchUnmatched     MatchConfidence = "unmatched"
 )
 
 // LifecycleState records post-discovery observation/classification labels.
@@ -43,6 +44,7 @@ type DefectIdentity struct {
 	Invariant   string
 	Trigger     string
 	Consequence string
+	Proposition string
 	Line        int
 	Tokens      map[string]bool
 }
@@ -82,17 +84,49 @@ func tokenJaccard(a, b map[string]bool) float64 {
 	if len(a) == 0 || len(b) == 0 {
 		return 0
 	}
+	inter := tokenIntersection(a, b)
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func tokenIntersection(a, b map[string]bool) int {
 	inter := 0
 	for k := range a {
 		if b[k] {
 			inter++
 		}
 	}
-	union := len(a) + len(b) - inter
-	if union == 0 {
+	return inter
+}
+
+// tokenContainment captures refinement where one version adds evidence while
+// retaining most of the other version's vocabulary. Jaccard alone undercounts
+// that common checkpoint rewrite when one write-up is intentionally concise.
+func tokenContainment(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
 		return 0
 	}
-	return float64(inter) / float64(union)
+	return float64(tokenIntersection(a, b)) / float64(min(len(a), len(b)))
+}
+
+// strongSharedTokens are long or identifier-like words: migration names,
+// column names, function-shaped symbols and protocol constants. Requiring
+// several of them prevents generic shared prose from collapsing distinct
+// defects that happen to occupy the same line.
+func strongSharedTokens(a, b map[string]bool) int {
+	count := 0
+	for tok := range a {
+		if !b[tok] {
+			continue
+		}
+		if len(tok) >= 10 || strings.Contains(tok, "_") {
+			count++
+		}
+	}
+	return count
 }
 
 func buildRenameMap(files []*github.FileInfo) map[string]string {
@@ -134,6 +168,7 @@ func defectIDFromComment(repo string, pr int, c domain.Comment) DefectIdentity {
 		Invariant:   inv,
 		Trigger:     normalizeCause(c.Trigger),
 		Consequence: normalizeCause(c.Consequence),
+		Proposition: normalizeCause(c.Body),
 		Line:        c.Line,
 		Tokens:      extractTokens(c.RootCause, c.Symbol, c.Trigger, c.Consequence, c.Body),
 	}
@@ -154,8 +189,59 @@ func defectIDFromPrior(repo string, pr int, pf github.PriorFinding) DefectIdenti
 	}
 }
 
+func propositionForPolarity(id DefectIdentity) string {
+	if id.Invariant != "" {
+		return id.Invariant
+	}
+	return id.Trigger
+}
+
+func hasExplicitNegation(s string) bool {
+	s = " " + normalizeCause(s) + " "
+	for _, marker := range []string{" not ", " cannot ", " can't ", " won't ", " never "} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// polarityConflict is deliberately narrow: it only vetoes strong matches when
+// one normalized proposition contains an explicit modal/verbal negation and
+// the other does not. It does not infer positive sentiment from absence of a
+// marker; it merely prevents the clearest opposite-meaning collapse.
+func polarityConflict(a, b DefectIdentity) bool {
+	pa, pb := propositionForPolarity(a), propositionForPolarity(b)
+	if pa == "" || pb == "" {
+		return false
+	}
+	return hasExplicitNegation(pa) != hasExplicitNegation(pb)
+}
+
 // matchDefects compares two structured defect identities. It NEVER matches
 // solely on file path, line number, keyword, or severity.
+func directionConflict(a, b string) bool {
+	a, b = " "+a+" ", " "+b+" "
+	for _, pair := range [][2]string{
+		{" before ", " after "}, {" less than ", " greater than "},
+		{" allow ", " deny "}, {" signed ", " unsigned "},
+		{" debit ", " credit "}, {" committed ", " rolled back "},
+		{" retry occurs ", " retry never occurs "},
+	} {
+		first, second := pair[0], pair[1]
+		aFirst, aSecond := strings.Contains(a, first), strings.Contains(a, second)
+		bFirst, bSecond := strings.Contains(b, first), strings.Contains(b, second)
+		if aFirst != aSecond && bFirst != bSecond && aFirst != bFirst {
+			return true
+		}
+	}
+	return false
+}
+
+func conflictingField(a, b string) bool {
+	return a != "" && b != "" && a != b
+}
+
 func matchDefects(a, b DefectIdentity, renames map[string]string) MatchConfidence {
 	if a.Repo != "" && b.Repo != "" && a.Repo != b.Repo {
 		return matchUnmatched
@@ -167,7 +253,14 @@ func matchDefects(a, b DefectIdentity, renames map[string]string) MatchConfidenc
 	if pa == "" || pb == "" || pa != pb {
 		return matchUnmatched
 	}
-	if a.Invariant != "" && b.Invariant != "" && a.Invariant == b.Invariant {
+	if polarityConflict(a, b) || directionConflict(a.Proposition, b.Proposition) ||
+		conflictingField(a.Symbol, b.Symbol) ||
+		conflictingField(a.Category, b.Category) ||
+		conflictingField(a.Trigger, b.Trigger) ||
+		conflictingField(a.Consequence, b.Consequence) {
+		return matchContradictory
+	}
+	if a.Invariant != "" && a.Invariant == b.Invariant {
 		return matchExact
 	}
 	invOverlap := 0.0
@@ -185,6 +278,20 @@ func matchDefects(a, b DefectIdentity, renames map[string]string) MatchConfidenc
 		return matchAmbiguous
 	}
 	if invOverlap >= 0.60 {
+		return matchStrong
+	}
+	containment := tokenContainment(a.Tokens, b.Tokens)
+	sharedStrong := strongSharedTokens(a.Tokens, b.Tokens)
+	// A checkpoint often starts concise and is then refined with much more
+	// evidence. Containment plus multiple identifier-like tokens recognizes
+	// that rewrite while still requiring semantic substance beyond path/line.
+	if containment >= 0.72 && sharedStrong >= 3 && a.Line != 0 && a.Line == b.Line {
+		return matchStrong
+	}
+	if a.Line != 0 && a.Line == b.Line && tokOverlap >= 0.50 && sharedStrong >= 2 {
+		return matchStrong
+	}
+	if tokOverlap >= 0.60 && sharedStrong >= 2 {
 		return matchStrong
 	}
 	if a.Invariant == "" || b.Invariant == "" {

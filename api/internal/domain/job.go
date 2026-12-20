@@ -21,31 +21,31 @@ type Review struct {
 	CheckRunID          int64
 	CheckRunURL         string
 	WebhookReceivedAt   time.Time
-	JobKey             string
-	DeliveryID         string
-	ParentKey          string // JobKey of the respond job that dispatched this one, if any (audit trail)
-	Owner              string
-	Repo               string
-	PRNumber           int
-	HeadSHA            string
-	OpeningRevision    bool // queued by the original pull_request.opened event
-	BaseSHA            string
-	InstallationID     int64
-	Author             string
-	Title              string
-	Body               string
-	Type               string // "review" (default), "issue", "split", "respond", or "gate"
-	TriggerComment     string // the comment that triggered this job, if any
-	TriggerAuthor      string // login of the user whose comment/review/issue triggered this job
-	PriorBotReply      bool   // Earlier completed issue conversation at enqueue time.
-	TriggerAssociation string // webhook author_association of the trigger ("MEMBER", "NONE", …)
-	RepoAvailable      bool   // whether the repo was cloned and available for analysis
-	PendingCommentID   int64  // transient status comment: "queued…" at enqueue, "in progress…" on pickup
-	SplitCreate        bool   // split job: a human accepted the proposal — emit create_issues
-	Origin             string // Origin* constant: how this job's intent was established
-	SizeEstMinutes     int    // estimated review effort at enqueue time
-	SizeLines          int    // actual changed lines at enqueue
-	SizeRate           int    // calibrated equivalent lines per minute at enqueue
+	JobKey              string
+	DeliveryID          string
+	ParentKey           string // JobKey of the respond job that dispatched this one, if any (audit trail)
+	Owner               string
+	Repo                string
+	PRNumber            int
+	HeadSHA             string
+	OpeningRevision     bool // queued by the original pull_request.opened event
+	BaseSHA             string
+	InstallationID      int64
+	Author              string
+	Title               string
+	Body                string
+	Type                string // "review" (default), "issue", "split", "respond", or "gate"
+	TriggerComment      string // the comment that triggered this job, if any
+	TriggerAuthor       string // login of the user whose comment/review/issue triggered this job
+	PriorBotReply       bool   // Earlier completed issue conversation at enqueue time.
+	TriggerAssociation  string // webhook author_association of the trigger ("MEMBER", "NONE", …)
+	RepoAvailable       bool   // whether the repo was cloned and available for analysis
+	PendingCommentID    int64  // transient status comment: "queued…" at enqueue, "in progress…" on pickup
+	SplitCreate         bool   // split job: a human accepted the proposal — emit create_issues
+	Origin              string // Origin* constant: how this job's intent was established
+	SizeEstMinutes      int    // estimated review effort at enqueue time
+	SizeLines           int    // actual changed lines at enqueue
+	SizeRate            int    // calibrated equivalent lines per minute at enqueue
 
 	SizeOversize  bool     // enqueue-time verdict: estimate or file-cap exceeded budget
 	BudgetMinutes int      // effective review budget at enqueue (repo config or global)
@@ -118,23 +118,30 @@ func (r *Review) HasExplicitIntent() bool {
 // conservative location recovery, and defect-family regression tests while
 // staying 100% backward compatible.
 type Comment struct {
-	RootCause      string `json:"root_cause,omitempty"`
-	Baseline       string `json:"baseline,omitempty"`
-	Verification   string `json:"verification,omitempty"`
-	Symbol         string `json:"symbol,omitempty"`
-	Category       string `json:"category,omitempty"`
-	Trigger        string `json:"trigger,omitempty"`
-	Consequence    string `json:"consequence,omitempty"`
-	Family         string `json:"family,omitempty"`
-	RegressionTest string `json:"regression_test,omitempty"`
-	Side           string `json:"side,omitempty"`        // "RIGHT" (default) or "LEFT"
-	StartLine      int    `json:"start_line,omitempty"`  // optional multi-line start
-	EndLine        int    `json:"end_line,omitempty"`    // optional multi-line end
-	CodeAnchor     string `json:"code_anchor,omitempty"` // short source excerpt for deterministic relocation
-	Path           string `json:"path"`
-	Line           int    `json:"line"`
-	Severity       string `json:"severity"`
-	Body           string `json:"body"`
+	// CheckpointID is a server-issued identifier when this comment originated
+	// from (or confirms) one checkpoint. CheckpointIDs represents an explicit,
+	// validated consolidation of several checkpoints into one root-cause finding.
+	// Both are protocol metadata, not evidence: Go validates them against the
+	// current attempt before trusting the reference.
+	CheckpointID   string   `json:"checkpoint_id,omitempty"`
+	CheckpointIDs  []string `json:"checkpoint_ids,omitempty"`
+	RootCause      string   `json:"root_cause,omitempty"`
+	Baseline       string   `json:"baseline,omitempty"`
+	Verification   string   `json:"verification,omitempty"`
+	Symbol         string   `json:"symbol,omitempty"`
+	Category       string   `json:"category,omitempty"`
+	Trigger        string   `json:"trigger,omitempty"`
+	Consequence    string   `json:"consequence,omitempty"`
+	Family         string   `json:"family,omitempty"`
+	RegressionTest string   `json:"regression_test,omitempty"`
+	Side           string   `json:"side,omitempty"`        // "RIGHT" (default) or "LEFT"
+	StartLine      int      `json:"start_line,omitempty"`  // optional multi-line start
+	EndLine        int      `json:"end_line,omitempty"`    // optional multi-line end
+	CodeAnchor     string   `json:"code_anchor,omitempty"` // short source excerpt for deterministic relocation
+	Path           string   `json:"path"`
+	Line           int      `json:"line"`
+	Severity       string   `json:"severity"`
+	Body           string   `json:"body"`
 }
 
 func (c Comment) Markdown() string {
@@ -180,6 +187,9 @@ type PriorFindingStatus struct {
 
 // Output is the parsed Crush review output.
 type Output struct {
+	// UnresolvedWork is server-owned when the wire response declares work
+	// outside the audit fields. An unrelated continuation cannot clear it.
+	UnresolvedWork    bool                 `json:"-"`
 	Partial           bool                 `json:"partial"`
 	Summary           string               `json:"summary"`
 	PassesCompleted   []string             `json:"passes_completed"`

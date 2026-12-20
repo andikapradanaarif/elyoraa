@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,11 +64,11 @@ func (lp *locationPlan) diagnostics() []queue.LocationDiag {
 // publishability and executes the conservative deterministic recovery pipeline:
 //  1. Exact manifest + diff side/line validation -> exact_inline.
 //  2. Unique exact normalized CodeAnchor inside the file's diff hunks -> verified_relocated_inline.
-//  3. Verified changed file with missing patch OR verified in-bounds HEAD file
-//     location (never fabricating an inline line!) -> verified_summary_only.
+//  3. Verified line/anchor in the pinned head or base source outside an
+//     inline hunk -> verified_summary_only.
 //  4. Unknown/protected path -> invalid_path.
 //  5. Out-of-bounds line or contradicting CodeAnchor -> unresolved_location.
-func resolveReviewLocations(pr *github.PRInfo, worktree string, comments []domain.Comment) locationPlan {
+func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree string, comments []domain.Comment) locationPlan {
 	var plan locationPlan
 	if pr == nil {
 		return plan
@@ -142,54 +143,43 @@ func resolveReviewLocations(pr *github.PRInfo, worktree string, comments []domai
 			}
 		}
 
-		// Stage 3: Summary-only fallback for verified changed files.
-		if f.Patch == "" {
-			rf.Result = locVerifiedSummaryOnly
-			rf.Method = "missing_patch"
+		// A changed path alone is not a verified location. Read the pinned
+		// source for summary-only findings, including API-omitted patches.
+		lineCount, verified := 0, false
+		method := "worktree_verified"
+		if side == "RIGHT" && f.Status != "deleted" && f.Status != "removed" {
+			lineCount, verified = verifyWorktreeLine(worktree, canon, c.Line, c.CodeAnchor)
+			if strings.TrimSpace(c.CodeAnchor) != "" {
+				method = "worktree_anchor"
+			}
+		} else if side == "LEFT" && worktree != "" && reviewSHA.MatchString(pr.BaseSHA) {
+			path := canon
+			if f.PreviousPath != "" {
+				path = f.PreviousPath
+			}
+			repo := crushRepo{root: worktree}
+			if source, err := repo.modelGit(ctx, []string{"show", pr.BaseSHA + ":" + path}); err == nil && len(source) < 128<<10 {
+				lineCount, verified = verifySourceLine(source, c.Line, c.CodeAnchor)
+			}
+			method = "base_source"
+		}
+		if verified {
+			rf.Result, rf.Method = locVerifiedSummaryOnly, method
 			rf.Diagnostic.ResolvedPath, rf.Diagnostic.ResolvedLine = canon, c.Line
-			rf.Diagnostic.Result, rf.Diagnostic.Method = "summary_only", "missing_patch"
+			rf.Diagnostic.Result, rf.Diagnostic.Method = "summary_only", method
 			plan.Summary = append(plan.Summary, rf.Resolved)
 			plan.All = append(plan.All, rf)
 			continue
 		}
-
-		if side == "RIGHT" && worktree != "" && c.Line > 0 {
-			if lineCount, ok := verifyWorktreeLine(worktree, canon, c.Line, c.CodeAnchor); ok {
-				rf.Result = locVerifiedSummaryOnly
-				rf.Method = "worktree_verified"
-				if strings.TrimSpace(c.CodeAnchor) != "" {
-					rf.Method = "worktree_anchor"
-				}
-				rf.Diagnostic.ResolvedPath, rf.Diagnostic.ResolvedLine = canon, c.Line
-				rf.Diagnostic.Result, rf.Diagnostic.Method = "summary_only", rf.Method
-				_ = lineCount
-				plan.Summary = append(plan.Summary, rf.Resolved)
-				plan.All = append(plan.All, rf)
-				continue
-			} else if lineCount > 0 {
-				// File exists and either line is out of bounds or anchor contradicted it.
-				rf.Result = locUnresolved
-				if c.Line > lineCount {
-					rf.ReasonDetail = fmt.Sprintf("reported line %d exceeds file length (%d lines)", c.Line, lineCount)
-				} else {
-					rf.ReasonDetail = fmt.Sprintf("code_anchor did not match line %d in %s", c.Line, canon)
-				}
-				rf.Diagnostic.Result = "unresolved"
-				plan.Unresolved = append(plan.Unresolved, rf)
-				plan.All = append(plan.All, rf)
-				continue
+		if lineCount > 0 {
+			rf.Result = locUnresolved
+			if c.Line > lineCount {
+				rf.ReasonDetail = fmt.Sprintf("reported line %d exceeds file length (%d lines)", c.Line, lineCount)
+			} else {
+				rf.ReasonDetail = fmt.Sprintf("code_anchor did not match line %d in %s", c.Line, canon)
 			}
-		}
-
-		// Without a worktree to verify line bounds (e.g. unit test or deleted file
-		// on RIGHT side): allow summary_only ONLY when file is genuinely modified
-		// in manifest, side is RIGHT, and no code_anchor contradicts; otherwise mark unresolved.
-		if side == "RIGHT" && f.Status != "deleted" && c.Line > 0 && strings.TrimSpace(c.CodeAnchor) == "" {
-			rf.Result = locVerifiedSummaryOnly
-			rf.Method = "manifest_file_outside_hunk"
-			rf.Diagnostic.ResolvedPath, rf.Diagnostic.ResolvedLine = canon, c.Line
-			rf.Diagnostic.Result, rf.Diagnostic.Method = "summary_only", "manifest_file_outside_hunk"
-			plan.Summary = append(plan.Summary, rf.Resolved)
+			rf.Diagnostic.Result = "unresolved"
+			plan.Unresolved = append(plan.Unresolved, rf)
 			plan.All = append(plan.All, rf)
 			continue
 		}
@@ -261,13 +251,17 @@ func verifyWorktreeLine(worktree, relPath string, line int, codeAnchor string) (
 	if err != nil {
 		return 0, false
 	}
-	lines := strings.Split(string(data), "\n")
+	return verifySourceLine(string(data), line, codeAnchor)
+}
+
+func verifySourceLine(source string, line int, codeAnchor string) (int, bool) {
+	lines := strings.Split(source, "\n")
 	// Avoid counting a trailing empty element caused by a final newline.
 	total := len(lines)
 	if total > 0 && lines[total-1] == "" {
 		total--
 	}
-	if line > total {
+	if line < 1 || line > total {
 		return total, false
 	}
 	anchor := strings.TrimSpace(codeAnchor)
@@ -309,25 +303,20 @@ func checkFindingSemantics(review *domain.Output) string {
 	if strings.TrimSpace(review.HighSeveritySweep) == "" || strings.TrimSpace(review.Summary) == "" {
 		return "The assessment or high-impact check was missing."
 	}
-	seen := make(map[string]bool)
-	unique := make([]domain.Comment, 0, len(review.Comments))
 	for _, c := range review.Comments {
-		if !slices.Contains([]string{"high", "medium", "low"}, c.Severity) || strings.TrimSpace(c.Path) == "" || c.Line <= 0 || strings.TrimSpace(c.Body) == "" || strings.TrimSpace(c.Verification) == "" {
-			return "A finding lacked a valid location, severity, explanation or regression check."
+		if reason := findingSemantics(c); reason != "" {
+			return reason
 		}
-		if strings.TrimSpace(c.RootCause) == "" || strings.TrimSpace(c.Baseline) == "" {
-			return "A finding lacked a root cause or comparison with the base revision."
-		}
-		if len(c.CodeAnchor) > 240 {
-			c.CodeAnchor = c.CodeAnchor[:240]
-		}
-		dedupKey := fingerprint(c.Path, c.Side, fmt.Sprintf("%d", c.Line), normalizeCause(c.RootCause), c.Body)
-		if seen[dedupKey] {
-			continue
-		}
-		seen[dedupKey] = true
-		unique = append(unique, c)
 	}
-	review.Comments = unique
+	return ""
+}
+
+func findingSemantics(c domain.Comment) string {
+	if !slices.Contains([]string{"high", "medium", "low"}, c.Severity) || strings.TrimSpace(c.Path) == "" || c.Line <= 0 || strings.TrimSpace(c.Body) == "" || strings.TrimSpace(c.Verification) == "" {
+		return "A finding lacked a valid location, severity, explanation or regression check."
+	}
+	if strings.TrimSpace(c.RootCause) == "" || strings.TrimSpace(c.Baseline) == "" {
+		return "A finding lacked a root cause or comparison with the base revision."
+	}
 	return ""
 }

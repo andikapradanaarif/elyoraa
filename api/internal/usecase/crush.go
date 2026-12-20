@@ -138,6 +138,7 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var result any
+	var delivered func()
 	switch call.Method {
 	case "initialize":
 		var params struct {
@@ -162,13 +163,13 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		var out string
 		err := json.Unmarshal(call.Params, &params)
 		if err == nil {
-			out, err = r.call(req.Context(), params.Name, params.Arguments)
+			out, err = r.call(context.WithValue(req.Context(), deliveryKey{}, &delivered), params.Name, params.Arguments)
 		}
 		if err != nil {
 			out = err.Error()
 		}
 		content := []any{map[string]any{"type": "text", "text": out}}
-		if r.progress != nil && params.Name != "checkpoint" {
+		if r.progress != nil && params.Name != "checkpoint" && r.progress.recoveryKind == "" {
 			if reminder := r.progress.reminder(); reminder != "" {
 				content = append(content, map[string]any{"type": "text", "text": reminder})
 			}
@@ -180,10 +181,17 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
+	if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result}); err == nil && delivered != nil {
+		if err := http.NewResponseController(w).Flush(); err == nil {
+			delivered()
+		}
+	}
 }
 
 func (r *crushRepo) crushRepoTools() []any {
+	if r.progress != nil && r.progress.recoveryKind == "structured_output" {
+		return []any{}
+	}
 	definitions := []struct {
 		name, description string
 		properties        map[string]any
@@ -202,29 +210,40 @@ func (r *crushRepo) crushRepoTools() []any {
 		}
 		tools = append(tools, map[string]any{"name": d.name, "description": d.description, "inputSchema": map[string]any{"type": "object", "properties": d.properties, "additionalProperties": false}})
 	}
-	if r.progress != nil {
+	if r.progress != nil && r.progress.recoveryKind != "structured_output" && r.progress.recoveryKind != "location" {
 		comment := map[string]any{
 			"type": "object", "additionalProperties": false,
 			"required": []string{"path", "line", "severity", "body"},
 			"properties": map[string]any{
-				"path":         map[string]string{"type": "string"},
-				"line":         map[string]any{"type": "integer", "minimum": 1},
-				"severity":     map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
-				"body":         map[string]string{"type": "string"},
-				"root_cause":   map[string]string{"type": "string"},
-				"baseline":     map[string]string{"type": "string"},
-				"verification": map[string]string{"type": "string"},
+				"checkpoint_id":   map[string]string{"type": "string"},
+				"path":            map[string]string{"type": "string"},
+				"line":            map[string]any{"type": "integer", "minimum": 1},
+				"severity":        map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
+				"body":            map[string]string{"type": "string"},
+				"root_cause":      map[string]string{"type": "string"},
+				"baseline":        map[string]string{"type": "string"},
+				"verification":    map[string]string{"type": "string"},
+				"symbol":          map[string]string{"type": "string"},
+				"category":        map[string]string{"type": "string"},
+				"trigger":         map[string]string{"type": "string"},
+				"consequence":     map[string]string{"type": "string"},
+				"family":          map[string]string{"type": "string"},
+				"regression_test": map[string]string{"type": "string"},
+				"side":            map[string]string{"type": "string"},
+				"start_line":      map[string]string{"type": "integer"},
+				"end_line":        map[string]string{"type": "integer"},
+				"code_anchor":     map[string]string{"type": "string"},
 			},
 		}
 		tools = append(tools, map[string]any{
 			"name":        "checkpoint",
-			"description": "Save newly reviewed paths and verified findings for recovery. Returns seconds left.",
+			"description": "Save newly reviewed paths and verified findings for recovery. Returns stable checkpoint_id values; include one to update a finding or retract it.",
 			"inputSchema": map[string]any{
 				"type": "object", "additionalProperties": false,
 				"properties": map[string]any{
 					"files_reviewed": map[string]any{"type": "array", "items": map[string]string{"type": "string"}},
 					"comments":       map[string]any{"type": "array", "items": comment},
-					"retract":        map[string]any{"type": "object", "required": []string{"path", "line", "body", "rationale"}, "properties": map[string]any{"path": map[string]string{"type": "string"}, "line": map[string]string{"type": "integer"}, "body": map[string]string{"type": "string"}, "rationale": map[string]string{"type": "string"}}},
+					"retract":        map[string]any{"type": "object", "required": []string{"rationale", "evidence"}, "properties": map[string]any{"checkpoint_id": map[string]string{"type": "string"}, "path": map[string]string{"type": "string"}, "line": map[string]string{"type": "integer"}, "body": map[string]string{"type": "string"}, "rationale": map[string]string{"type": "string"}, "evidence": map[string]string{"type": "string"}}},
 				},
 			},
 		})
@@ -281,6 +300,9 @@ func (r *crushRepo) read(path string, offset int64) (string, error) {
 }
 
 func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	if r.progress != nil && r.progress.recoveryKind == "structured_output" {
+		return "", errors.New("repository tools are unavailable for formatting repair")
+	}
 	var p struct {
 		Path, Pattern string
 		Offset        int64
@@ -290,6 +312,12 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 		return "", err
 	}
 	if name == "checkpoint" && r.progress != nil {
+		if r.progress.recoveryKind == "structured_output" || r.progress.recoveryKind == "location" {
+			return "", errors.New("checkpoints are unavailable for this recovery objective")
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		return r.progress.save(raw)
 	}
 	switch name {

@@ -76,7 +76,8 @@ func TestReviewableLimitAndRecovery(t *testing.T) {
 	if _, err := p.save([]byte(`{"retract":{"path":"a","line":1,"body":"bad","rationale":"ok"}}`)); err == nil {
 		t.Fatal("accepted empty disproof")
 	}
-	if _, err := p.save([]byte(`{"retract":{"path":"a","line":1,"body":"bad","rationale":"caller.go:15 rejects nil before this call"}}`)); err != nil || p.snapshot() != nil || p.retractions != 1 {
+	p.recordWitness("a", "if value == nil { return }")
+	if _, err := p.save([]byte(`{"retract":{"path":"a","line":1,"body":"bad","evidence":"if value == nil { return }","rationale":"The guard rejects nil before this call."}}`)); err != nil || p.snapshot() != nil || p.retractions != 1 {
 		t.Fatal(err)
 	}
 }

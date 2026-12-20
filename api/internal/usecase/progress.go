@@ -15,7 +15,7 @@ import (
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
-// One fresh review only. Never feed checkpoints into another model session.
+// One pinned review execution. Recovery uses a private copy for each invocation.
 type reviewProgress struct {
 	intent                  string
 	guidelines              string
@@ -26,16 +26,32 @@ type reviewProgress struct {
 	startedAt               time.Time
 	base, head              string
 	patches                 map[string]string // omitted PR patches, indexed by exact manifest path
-	offsets                 map[string]int    // bytes served during this attempt, removed at EOF
+	offsets                 map[string]int    // outstanding review-wide receipts, removed at EOF
+	sessionOffsets          map[string]int    // contiguous delivery in this invocation
+	completedPatches        map[string]bool
+	patchIDs                map[string][32]byte // fixes content identity across pages
+	generation              uint64
+	sessionID               uint64
+	renames                 map[string]string
+	recoveryPasses          bool
+	recoveryKind            string
+	recoveryCheckpointIDs   map[string]bool
+	witnessed               map[string]string
 	mu                      sync.Mutex
 	paths                   map[string]bool
 	comments                []domain.Comment
+	checkpoints             map[string]*checkpointRecord
+	checkpointSeq           int
 	deadline                time.Time
 	calls                   int
+	recoveryTargets         map[string]bool // non-nil only for a bounded continuation run
+	recoveryTrustedPatches  map[string]bool // omitted patches already evidenced before recovery
+	telemetryBaseTries      int
+	telemetryBaseModelMS    int64
 }
 
 func newReviewProgress(pr *github.PRInfo) *reviewProgress {
-	p := &reviewProgress{paths: map[string]bool{}, base: pr.BaseSHA, head: pr.HeadSHA}
+	p := &reviewProgress{paths: map[string]bool{}, checkpoints: map[string]*checkpointRecord{}, base: pr.BaseSHA, head: pr.HeadSHA, renames: buildRenameMap(pr.Files)}
 	for _, f := range pr.Files {
 		p.paths[f.Path] = false
 	}
@@ -45,12 +61,132 @@ func newReviewProgress(pr *github.PRInfo) *reviewProgress {
 func (p *reviewProgress) start(deadline time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.generation++
+	p.sessionID++
 	p.offsets = make(map[string]int, len(p.patches))
+	p.sessionOffsets = p.offsets
+	p.patchIDs = make(map[string][32]byte)
+	p.completedPatches = make(map[string]bool, len(p.patches))
+	p.witnessed = nil
 	for path := range p.patches {
 		p.offsets[path] = 0
 	}
+	p.recoveryTargets = nil
+	p.recoveryTrustedPatches = nil
 	p.deadline = deadline
 	p.calls = 0
+}
+
+// A new model must read a targeted patch from byte zero. Review-wide
+// obligations and completed receipts survive the change of model process.
+func (p *reviewProgress) startTargeted(deadline time.Time, targets []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.generation++
+	p.sessionID++
+	p.recoveryTargets = make(map[string]bool, len(targets))
+	p.sessionOffsets = make(map[string]int)
+	if p.patchIDs == nil {
+		p.patchIDs = make(map[string][32]byte)
+	}
+	if p.completedPatches == nil {
+		p.completedPatches = make(map[string]bool)
+	}
+	p.witnessed = nil
+	for _, path := range targets {
+		p.recoveryTargets[path] = true
+		if _, omitted := p.patches[path]; omitted {
+			p.sessionOffsets[path] = 0
+		}
+	}
+	p.recoveryTrustedPatches = make(map[string]bool)
+	for path := range p.patches {
+		if p.completedPatches[path] {
+			p.recoveryTrustedPatches[path] = true
+			if p.recoveryPasses {
+				p.sessionOffsets[path] = 0
+			}
+		}
+	}
+	p.deadline = deadline
+	p.calls = 0
+}
+
+func (p *reviewProgress) setRecoveryTargets(targets []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.recoveryTargets = make(map[string]bool, len(targets))
+	for _, path := range targets {
+		p.recoveryTargets[path] = true
+	}
+}
+
+func (p *reviewProgress) clearRecoveryTargets() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.recoveryTargets = nil
+	p.recoveryTrustedPatches = nil
+	p.sessionOffsets = nil
+	p.deadline = time.Time{}
+	p.generation++
+	p.sessionID++
+}
+
+// Seal the tool session before the coordinator reads its candidate state.
+// Preserve receipt offsets for validation while rejecting in-flight writes
+// that arrive after the model process exits.
+func (p *reviewProgress) sealToolSession() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sessionID++
+	p.deadline = time.Time{}
+	p.witnessed = nil
+}
+
+func (p *reviewProgress) recoveryTargetSnapshot() ([]string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.recoveryTargets == nil {
+		return nil, false
+	}
+	out := make([]string, 0, len(p.recoveryTargets))
+	for path := range p.recoveryTargets {
+		out = append(out, path)
+	}
+	slices.Sort(out)
+	return out, true
+}
+
+func (p *reviewProgress) setTelemetryBase(tries int, modelMS int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.telemetryBaseTries = tries
+	p.telemetryBaseModelMS = modelMS
+}
+
+func (p *reviewProgress) telemetryBase() (int, int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.telemetryBaseTries, p.telemetryBaseModelMS
+}
+
+func (p *reviewProgress) toolCallCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.totalCalls
+}
+
+func (p *reviewProgress) pendingPatchPaths() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, 0, len(p.offsets))
+	for path := range p.patches {
+		if p.patchPendingLocked(path) {
+			out = append(out, path)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // Keep the clock separate from repository content in the MCP response.
@@ -90,14 +226,27 @@ func (p *reviewProgress) reminder() string {
 	return ""
 }
 
+const (
+	maxCheckpointRecords = 60
+	maxCheckpointEvents  = 16
+)
+
 func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
+	if len(raw) > 64<<10 {
+		return "", errors.New("checkpoint update too large")
+	}
+	if err := uniqueReviewJSON(raw); err != nil {
+		return "", errors.New("invalid checkpoint JSON")
+	}
 	var delta struct {
 		domain.Output
 		Retract *struct {
-			Path      string
-			Line      int
-			Body      string
-			Rationale string
+			CheckpointID string `json:"checkpoint_id"`
+			Path         string `json:"path"`
+			Line         int    `json:"line"`
+			Body         string `json:"body"`
+			Rationale    string `json:"rationale"`
+			Evidence     string `json:"evidence"`
 		} `json:"retract"`
 	}
 	if err := json.Unmarshal(raw, &delta); err != nil {
@@ -111,23 +260,45 @@ func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
 	if x := delta.Retract; x != nil {
 		reason := strings.TrimSpace(x.Rationale)
 		if len(reason) < 20 || len(reason) > 1200 || len(delta.FilesReviewed)+len(delta.Comments) != 0 {
-			return "", errors.New("send one retraction with a specific disproof rationale (20–1200 bytes)")
+			return "", errors.New("send one retraction with a specific disproof rationale (20-1200 bytes)")
 		}
-		match := -1
-		for i, c := range p.comments {
-			if c.Path == x.Path && c.Line == x.Line && c.Body == x.Body {
-				if match >= 0 {
-					return "", errors.New("ambiguous checkpoint")
+		var rec *checkpointRecord
+		if id := strings.TrimSpace(x.CheckpointID); id != "" {
+			candidate, ok := p.checkpoints[id]
+			if !ok || !candidate.active() {
+				return "", errors.New("no active checkpoint with that checkpoint_id")
+			}
+			rec = candidate
+		} else {
+			for _, candidate := range p.checkpoints {
+				c := candidate.Comment
+				if candidate.active() && c.Path == x.Path && c.Line == x.Line && c.Body == x.Body {
+					if rec != nil {
+						return "", errors.New("ambiguous checkpoint; use checkpoint_id")
+					}
+					rec = candidate
 				}
-				match = i
+			}
+			if rec == nil {
+				return "", errors.New("no matching saved finding")
 			}
 		}
-		if match < 0 {
-			return "", errors.New("no matching saved finding")
+		if p.recoveryKind != "" && (p.recoveryKind != "checkpoint" || !p.recoveryCheckpointIDs[rec.ID]) {
+			return "", errors.New("checkpoint is outside the adjudication scope")
 		}
-		p.comments = slices.Delete(p.comments, match, match+1)
+		if len(rec.History) >= maxCheckpointEvents-2 {
+			return "", errors.New("checkpoint mutation limit reached")
+		}
+		if !p.hasDisproofWitness(rec.Comment.Path, rec.Original.Path, x.Evidence) {
+			return "", errors.New("retraction requires a concrete excerpt delivered from the pinned head")
+		}
+		p.generation++
+		rec.State = checkpointRetracted
+		rec.UpdatedAt = time.Now()
+		rec.History = append(rec.History, checkpointEvent{At: rec.UpdatedAt, State: checkpointRetracted, Rationale: reason})
+		p.rebuildActiveCommentsLocked()
 		p.retractions++
-		return "Retracted the disproven finding. Continue the independent review.", nil
+		return checkpointToolResponse("retracted", nil, "Retracted the disproven finding. Continue the independent review."), nil
 	}
 	if len(delta.FilesReviewed)+len(delta.Comments) == 0 {
 		return "", errors.New("empty checkpoint")
@@ -136,26 +307,119 @@ func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
 		if _, ok := p.paths[path]; !ok {
 			return "", errors.New("unknown changed file")
 		}
-		if _, pending := p.offsets[path]; pending {
+		if p.patchPendingLocked(path) {
 			return "", errors.New("retrieve the complete scoped diff before checkpointing this path")
 		}
-	}
-	if len(p.comments)+len(delta.Comments) > 30 {
-		return "", errors.New("checkpoint limit reached")
-	}
-	for _, c := range delta.Comments {
-		if _, ok := p.paths[c.Path]; !ok || c.Line < 1 || strings.TrimSpace(c.Body) == "" || len(c.Body)+len(c.Verification)+len(c.RootCause)+len(c.Baseline) > 1200 || !slices.Contains([]string{"high", "medium", "low"}, c.Severity) {
-			return "", errors.New("invalid checkpoint comment")
+		if _, pending := p.sessionOffsets[path]; pending {
+			return "", errors.New("targeted patch must be delivered in this session")
+		}
+		if p.recoveryTargets != nil {
+			if _, omitted := p.patches[path]; omitted && !p.recoveryTargets[path] && !p.recoveryTrustedPatches[path] {
+				return "", errors.New("path is outside the bounded recovery scope and lacks prior complete patch evidence")
+			}
 		}
 	}
+	activeCount := 0
+	for _, rec := range p.checkpoints {
+		if rec.active() {
+			activeCount++
+		}
+	}
+	var newComments []domain.Comment
+	for _, c := range delta.Comments {
+		if c.CheckpointID == "" && len(c.CheckpointIDs) > 0 {
+			return "", errors.New("checkpoint_ids is final-answer protocol metadata, not valid for saving a checkpoint")
+		}
+		if strings.TrimSpace(c.CheckpointID) == "" && !containsComment(p.comments, c) && !containsComment(newComments, c) {
+			newComments = append(newComments, c)
+		}
+	}
+	if activeCount+len(newComments) > 30 || len(p.checkpoints)+len(newComments) > maxCheckpointRecords {
+		return "", errors.New("checkpoint limit reached")
+	}
+	updated := make(map[string]bool)
+	for _, c := range delta.Comments {
+		if _, ok := p.paths[canonicalPath(c.Path, p.renames)]; !ok || crushSensitivePath(c.Path) || c.Line < 1 || strings.TrimSpace(c.Body) == "" || len(c.Body)+len(c.Verification)+len(c.RootCause)+len(c.Baseline) > 1200 || len(c.Trigger)+len(c.Consequence)+len(c.Symbol)+len(c.Category)+len(c.Family)+len(c.RegressionTest)+len(c.CodeAnchor)+len(c.Side) > 1200 || len(c.CheckpointID) > 24 || len(c.CheckpointIDs) > 0 || !slices.Contains([]string{"high", "medium", "low"}, c.Severity) {
+			return "", errors.New("invalid checkpoint comment")
+		}
+		if id := strings.TrimSpace(c.CheckpointID); id != "" {
+			rec, ok := p.checkpoints[id]
+			if !ok || !rec.active() {
+				return "", errors.New("unknown or inactive checkpoint_id")
+			}
+			if updated[id] {
+				return "", errors.New("duplicate checkpoint update")
+			}
+			updated[id] = true
+			if p.recoveryKind != "" && (p.recoveryKind != "checkpoint" || !p.recoveryCheckpointIDs[id]) {
+				return "", errors.New("checkpoint is outside the adjudication scope")
+			}
+			if c.Severity == rec.Comment.Severity && sameCheckpointContent(rec.Comment, mergeCheckpointComment(c, rec.Comment)) {
+				continue
+			}
+			if len(rec.History) >= maxCheckpointEvents-2 {
+				return "", errors.New("checkpoint mutation limit reached")
+			}
+			if checkpointSeverityRank(c.Severity) < checkpointSeverityRank(rec.Comment.Severity) ||
+				!checkpointRefinement(rec.Comment, c, p.renames) ||
+				!checkpointRefinement(rec.Original, c, p.renames) {
+				return "", errors.New("checkpoint update changes defect identity or lowers severity")
+			}
+		}
+	}
+	p.generation++
 	for _, path := range delta.FilesReviewed {
 		p.paths[path] = true
 	}
+	issued := make([]checkpointIssued, 0, len(delta.Comments))
+	now := time.Now()
 	for _, c := range delta.Comments {
-		if !slices.Contains(p.comments, c) {
-			p.comments = append(p.comments, c)
+		c.CheckpointIDs = nil
+		// Re-sending byte-identical content without the ID is treated as an
+		// idempotent retry of the same write, not as a second finding.
+		if strings.TrimSpace(c.CheckpointID) == "" {
+			duplicate := ""
+			for _, rec := range p.checkpoints {
+				if rec.active() && sameCheckpointContent(rec.Comment, c) {
+					duplicate = rec.ID
+					break
+				}
+			}
+			if duplicate != "" {
+				issued = append(issued, checkpointIssued{CheckpointID: duplicate, Path: c.Path, Line: c.Line})
+				continue
+			}
 		}
+		if id := strings.TrimSpace(c.CheckpointID); id != "" {
+			rec := p.checkpoints[id]
+			c.CheckpointID = ""
+			c = mergeCheckpointComment(c, rec.Comment)
+			if sameCheckpointContent(rec.Comment, c) {
+				issued = append(issued, checkpointIssued{CheckpointID: rec.ID, Path: c.Path, Line: c.Line})
+				continue
+			}
+			rec.Comment = c
+			rec.State = checkpointUpdated
+			rec.UpdatedAt = now
+			rec.History = append(rec.History, checkpointEvent{At: now, State: checkpointUpdated, Rationale: "refined checkpoint"})
+			issued = append(issued, checkpointIssued{CheckpointID: rec.ID, Path: c.Path, Line: c.Line, Updated: true})
+			continue
+		}
+		p.checkpointSeq++
+		id := fmt.Sprintf("cp_%04d", p.checkpointSeq)
+		c.CheckpointID = ""
+		p.checkpoints[id] = &checkpointRecord{
+			ID:        id,
+			Comment:   c,
+			Original:  c,
+			State:     checkpointSaved,
+			CreatedAt: now,
+			UpdatedAt: now,
+			History:   []checkpointEvent{{At: now, State: checkpointSaved}},
+		}
+		issued = append(issued, checkpointIssued{CheckpointID: id, Path: c.Path, Line: c.Line})
 	}
+	p.rebuildActiveCommentsLocked()
 	p.calls = 0
 	done := 0
 	for _, ok := range p.paths {
@@ -171,13 +435,87 @@ func (p *reviewProgress) save(raw json.RawMessage) (string, error) {
 		check.progress(done, total, time.Since(started))
 	}
 	p.mu.Lock()
-	return fmt.Sprintf("Saved. %d seconds left. Finish now if close to the limit.", int(time.Until(p.deadline).Seconds())), nil
+	return checkpointToolResponse("saved", issued, fmt.Sprintf("Saved. %d seconds left. Finish now if close to the limit.", int(time.Until(p.deadline).Seconds()))), nil
+}
+
+type checkpointIssued struct {
+	CheckpointID string `json:"checkpoint_id"`
+	Path         string `json:"path"`
+	Line         int    `json:"line"`
+	Updated      bool   `json:"updated,omitempty"`
+}
+
+func checkpointToolResponse(status string, findings []checkpointIssued, message string) string {
+	payload := map[string]any{"status": status, "message": message}
+	if findings != nil {
+		payload["findings"] = findings
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return message
+	}
+	return string(raw)
+}
+
+func sameCheckpointContent(a, b domain.Comment) bool {
+	a.CheckpointID, b.CheckpointID = "", ""
+	a.CheckpointIDs, b.CheckpointIDs = nil, nil
+	return sameComment(a, b)
+}
+
+// noteCheckpointDispositions records validated reconciliation outcomes in the
+// canonical in-memory ledger. Confirmed/consolidated checkpoints stop blocking
+// completion but remain retractable and can be reopened by a later MCP update.
+func (p *reviewProgress) noteCheckpointDispositions(dispositions map[string]checkpointState) {
+	if len(dispositions) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	ids := make([]string, 0, len(dispositions))
+	for id := range dispositions {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		state := dispositions[id]
+		rec, ok := p.checkpoints[id]
+		if !ok || rec.State == checkpointRetracted {
+			continue
+		}
+		switch state {
+		case checkpointConfirmed, checkpointConsolidated, checkpointUnresolved:
+			if rec.State == state || len(rec.History) >= maxCheckpointEvents {
+				continue
+			}
+			p.generation++
+			rec.State = state
+			rec.UpdatedAt = now
+			rec.History = append(rec.History, checkpointEvent{At: now, State: state})
+		}
+	}
+}
+
+func (p *reviewProgress) rebuildActiveCommentsLocked() {
+	p.comments = p.comments[:0]
+	ids := make([]string, 0, len(p.checkpoints))
+	for id := range p.checkpoints {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		rec := p.checkpoints[id]
+		if rec.active() {
+			p.comments = append(p.comments, rec.Comment)
+		}
+	}
 }
 
 func (p *reviewProgress) snapshot() *domain.Output {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := &domain.Output{Comments: slices.Clone(p.comments)}
+	out := &domain.Output{Comments: cloneComments(p.comments)}
 	for path, done := range p.paths {
 		if done {
 			out.FilesReviewed = append(out.FilesReviewed, path)
@@ -189,8 +527,27 @@ func (p *reviewProgress) snapshot() *domain.Output {
 	return out
 }
 
+func cloneComments(in []domain.Comment) []domain.Comment {
+	out := slices.Clone(in)
+	for i := range out {
+		out[i].CheckpointIDs = slices.Clone(in[i].CheckpointIDs)
+	}
+	return out
+}
+
+func (p *reviewProgress) checkpointLedger() []checkpointRecord {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]checkpointRecord, 0, len(p.checkpoints))
+	for _, rec := range p.checkpoints {
+		out = append(out, cloneCheckpointRecord(*rec))
+	}
+	slices.SortFunc(out, func(a, b checkpointRecord) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
 func fullCoverage(pr *github.PRInfo, review *domain.Output) bool {
-	if pr.FilesTruncated || len(pr.Files) == 0 || review.Partial {
+	if pr.FilesTruncated || len(pr.Files) == 0 || review.Partial || review.UnresolvedWork {
 		return false
 	}
 	for _, f := range pr.Files {
@@ -222,6 +579,16 @@ func (r *ReviewUsecase) postPartialForCategory(ctx context.Context, j domain.Rev
 		body = locationPartialBody(pr, out, unresolved, reason)
 	case "provider":
 		body = partialBody(pr, out, reason) + fmt.Sprintf("\n\nRetry with `@%s /review` once the model provider is available.", r.cfg.BotHandle)
+	case "checkpoint":
+		body = partialBody(pr, out, reason) + fmt.Sprintf("\n\nThe checkpointed leads above remain unconfirmed. Retry with `@%s /review` if this appears transient; splitting is not required solely for a checkpoint conflict.", r.cfg.BotHandle)
+	case "structured_output":
+		body = partialBody(pr, out, reason) + fmt.Sprintf("\n\nThe reviewer produced unusable structured output, so no verdict was published. Retry with `@%s /review` if this appears transient; no PR split is needed solely for this application-level failure.", r.cfg.BotHandle)
+	case "semantic":
+		body = partialBody(pr, out, reason) + fmt.Sprintf("\n\nThe output failed consistency validation, so no verdict was published. Retry with `@%s /review` if this appears transient.", r.cfg.BotHandle)
+	case "evidence":
+		body = partialBody(pr, out, reason) + fmt.Sprintf("\n\nSome required diff evidence remained incomplete, so no verdict was published. Retry with `@%s /review`; if the same paths repeatedly cannot be inspected because the change is too large, reply `@%s /split` for a coherent breakdown.", r.cfg.BotHandle, r.cfg.BotHandle) + r.stackHint(ctx, worktree, &j, pr)
+	case "coverage":
+		body = partialBody(pr, out, reason) + fmt.Sprintf("\n\nValidated coverage remained incomplete, so no verdict was published. Retry with `@%s /review`; if repeated reviews genuinely exceed the size/time budget, reply `@%s /split` for a coherent breakdown.", r.cfg.BotHandle, r.cfg.BotHandle) + r.stackHint(ctx, worktree, &j, pr)
 	case "budget":
 		body = partialBody(pr, out, reason) + "\n\n" + r.splitSuggestion() + r.stackHint(ctx, worktree, &j, pr)
 	default:
@@ -230,7 +597,12 @@ func (r *ReviewUsecase) postPartialForCategory(ctx context.Context, j domain.Rev
 	if err := r.verifyTarget(ctx, &j, pr); err != nil {
 		return err
 	}
-	return r.postIncomplete(ctx, j, body, "partial review posted. "+reason)
+	err := r.postIncomplete(ctx, j, body, "partial review posted. "+reason)
+	var noVerdict *incompleteReviewError
+	if errors.As(err, &noVerdict) {
+		noVerdict.partialCategory = category
+	}
+	return err
 }
 
 func locationPartialBody(pr *github.PRInfo, out *domain.Output, unresolved []resolvedFinding, reason string) string {
@@ -296,8 +668,15 @@ func (r *ReviewUsecase) postIncomplete(ctx context.Context, j domain.Review, bod
 		return fmt.Errorf("post incomplete review: %w", err)
 	}
 	r.markFailed(ctx, j, reason)
-	return errors.New("no verdict: " + reason)
+	return &incompleteReviewError{reason: reason}
 }
+
+type incompleteReviewError struct {
+	reason          string
+	partialCategory string
+}
+
+func (e *incompleteReviewError) Error() string { return "no verdict: " + e.reason }
 
 // A proposal becomes actionable only after GitHub acknowledges the write.
 func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body string) error {

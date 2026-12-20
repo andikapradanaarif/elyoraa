@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -108,7 +109,7 @@ func TestPR303LocationSeparationAndSummaryVerdict(t *testing.T) {
 		{Path: "backend/internal/usecase/payment_usecase.go", Line: 687, CodeAnchor: `return paymentErr(errs.ErrFailedSettlePayment, "wallet")`, Severity: "medium", RootCause: "ErrCreditFacilityInactive maps to 500", Baseline: "PR adds ErrCreditFacilityInactive", Body: "Frozen facility returns 500", Verification: "Freeze limit and settle"},
 	}
 
-	plan := resolveReviewLocations(pr, worktree, findings)
+	plan := resolveReviewLocations(t.Context(), pr, worktree, findings)
 	if len(plan.Inline) != 1 || len(plan.Summary) != 1 || len(plan.Unresolved) != 0 {
 		t.Fatalf("unexpected plan: inline=%d summary=%d unresolved=%d (%+v)", len(plan.Inline), len(plan.Summary), len(plan.Unresolved), plan.All)
 	}
@@ -146,27 +147,27 @@ func TestLocationRecoveryUniqueVsAmbiguousAndContradiction(t *testing.T) {
 	}
 
 	// 1. Unique code anchor relocates deterministically.
-	p1 := resolveReviewLocations(pr, worktree, []domain.Comment{{Path: "a.go", Line: 99, CodeAnchor: "uniqueTargetLine()", Severity: "high", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
+	p1 := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{{Path: "a.go", Line: 99, CodeAnchor: "uniqueTargetLine()", Severity: "high", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
 	if len(p1.Inline) != 1 || p1.Inline[0].Line != 2 || p1.All[0].Result != locVerifiedRelocatedInline {
 		t.Fatalf("expected deterministic relocation to line 2: %+v", p1.All)
 	}
 	// 2. Ambiguous repeated anchor does NOT relocate inline; out-of-bounds line becomes unresolved!
-	p2 := resolveReviewLocations(pr, worktree, []domain.Comment{{Path: "a.go", Line: 99, CodeAnchor: "dupLine()", Severity: "high", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
+	p2 := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{{Path: "a.go", Line: 99, CodeAnchor: "dupLine()", Severity: "high", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
 	if len(p2.Inline) != 0 || len(p2.Unresolved) != 1 || p2.All[0].Result != locUnresolved {
 		t.Fatalf("expected ambiguous out-of-bounds anchor to stay unresolved: %+v", p2.All)
 	}
 	// 3. Contradicting anchor on in-bounds line stays unresolved (never hides mismatch).
-	p3 := resolveReviewLocations(pr, worktree, []domain.Comment{{Path: "a.go", Line: 3, CodeAnchor: "completelyDifferentCode()", Severity: "high", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
+	p3 := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{{Path: "a.go", Line: 3, CodeAnchor: "completelyDifferentCode()", Severity: "high", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
 	if len(p3.Unresolved) != 1 || p3.All[0].Result != locUnresolved {
 		t.Fatalf("contradicting anchor was accepted: %+v", p3.All)
 	}
 	// 4. Rename mapping resolves old path to canonical new path.
-	p4 := resolveReviewLocations(pr, worktree, []domain.Comment{{Path: "old_name.go", Line: 1, Severity: "low", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
+	p4 := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{{Path: "old_name.go", Line: 1, Severity: "low", RootCause: "r", Baseline: "b", Body: "x", Verification: "v"}})
 	if len(p4.Inline) != 1 || p4.Inline[0].Path != "renamed.go" || p4.All[0].Result != locExactInline {
 		t.Fatalf("rename mapping failed: %+v", p4.All)
 	}
 	// 5. Unknown / sensitive path is invalid_path.
-	p5 := resolveReviewLocations(pr, worktree, []domain.Comment{{Path: "missing.go", Line: 1, Severity: "high"}})
+	p5 := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{{Path: "missing.go", Line: 1, Severity: "high"}})
 	if len(p5.Unresolved) != 1 || p5.All[0].Result != locInvalidPath {
 		t.Fatalf("unknown path accepted: %+v", p5.All)
 	}
@@ -311,7 +312,8 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 	var mu sync.Mutex
 	var checkStatuses []string
 	var reviewPosts int
-	var mode string // "invalid_location" | "uncertain_found" | "stale"
+	var mode string // "invalid_location" | "invalid_then_uncertain" | "uncertain_found" | "uncertain_late" | "stale" | "prewrite_read_error"
+	var reviewReads int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
@@ -326,7 +328,13 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 			mu.Unlock()
 			_, _ = fmt.Fprint(w, `{"id":55}`)
 		case p == "/repos/o/r/pulls/7":
-			_, _ = fmt.Fprint(w, `{"number":7,"state":"open","base":{"sha":"base","ref":"main"},"head":{"sha":"head"}}`)
+			mu.Lock()
+			head := "head"
+			if mode == "bot_fallback_stale" && reviewPosts > 0 {
+				head = "new-head"
+			}
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"number":7,"state":"open","base":{"sha":"base","ref":"main"},"head":{"sha":%q}}`, head)
 		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodPost:
 			mu.Lock()
 			reviewPosts++
@@ -340,15 +348,48 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 					return
 				}
 				_, _ = fmt.Fprint(w, `{"id":901}`)
-			case "uncertain_found":
+			case "invalid_then_uncertain":
+				if n == 1 {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = fmt.Fprint(w, `{"message":"Line could not be resolved"}`)
+					return
+				}
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = fmt.Fprint(w, `{"message":"gateway timeout"}`)
+			case "uncertain_found", "uncertain_late":
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = fmt.Fprint(w, `{"message":"gateway timeout"}`)
+			case "bot_fallback_stale":
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = fmt.Fprint(w, `{"message":"Validation Failed"}`)
 			case "stale":
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = fmt.Fprint(w, `{"message":"commit_id is not part of the pull request"}`)
 			}
 		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodGet:
-			_, _ = fmt.Fprint(w, `[{"id":902,"commit_id":"head","user":{"login":"elyoraa[bot]"},"body":"body <!-- elyoraa-pub:m1 -->"}]`)
+			mu.Lock()
+			reviewReads++
+			reads := reviewReads
+			posts := reviewPosts
+			mu.Unlock()
+			if mode == "prewrite_read_error" {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = fmt.Fprint(w, `{"message":"temporary read failure"}`)
+				return
+			}
+			if mode == "pending" {
+				_, _ = fmt.Fprint(w, `[{"id":902,"state":"PENDING","commit_id":"head","user":{"login":"elyoraa[bot]"},"body":"body\n<!-- elyoraa-pub:m1 -->"}]`)
+				return
+			}
+			if mode != "preexisting" && posts == 0 {
+				_, _ = fmt.Fprint(w, `[]`)
+				return
+			}
+			if mode == "uncertain_late" && reads <= 2 {
+				_, _ = fmt.Fprint(w, `[]`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `[{"id":902,"state":"CHANGES_REQUESTED","commit_id":"head","user":{"login":"elyoraa[bot]"},"body":"body\n<!-- elyoraa-pub:m1 -->"}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -370,10 +411,33 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 	pr := &github.PRInfo{BaseSHA: "base", BaseRef: "main", HeadSHA: "head"}
 	inline := []domain.Comment{{Path: "a.go", Line: 5, Severity: "high", RootCause: "bug", Body: "bad"}}
 
+	publish := func(ctx context.Context, job *domain.Review, target *github.PRInfo, summary string, comments []github.FileComment, inline []domain.Comment, event, outcome, marker string) (int64, string, error) {
+		result, err := r.publishReviewWithRecovery(ctx, job, target, summary, comments, inline, event, outcome, marker, "")
+		return result.id, result.outcome, err
+	}
+	// 1b. A retried/crashed logical delivery reconciles an already committed
+	// review before POSTing again.
+	mode = "preexisting"
+	reviewPosts, reviewReads = 0, 0
+	id, out, err := publish(t.Context(), j, pr, "sum", nil, nil, "APPROVE", "approved", "<!-- elyoraa-pub:m1 -->")
+	if err != nil || id != 902 || out != "changes_requested" || reviewPosts != 0 || reviewReads == 0 {
+		t.Fatalf("pre-publication reconcile failed: id=%d posts=%d reads=%d err=%v", id, reviewPosts, reviewReads, err)
+	}
+
+	// 1c. If even the pre-write reconciliation read is unavailable, the write
+	// fails closed: availability is sacrificed rather than risking a duplicate
+	// non-idempotent review.
+	mode = "prewrite_read_error"
+	reviewPosts, reviewReads = 0, 0
+	_, _, err = publish(t.Context(), j, pr, "sum", nil, nil, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
+	if err == nil || !strings.Contains(err.Error(), "pre-write marker reconciliation") || reviewPosts != 0 || reviewReads == 0 {
+		t.Fatalf("pre-write read failure did not fail closed: posts=%d reads=%d err=%v", reviewPosts, reviewReads, err)
+	}
+
 	// 2. Confirmed 422 invalid location retries once via summary fallback (no duplicate model call).
 	mode = "invalid_location"
 	reviewPosts = 0
-	id, out, err := r.publishReviewWithRecovery(t.Context(), j, pr, "sum", []github.FileComment{{Path: "a.go", Line: 5, Body: "bad"}}, inline, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
+	id, out, err = publish(t.Context(), j, pr, "sum", []github.FileComment{{Path: "a.go", Line: 5, Body: "bad"}}, inline, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
 	if err != nil || id != 901 || out != "changes_requested" || reviewPosts != 2 {
 		t.Fatalf("summary fallback failed: id=%d posts=%d err=%v", id, reviewPosts, err)
 	}
@@ -381,15 +445,46 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 	// 3. Uncertain 502 reconciles via hidden marker WITHOUT re-POSTing!
 	mode = "uncertain_found"
 	reviewPosts = 0
-	id, _, err = r.publishReviewWithRecovery(t.Context(), j, pr, "sum", nil, nil, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
+	id, _, err = publish(t.Context(), j, pr, "sum", nil, nil, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
 	if err != nil || id != 902 || reviewPosts != 1 {
 		t.Fatalf("uncertain reconcile failed or retried POST: id=%d posts=%d err=%v", id, reviewPosts, err)
 	}
 
-	// 4. Stale revision cancels cleanly without retry.
+	// 3b. A temporarily invisible committed review is found by the bounded
+	// reconciliation read retry, still without any duplicate POST.
+	mode = "uncertain_late"
+	reviewPosts, reviewReads = 0, 0
+	id, _, err = publish(t.Context(), j, pr, "sum", nil, nil, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
+	if err != nil || id != 902 || reviewPosts != 1 || reviewReads < 2 {
+		t.Fatalf("late publication reconcile failed: id=%d posts=%d reads=%d err=%v", id, reviewPosts, reviewReads, err)
+	}
+
+	// 4. If the summary fallback itself has an uncertain outcome, the same
+	// marker reconciliation applies; there is still no blind duplicate POST.
+	mode = "invalid_then_uncertain"
+	reviewPosts = 0
+	id, _, err = publish(t.Context(), j, pr, "sum", []github.FileComment{{Path: "a.go", Line: 5, Body: "bad"}}, inline, "REQUEST_CHANGES", "changes_requested", "<!-- elyoraa-pub:m1 -->")
+	if err != nil || id != 902 || reviewPosts != 2 {
+		t.Fatalf("uncertain summary fallback failed: id=%d posts=%d err=%v", id, reviewPosts, err)
+	}
+
+	mode = "pending"
+	reviewPosts = 0
+	if _, _, err := publish(t.Context(), j, pr, "sum", nil, nil, "APPROVE", "approved", "<!-- elyoraa-pub:m1 -->"); err == nil || reviewPosts != 0 {
+		t.Fatalf("pending marked review was treated as a submitted verdict: posts=%d err=%v", reviewPosts, err)
+	}
+	mode = "bot_fallback_stale"
+	reviewPosts = 0
+	botJob := *j
+	botJob.Author = "builder[bot]"
+	if _, _, err := publish(t.Context(), &botJob, pr, "sum", nil, nil, "APPROVE", "approved", "<!-- elyoraa-pub:m1 -->"); !errors.Is(err, queue.ErrJobCancelled) || reviewPosts != 1 {
+		t.Fatalf("bot COMMENT fallback ignored a changed head: posts=%d err=%v", reviewPosts, err)
+	}
+
+	// 5. Stale revision cancels cleanly without retry.
 	mode = "stale"
 	reviewPosts = 0
-	_, _, err = r.publishReviewWithRecovery(t.Context(), j, pr, "sum", nil, nil, "APPROVE", "approved", "<!-- elyoraa-pub:m1 -->")
+	_, _, err = publish(t.Context(), j, pr, "sum", nil, nil, "APPROVE", "approved", "<!-- elyoraa-pub:m1 -->")
 	if !errors.Is(err, queue.ErrJobCancelled) || reviewPosts != 1 {
 		t.Fatalf("stale revision did not cancel cleanly: posts=%d err=%v", reviewPosts, err)
 	}

@@ -74,7 +74,7 @@ func TestGroupFindingsPreservesEvidence(t *testing.T) {
 	otherPath.Path = "b"
 	otherCause.RootCause = "stale data"
 	got := groupFindings([]domain.Comment{c, otherPath, d, otherCause})
-	if len(got) != 3 || got[0].Severity != "high" || got[1] != otherPath || got[2] != otherCause {
+	if len(got) != 3 || got[0].Severity != "high" || !sameComment(got[1], otherPath) || !sameComment(got[2], otherCause) {
 		t.Fatalf("%+v", got)
 	}
 	for _, want := range []string{c.RootCause, c.Body, d.Body, "line 5", c.Verification, d.Verification, c.Baseline, d.Baseline} {

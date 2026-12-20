@@ -12,12 +12,12 @@ import (
 
 // Registry holds a small set of Prometheus-compatible counters.
 type Registry struct {
-	mu            sync.RWMutex
-	queueDepth    int64
-	activeReviews int64
-	reviewsTotal  uint64
-	reviewErrors  uint64
-	droppedJobs   uint64
+	mu               sync.RWMutex
+	queueDepth       int64
+	activeReviews    int64
+	reviewsTotal     uint64
+	reviewErrors     uint64
+	droppedJobs      uint64
 	durationSum      float64
 	durationCount    uint64
 	ackDurationSum   float64
@@ -358,7 +358,7 @@ func (r *Registry) IncLocationRecovery(result string) {
 // IncPublicationAttempt records CreateReview publication attempts by mode.
 func (r *Registry) IncPublicationAttempt(mode string) {
 	switch mode {
-	case "inline", "summary_fallback", "reconcile":
+	case "inline", "summary_fallback", "reconcile", "prewrite_reconcile":
 	default:
 		mode = "other"
 	}
@@ -380,10 +380,25 @@ func (r *Registry) IncSummaryFinding() {
 	r.incLabeled("elyoraa_review_summary_findings_total")
 }
 
+// IncReviewRecovery records bounded targeted recovery passes by objective and result.
+func (r *Registry) IncReviewRecovery(kind, result string) {
+	switch kind {
+	case "structured_output", "checkpoint", "evidence", "coverage", "semantic", "location", "provider":
+	default:
+		kind = "other"
+	}
+	switch result {
+	case "success", "progress", "failed", "skipped":
+	default:
+		result = "failed"
+	}
+	r.incLabeled("elyoraa_review_recovery_total", "kind", kind, "result", result)
+}
+
 // IncReviewPartial counts partial/incomplete reviews by bounded category.
 func (r *Registry) IncReviewPartial(category string) {
 	switch category {
-	case "budget", "provider", "evidence", "location", "publication", "cancelled", "superseded":
+	case "budget", "provider", "structured_output", "evidence", "coverage", "checkpoint", "semantic", "location", "publication", "cancelled", "superseded":
 	default:
 		category = "other"
 	}

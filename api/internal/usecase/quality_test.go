@@ -82,7 +82,7 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	mergeRecheck(prev, review, rec)
-	if len(review.Comments) != 2 || review.Comments[0] != fresh || review.Comments[1].Body != "unrelated old defect on same line" {
+	if len(review.Comments) != 2 || !sameComment(review.Comments[0], fresh) || review.Comments[1].Body != "unrelated old defect on same line" {
 		t.Fatalf("bad merge %+v", review.Comments)
 	}
 	if len(review.PriorFindings) != 4 {
@@ -96,23 +96,22 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 }
 
 func TestRecheckVerdict(t *testing.T) {
-	pr := &github.PRInfo{Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}}}
 	blocker := domain.Comment{RootCause: "stale update", Baseline: "Previously serialized.", Path: "a.go", Line: 1, Severity: "high", Body: "Lost update", Verification: "Retry the same update twice and check the balance."}
 	out := &domain.Output{Summary: "Clean", HighSeveritySweep: "Checked writes", PriorFindings: []domain.PriorFindingStatus{{Status: "still_present"}}}
-	if finishRecheck(pr, out, 0) == "" {
+	if finishRecheck(out, 0) == "" {
 		t.Fatal("approved an unresolved blocker")
 	}
 	out.Comments = []domain.Comment{blocker}
-	if reason := finishRecheck(pr, out, 0); reason != "" || strings.Contains(out.Summary, "Clean") {
+	if reason := finishRecheck(out, 0); reason != "" || strings.Contains(out.Summary, "Clean") {
 		t.Fatalf("contradictory summary %q, reason %q", out.Summary, reason)
 	}
 	out.Comments = append(out.Comments, domain.Comment{Path: "unknown"})
-	if reason := finishRecheck(pr, out, 1); reason != "" || len(out.Comments) != 1 || out.Comments[0] != blocker {
+	if reason := finishRecheck(out, 1); reason == "" || len(out.Comments) != 2 || !sameComment(out.Comments[0], blocker) {
 		t.Fatalf("lost fresh finding: %+v, %s", out, reason)
 	}
 
 	out.Comments = []domain.Comment{{Path: "unknown"}, blocker}
-	if reason := finishRecheck(pr, out, 0); reason != "" || len(out.Comments) != 1 || out.Comments[0] != blocker || !strings.Contains(out.Summary, "could not be validated") {
+	if reason := finishRecheck(out, 0); reason == "" || len(out.Comments) != 2 || !sameComment(out.Comments[1], blocker) {
 		t.Fatalf("lost valid recheck: %+v %s", out, reason)
 	}
 }

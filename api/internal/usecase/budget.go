@@ -85,8 +85,10 @@ func effectiveBudgetMinutes(configuredBudgetMin int, jobTimeout time.Duration) i
 }
 
 // classifyTimeoutCategory maps a Crush failure reason onto the closed taxonomy.
-// Cancellations, supersessions, shutdowns, and provider errors MUST NOT teach
-// the throughput calibrator that the model is slow.
+// Cancellations, supersessions, shutdowns, and provider/network errors MUST NOT
+// teach the throughput calibrator that the model is slow. Provider timeouts are
+// infrastructure failures even though their text contains the word "timeout";
+// only the enclosing attempt/job deadline represents review-time pressure.
 func classifyTimeoutCategory(reason string, parentCtxErr error) string {
 	switch {
 	case parentCtxErr == context.Canceled:
@@ -99,13 +101,13 @@ func classifyTimeoutCategory(reason string, parentCtxErr error) string {
 		return timeoutMalformedOutput
 	case reason == "canceled":
 		return timeoutCancelled
+	case strings.HasPrefix(reason, "deterministic: "), strings.HasPrefix(reason, "transient: "), reason == "authentication status", reason == "preflight", reason == "binary not found", reason == "unrecognized error output":
+		return timeoutProviderError
 	case strings.Contains(reason, "timeout"), strings.Contains(reason, "deadline"):
 		if strings.Contains(reason, "tool") {
 			return timeoutTool
 		}
 		return timeoutModel
-	case strings.HasPrefix(reason, "deterministic: "), strings.HasPrefix(reason, "transient: "), reason == "authentication status", reason == "preflight", reason == "binary not found", reason == "unrecognized error output":
-		return timeoutProviderError
 	case reason == "":
 		return timeoutNone
 	default:
