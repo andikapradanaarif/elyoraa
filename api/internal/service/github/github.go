@@ -40,6 +40,7 @@ type PRInfo struct {
 	IsDraft     bool
 	Merged      bool
 	Closed      bool
+	Labels      []string
 	Files       []*FileInfo
 	PatchText   string
 	PatchTooBig bool
@@ -186,6 +187,10 @@ func (c *Client) GetPRMetadata(ctx context.Context, installationID int64, owner,
 		Closed:       pr.GetState() == "closed",
 	}
 
+	for _, label := range pr.Labels {
+		info.Labels = append(info.Labels, label.GetName())
+	}
+
 	return info, nil
 }
 
@@ -237,6 +242,11 @@ func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo st
 			Additions:    f.GetAdditions(),
 			Deletions:    f.GetDeletions(),
 		}
+		// A nonempty API patch can still omit changed lines. Route it to
+		// the pinned local Git diff instead of treating it as delivered.
+		if f.Additions != nil && f.Deletions != nil && !completeChangedLines(fi) {
+			fi.Patch = ""
+		}
 		info.Files = append(info.Files, fi)
 
 		if fi.Patch == "" {
@@ -257,6 +267,30 @@ func (c *Client) GetPR(ctx context.Context, installationID int64, owner, repo st
 	}
 
 	return info, nil
+}
+
+func completeChangedLines(file *FileInfo) bool {
+	if file.Additions+file.Deletions == 0 || file.Patch == "" {
+		return true
+	}
+	adds, removes := 0, 0
+	hunk := false
+	for line := range strings.SplitSeq(file.Patch, "\n") {
+		if strings.HasPrefix(line, "@@ ") {
+			hunk = true
+			continue
+		}
+		if !hunk || line == "" {
+			continue
+		}
+		switch line[0] {
+		case '+':
+			adds++
+		case '-':
+			removes++
+		}
+	}
+	return hunk && adds == file.Additions && removes == file.Deletions
 }
 
 // PostReview posts a summary review with inline positional comments.

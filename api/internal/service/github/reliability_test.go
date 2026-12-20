@@ -159,7 +159,7 @@ func TestClassifyPublicationErrorAndFindMarkedReview(t *testing.T) {
 		case "/app/installations/1/access_tokens":
 			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
 		case "/repos/o/r/pulls/9/reviews":
-			_, _ = fmt.Fprint(w, `[{"id":77,"commit_id":"abc","user":{"login":"elyoraa[bot]"},"body":"summary\n<!-- elyoraa-pub:deadbeef -->"}]`)
+			_, _ = fmt.Fprint(w, `[{"id":77,"state":"COMMENTED","commit_id":"abc","user":{"login":"elyoraa[bot]"},"body":"summary\n<!-- elyoraa-pub:deadbeef -->"}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -181,4 +181,15 @@ func newEnterpriseTestClient(t *testing.T, baseURL string) *Client {
 		t.Fatal(err)
 	}
 	return c
+}
+
+func TestTruncatedNonemptyPatchRequiresPinnedGit(t *testing.T) {
+	file := &FileInfo{Patch: "@@ -1 +1,2 @@\n-old\n+first", Additions: 2, Deletions: 1}
+	if completeChangedLines(file) {
+		t.Fatal("truncated nonempty patch was counted as complete")
+	}
+	file.Patch += "\n+second"
+	if !completeChangedLines(file) {
+		t.Fatal("complete patch failed verification")
+	}
 }

@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 
 	go_github "github.com/google/go-github/v88/github"
 )
+
+var errUnconfirmedReview = errors.New("GitHub response did not confirm a submitted review")
 
 // Publication error categories for CreateReview recovery decisions.
 const (
@@ -125,11 +128,13 @@ func ClassifyPublicationError(err error) string {
 	if err == nil {
 		return ""
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmedReview) {
 		return PubErrUncertain
 	}
 	var netErr net.Error
-	if errors.As(err, &netErr) {
+	var syntaxErr *json.SyntaxError
+	var decodeErr *json.UnmarshalTypeError
+	if errors.As(err, &netErr) || errors.As(err, &syntaxErr) || errors.As(err, &decodeErr) {
 		return PubErrUncertain
 	}
 	var rlErr *go_github.RateLimitError
@@ -216,6 +221,10 @@ func (c *Client) PostReviewWithSides(ctx context.Context, installationID int64, 
 	})
 	if err != nil {
 		return 0, err
+	}
+	expected := map[string]string{"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "COMMENT": "COMMENTED"}[state]
+	if posted.GetID() <= 0 || posted.GetState() != "" && posted.GetState() != expected {
+		return 0, errUnconfirmedReview
 	}
 	return posted.GetID(), nil
 }

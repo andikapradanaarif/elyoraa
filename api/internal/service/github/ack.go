@@ -170,38 +170,68 @@ func (c *Client) UpdateCheckWithSummary(ctx context.Context, j domain.Review, co
 
 // FindMarkedReview searches recent bot-authored reviews for an exact hidden
 // publication marker so uncertain network outcomes never post a duplicate.
+type MarkedReview struct {
+	ID      int64
+	Outcome string
+}
+
 func (c *Client) FindMarkedReview(ctx context.Context, installationID int64, owner, repo string, number int, botHandle, headSHA, marker string) (int64, bool, error) {
-	if botHandle == "" || marker == "" {
-		return 0, false, nil
+	found, err := c.FindMarkedPublication(ctx, installationID, owner, repo, number, botHandle, headSHA, marker)
+	return found.ID, found.ID != 0, err
+}
+
+func (c *Client) FindMarkedPublication(ctx context.Context, installationID int64, owner, repo string, number int, botHandle, headSHA, marker string) (MarkedReview, error) {
+	if botHandle == "" || headSHA == "" || marker == "" {
+		return MarkedReview{}, errors.New("missing publication lookup identity")
 	}
 	client := c.installationClient(ctx, installationID)
 	wantLogin := strings.ToLower(strings.TrimPrefix(botHandle, "@")) + "[bot]"
-	// Check last page(s) first since the review was just attempted.
-	firstPage, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &gh.ListOptions{Page: 1, PerPage: 100})
-	if err != nil {
-		return 0, false, fmt.Errorf("list reviews for reconcile: %w", err)
-	}
-	scan := func(rvs []*gh.PullRequestReview) (int64, bool) {
-		for _, rv := range rvs {
-			if strings.EqualFold(rv.GetUser().GetLogin(), wantLogin) &&
-				(headSHA == "" || rv.GetCommitID() == headSHA) &&
-				strings.Contains(rv.GetBody(), marker) {
-				return rv.GetID(), true
+	scan := func(reviews []*gh.PullRequestReview) (MarkedReview, error) {
+		for _, rv := range reviews {
+			if !strings.EqualFold(rv.GetUser().GetLogin(), wantLogin) || rv.GetCommitID() != headSHA ||
+				!strings.Contains("\n"+strings.TrimSpace(rv.GetBody())+"\n", "\n"+marker+"\n") {
+				continue
 			}
+			var outcome string
+			switch rv.GetState() {
+			case "APPROVED":
+				outcome = "approved"
+			case "CHANGES_REQUESTED":
+				outcome = "changes_requested"
+			case "COMMENTED":
+				outcome = "commented"
+			case "DISMISSED":
+				outcome = "review_dismissed"
+			default:
+				return MarkedReview{}, errors.New("marked review exists without a submitted verdict")
+			}
+			return MarkedReview{ID: rv.GetID(), Outcome: outcome}, nil
 		}
-		return 0, false
+		return MarkedReview{}, nil
 	}
-	if id, ok := scan(firstPage); ok {
-		return id, true, nil
+	first, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &gh.ListOptions{Page: 1, PerPage: 100})
+	if err != nil {
+		return MarkedReview{}, fmt.Errorf("list reviews for reconcile: %w", err)
 	}
-	for page := resp.LastPage; page > 1 && page >= resp.LastPage-2; page-- {
-		rvs, _, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &gh.ListOptions{Page: page, PerPage: 100})
+	if found, err := scan(first); found.ID != 0 || err != nil {
+		return found, err
+	}
+	if resp.LastPage <= 1 && resp.NextPage > 1 {
+		return MarkedReview{}, errors.New("publication history pagination could not be verified")
+	}
+	// Search the newest pages first where possible. Fail closed if the bounded
+	// scan cannot exclude a previously submitted review.
+	for page := resp.LastPage; page > 1; page-- {
+		if resp.LastPage-page >= 19 {
+			return MarkedReview{}, errors.New("publication history exceeds reconciliation limit")
+		}
+		reviews, _, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &gh.ListOptions{Page: page, PerPage: 100})
 		if err != nil {
-			return 0, false, fmt.Errorf("list reviews page %d for reconcile: %w", page, err)
+			return MarkedReview{}, fmt.Errorf("list reviews page %d for reconcile: %w", page, err)
 		}
-		if id, ok := scan(rvs); ok {
-			return id, true, nil
+		if found, err := scan(reviews); found.ID != 0 || err != nil {
+			return found, err
 		}
 	}
-	return 0, false, nil
+	return MarkedReview{}, nil
 }
