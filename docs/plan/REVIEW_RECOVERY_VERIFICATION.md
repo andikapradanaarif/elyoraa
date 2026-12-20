@@ -154,3 +154,25 @@ GitHub write was used for verification.
 | 21. Final audit | See Final path audit and Additional findings fixed during review for the reachable formal/partial/failure/cancellation paths, destructive mutations, and GitHub race boundaries. |
 | 22–23. Verification and docs | See Commands and coverage. Recovery architecture, research, evaluation, audit, V2 architecture, README files, AGENTS.md and env examples describe the implemented behavior. |
 | 24–26. Configuration, acceptance and report | Existing defaults and config schema are retained. The deterministic safeguards also run at zero recovery attempts. The rollout recommendation, verification report, and production limits are included here. |
+
+## Substantive audit follow-up
+
+Four new worker fixtures were added before changing behavior. The original
+worker approved a missing security pass and a missing high-severity sweep
+without repository reads. It also remained partial after reading an explicitly
+outstanding file and attributed unclassified uncertainty to budget exhaustion.
+
+| Follow-up probe | Required result |
+|---|---|
+| Missing risk pass with no diff delivery or incomplete inspection scope | Partial thread result, with no formal verdict |
+| Missing risk pass with complete current-session delivery | Eligible for complete publication |
+| Missing high-severity sweep without diff delivery | Partial thread result |
+| Missing high-severity sweep after complete current-session delivery | Eligible for complete publication |
+| Named file debt, including a contradictory earlier completion claim | Discharges only after assigned current-session delivery and a completion claim |
+| Named pass and opaque uncertainty | A named pass can clear with required delivery. An unrelated file or pass cannot clear opaque uncertainty. |
+| Recovery failure explanation | Reports the actual budget, timing, scope, revision, evidence, or progress condition |
+
+A current-session receipt establishes delivery, while the model attests to
+inspection and the conclusions it reached. PR-wide risk passes and the sweep
+require delivery of the whole reviewable text scope. Recovery retains the
+existing local scope cap, so an audit outside that bound stays partial.

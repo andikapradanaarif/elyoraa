@@ -263,6 +263,30 @@ sessions and changed content. A receipt establishes evidence delivery.
 File inspection and risk-pass completion remain model attestations bounded
 by that evidence.
 
+### Substantive audit and named outstanding work
+
+The server distinguishes representation, finding adjudication and inspection.
+Formatting preserves the original audit. Semantic repair may fill in a missing
+summary but cannot supply the high-severity sweep. Missing risk passes and a
+missing sweep use independent evidence continuation. The coordinator requires
+complete delivery of the reviewable text diffs in that invocation before
+accepting a claimed pass or sweep. Earlier model sessions' receipts cannot
+satisfy this requirement. For a PR-wide audit, the scope is the full reviewable
+text manifest within the local recovery cap. Broad or unavailable scope leaves
+the audit incomplete without initiating another full review. Delivery is a
+prerequisite for the model's inspection attestation.
+
+Structurally recognized `remaining_files`, `missing_files`, `missing_passes`
+and `remaining_passes` are named obligations, even when the same response also
+lists them as completed. Go clears a named item only when an assigned
+continuation claims it with the required new receipts. Unclassified work such
+as unresolved findings, deployment uncertainty, and incomplete response
+fragments stays outstanding. Another file or pass cannot discharge it.
+
+Terminal messages distinguish disabled recovery, budget exhaustion, limited
+time, unclassified uncertainty, stale or unverified revision, excessive scope,
+missing receipts and lack of measurable progress.
+
 ### Final publication gate
 
 All complete formal verdicts are built from a defensively copied review
