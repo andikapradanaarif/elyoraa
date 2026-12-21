@@ -3,8 +3,8 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -235,7 +235,10 @@ func normalizeCodeLine(s string) string {
 // worktree (no symlinks, rooted via os.OpenRoot). Returns (totalLines, verified).
 // If the file cannot be read, returns (0, false).
 func verifyWorktreeLine(worktree, relPath string, line int, codeAnchor string) (int, bool) {
-	if worktree == "" || crushSensitivePath(relPath) || line <= 0 {
+	if worktree == "" || line <= 0 {
+		return 0, false
+	}
+	if _, err := validatedRepoFilePath(relPath); err != nil {
 		return 0, false
 	}
 	root, err := os.OpenRoot(worktree)
@@ -243,11 +246,12 @@ func verifyWorktreeLine(worktree, relPath string, line int, codeAnchor string) (
 		return 0, false
 	}
 	defer func() { _ = root.Close() }()
-	info, err := root.Lstat(filepath.FromSlash(relPath))
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 2<<20 {
+	f, info, err := openRepoFile(root, relPath)
+	if err != nil || info.Size() > 2<<20 {
 		return 0, false
 	}
-	data, err := root.ReadFile(filepath.FromSlash(relPath))
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return 0, false
 	}

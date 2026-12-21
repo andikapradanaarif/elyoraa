@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -33,6 +34,32 @@ func TestCrushSettingsDirectories(t *testing.T) {
 	}
 	if got := crushDataDir(); got != filepath.Join(home, "custom-data") {
 		t.Fatalf("Crush data override: %s", got)
+	}
+}
+
+func TestLoadPortDotenvPrecedence(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "test.env")
+	if err := os.WriteFile(envFile, []byte("PORT=8083\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ENV_FILE", envFile)
+	oldPort, hadPort := os.LookupEnv("PORT")
+	t.Cleanup(func() {
+		if hadPort {
+			_ = os.Setenv("PORT", oldPort)
+		} else {
+			_ = os.Unsetenv("PORT")
+		}
+	})
+	if err := os.Unsetenv("PORT"); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadPort(); got != "8083" {
+		t.Fatalf("dotenv port = %q, want 8083", got)
+	}
+	t.Setenv("PORT", "8082")
+	if got := LoadPort(); got != "8082" {
+		t.Fatalf("environment port = %q, want 8082", got)
 	}
 }
 

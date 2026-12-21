@@ -98,38 +98,41 @@ else
   cat "$FRESH_RESPONSE"
 fi
 `
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+	fixturePath := func(key string) string { return filepath.Join(dir, key) }
+	var exports strings.Builder
+	for _, key := range []string{
+		"PROMPT_CAPTURE", "RECHECK_COUNT", "RECHECK_RESPONSE", "RECOVERY_COUNT",
+		"RECOVERY_HOOK_ONE", "RECOVERY_HOOK_TWO", "RECOVERY_ONE", "RECOVERY_TWO",
+		"FRESH_HOOK", "FRESH_RESPONSE", "FIXTURE_STALE",
+	} {
+		fmt.Fprintf(&exports, "export %s=%s\n", key, shellQuote(fixturePath(key)))
+	}
+	script = strings.Replace(script, "set -eu\n", "set -eu\n"+exports.String(), 1)
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	writeResponse := func(name, body string) string {
 		t.Helper()
-		path := filepath.Join(dir, name)
+		path := fixturePath(name)
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
 		return path
 	}
-	freshResponse := writeResponse("fresh.out", "```json\n"+`{"partial":true,"summary":"initial partial assessment","high_severity_sweep":"checked high impact behavior","passes_completed":["correctness"],"files_reviewed":["a.go"],"comments":[],"follow_ups":[],"prior_findings_status":[]}`+"\n```\n")
-	recoveryOne := writeResponse("recovery1.out", "```json\n"+`{"partial":true,"summary":"continuation made partial progress","high_severity_sweep":"checked high impact behavior","passes_completed":["correctness","error_handling"],"files_reviewed":["a.go"],"comments":[],"follow_ups":[],"prior_findings_status":[]}`+"\n```\n")
-	recoveryTwo := writeResponse("recovery2.out", "```json\n"+`{"partial":false,"summary":"complete assessment","high_severity_sweep":"checked high impact behavior","passes_completed":["correctness","error_handling","security","concurrency","compatibility","maintainability"],"files_reviewed":["a.go","b.go"],"comments":[],"follow_ups":[],"prior_findings_status":[]}`+"\n```\n")
-	promptCapture := filepath.Join(dir, "prompt")
-	recoveryCount := filepath.Join(dir, "recovery-count")
-	t.Setenv("PROMPT_CAPTURE", promptCapture)
-	t.Setenv("RECOVERY_COUNT", recoveryCount)
-	recheckCount := filepath.Join(dir, "recheck-count")
-	t.Setenv("RECHECK_COUNT", recheckCount)
-	t.Setenv("RECHECK_RESPONSE", writeResponse("recheck.out", "```json\n"+`{
+	freshResponse := writeResponse("FRESH_RESPONSE", "```json\n"+`{"partial":true,"summary":"initial partial assessment","high_severity_sweep":"checked high impact behavior","passes_completed":["correctness"],"files_reviewed":["a.go"],"comments":[],"follow_ups":[],"prior_findings_status":[]}`+"\n```\n")
+	writeResponse("RECOVERY_ONE", "```json\n"+`{"partial":true,"summary":"continuation made partial progress","high_severity_sweep":"checked high impact behavior","passes_completed":["correctness","error_handling"],"files_reviewed":["a.go"],"comments":[],"follow_ups":[],"prior_findings_status":[]}`+"\n```\n")
+	recoveryTwo := writeResponse("RECOVERY_TWO", "```json\n"+`{"partial":false,"summary":"complete assessment","high_severity_sweep":"checked high impact behavior","passes_completed":["correctness","error_handling","security","concurrency","compatibility","maintainability"],"files_reviewed":["a.go","b.go"],"comments":[],"follow_ups":[],"prior_findings_status":[]}`+"\n```\n")
+	recoveryCount := fixturePath("RECOVERY_COUNT")
+	recheckCount := fixturePath("RECHECK_COUNT")
+	writeResponse("RECHECK_RESPONSE", "```json\n"+`{
 		"prior_findings_status":[{"path":"b.go","line":3,"status":"still_present","evidence":"The default branch policy permits previously deployed revisions."}],
 		"additional_comments":[{"prior_index":0,"path":"b.go","line":3,"severity":"medium","body":"Prior deployed data requires a forward migration","root_cause":"Removed migration is needed on an existing deployment","baseline":"Base includes the original migration","verification":"Replay an existing deployment before applying the current migration"}]
-	}`+"\n```"))
-	t.Setenv("RECOVERY_ONE", recoveryOne)
-	t.Setenv("RECOVERY_TWO", recoveryTwo)
-	t.Setenv("FRESH_RESPONSE", freshResponse)
+	}`+"\n```")
+	writeResponse("FRESH_HOOK", "")
 	inspectAll := mcpFixtureCall("git", fmt.Sprintf(`{"args":["diff",%q,"--","a.go"]}`, base+"..."+head)) +
 		mcpFixtureCall("git", fmt.Sprintf(`{"args":["diff",%q,"--","b.go"]}`, base+"..."+head))
-	coverageHook := writeResponse("coverage-hook", inspectAll)
-	t.Setenv("RECOVERY_HOOK_ONE", coverageHook)
-	t.Setenv("RECOVERY_HOOK_TWO", coverageHook)
+	writeResponse("RECOVERY_HOOK_ONE", inspectAll)
+	writeResponse("RECOVERY_HOOK_TWO", inspectAll)
 
 	patchA := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -3,1 +3,1 @@\n-func a() int { return 1 }\n+func a() int { return 2 }\n"
 	patchB := strings.ReplaceAll(patchA, "a.go", "b.go")
@@ -143,8 +146,7 @@ fi
 	var mu sync.Mutex
 	var postCount int
 	var partial, mode string
-	staleFile := filepath.Join(dir, "stale")
-	t.Setenv("FIXTURE_STALE", staleFile)
+	staleFile := fixturePath("FIXTURE_STALE")
 	var reviewBody struct {
 		Event    string `json:"event"`
 		Body     string `json:"body"`
@@ -382,7 +384,7 @@ fi
 				"FRESH_RESPONSE": tc.fresh, "RECOVERY_ONE": tc.one, "RECOVERY_TWO": tc.two,
 				"FRESH_HOOK": tc.freshHook, "RECOVERY_HOOK_ONE": tc.hookOne, "RECOVERY_HOOK_TWO": tc.hookTwo,
 			} {
-				t.Setenv(key, writeResponse(key, value))
+				writeResponse(key, value)
 			}
 			job := j
 			job.DeliveryID = tc.name

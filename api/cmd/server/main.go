@@ -27,6 +27,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck())
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config: %v\n", err)
@@ -72,6 +76,10 @@ func main() {
 	}
 
 	c := cache.New(cfg.WorkspaceBase, cfg.GitAskpassPath, tokenDir, cfg.GitBaseURL)
+	if err := c.SweepStaleTokens(); err != nil {
+		fmt.Fprintf(os.Stderr, "token sweep: %v\n", err)
+		os.Exit(1)
+	}
 	if err := c.ConfigureRegistry(cfg.RegisteredRepos); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

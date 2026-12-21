@@ -135,16 +135,52 @@ func TestCachedTokensPerInstallation(t *testing.T) {
 }
 
 func TestCrushChildAndRetryBoundary(t *testing.T) {
-	for _, key := range []string{"GITHUB_WEBHOOK_SECRET", "ADMIN_TOKEN", "GITHUB_APP_PRIVATE_KEY", "DATABASE_URL", "MEM0_API_KEY"} {
+	for _, key := range []string{
+		"GITHUB_WEBHOOK_SECRET", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN",
+		"ADMIN_TOKEN", "MASTER_ADMIN_EMAIL", "DATABASE_URL", "TEST_DATABASE_URL", "POSTGRES_PASSWORD",
+		"MEM0_API_KEY", "ELYORAA_TOKEN_DIR", "QUEUE_FILE_PATH", "ENV_FILE", "GIT_ASKPASS", "GIT_ASKPASS_PATH",
+		"LD_PRELOAD", "UNRELATED_SECRET",
+	} {
 		t.Setenv(key, "server-value")
 	}
-	t.Setenv("OPENAI_API_KEY", "provider-value")
+	for key, value := range map[string]string{
+		"OPENAI_API_KEY": "provider-value", "ANTHROPIC_API_KEY": "anthropic-value", "GOOGLE_API_KEY": "google-value",
+		"AWS_REGION": "us-east-1", "HTTP_PROXY": "http://proxy.example", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TERM": "xterm",
+	} {
+		t.Setenv(key, value)
+	}
 	r := ReviewUsecase{cfg: &config.Config{CrushBin: "env"}}
-	for _, memory := range []bool{false, true} {
-		out, err := r.execCrush(t.Context(), t.TempDir(), nil, "", 1, memory, 0)
-		if err != nil || strings.Contains(out, "MEM0_API_KEY=server-value") != memory || strings.Contains(strings.ReplaceAll(out, "MEM0_API_KEY=server-value", ""), "server-value") || !strings.Contains(out, "OPENAI_API_KEY=provider-value") {
-			t.Fatal("incorrect child environment")
+	out, err := r.execCrush(t.Context(), t.TempDir(), nil, "", 1, 0)
+	if err != nil {
+		t.Fatalf("env probe: %v", err)
+	}
+	childEnv := map[string]string{}
+	for line := range strings.Lines(out) {
+		key, value, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		if ok {
+			childEnv[key] = value
 		}
+	}
+	for _, key := range []string{
+		"GITHUB_WEBHOOK_SECRET", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN",
+		"ADMIN_TOKEN", "MASTER_ADMIN_EMAIL", "DATABASE_URL", "TEST_DATABASE_URL", "POSTGRES_PASSWORD",
+		"MEM0_API_KEY", "ELYORAA_TOKEN_DIR", "QUEUE_FILE_PATH", "ENV_FILE", "GIT_ASKPASS", "GIT_ASKPASS_PATH",
+		"LD_PRELOAD", "UNRELATED_SECRET",
+	} {
+		if _, ok := childEnv[key]; ok {
+			t.Fatalf("child environment forwarded server secret %s", key)
+		}
+	}
+	for key, want := range map[string]string{
+		"OPENAI_API_KEY": "provider-value", "ANTHROPIC_API_KEY": "anthropic-value", "GOOGLE_API_KEY": "google-value",
+		"AWS_REGION": "us-east-1", "HTTP_PROXY": "http://proxy.example", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TERM": "xterm",
+	} {
+		if childEnv[key] != want {
+			t.Fatalf("child environment %s = %q, want %q", key, childEnv[key], want)
+		}
+	}
+	if childEnv["PATH"] == "" {
+		t.Fatal("child environment did not preserve PATH")
 	}
 	for _, text := range []string{"timeout line 401", "dial tcp :4030 connection refused", "no such file or directory: timeout"} {
 		if ok, _ := classifyCrushError(errors.New("run"), t.Context(), text); !ok {

@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,6 +57,53 @@ func TestCrushRepositoryBoundary(t *testing.T) {
 		if out, err := repo.git(context.Background(), args); err == nil {
 			t.Fatalf("unsafe git %v succeeded: %s", args, out)
 		}
+	}
+}
+
+func TestIsolatedChildProcessGroupCancellation(t *testing.T) {
+	r := &ReviewUsecase{cfg: &config.Config{CrushBin: "sh"}}
+	configured := r.crushCommand(context.Background(), t.TempDir(), nil, 1)
+	if configured.SysProcAttr == nil || !configured.SysProcAttr.Setpgid || configured.Cancel == nil {
+		t.Fatal("crushCommand does not isolate the child process group")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, "sh", "-c", `sleep 30 & echo $! > "$CHILD_PID_FILE"; wait`)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "CHILD_PID_FILE=" + pidFile}
+	isolateChildProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var childPID int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			childPID, err = strconv.Atoi(strings.TrimSpace(string(b)))
+			if err == nil && childPID > 1 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if childPID <= 1 {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatal("child did not report its grandchild pid")
+	}
+	cancel()
+	_ = cmd.Wait()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(childPID, 0)
+		if err == syscall.ESRCH {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild survived process-group cancellation (kill probe: %v)", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -116,24 +165,26 @@ set -eu
 if [ "$1" = --version ]; then echo crush-test; exit 0; fi
 [ "$1" = run ] && [ "$2" = --quiet ]
 [ "$3" = --model ] && [ "$4" = provider/model ]
-[ "$PWD" != "$REPO_DIR" ]
-[ "$CRUSH_GLOBAL_CONFIG" = "$EXPECTED_CONFIG" ]
-[ "$CRUSH_GLOBAL_DATA" = "$EXPECTED_DATA" ]
+[ "$PWD" != __REPO_DIR__ ]
+[ "$CRUSH_GLOBAL_CONFIG" = __EXPECTED_CONFIG__ ]
+[ "$CRUSH_GLOBAL_DATA" = __EXPECTED_DATA__ ]
 [ "$CRUSH_CLIENT_SERVER" = false ]
 [ -f "$PWD/crush.json" ]
 grep -q 'test prompt' || exit 1
-if [ ! -f "$ATTEMPT_MARKER" ]; then touch "$ATTEMPT_MARKER"; echo '503 overloaded' >&2; exit 1; fi
+if [ ! -f __ATTEMPT_MARKER__ ]; then touch __ATTEMPT_MARKER__; echo '503 overloaded' >&2; exit 1; fi
 echo 'decoy stderr' >&2
 printf 'agent output'
 `
+	worktree := t.TempDir()
+	script = strings.NewReplacer(
+		"__REPO_DIR__", shellQuote(worktree),
+		"__EXPECTED_CONFIG__", shellQuote(dir),
+		"__EXPECTED_DATA__", shellQuote(dir),
+		"__ATTEMPT_MARKER__", shellQuote(filepath.Join(dir, "attempted")),
+	).Replace(script)
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	worktree := t.TempDir()
-	t.Setenv("REPO_DIR", worktree)
-	t.Setenv("EXPECTED_CONFIG", dir)
-	t.Setenv("EXPECTED_DATA", dir)
-	t.Setenv("ATTEMPT_MARKER", filepath.Join(dir, "attempted"))
 	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin, CrushConfigDir: dir, CrushDataDir: dir, CrushModel: "provider/model", CrushMaxRetries: 1, CrushPreflightCheck: true, CrushRetryBackoffs: []time.Duration{time.Millisecond}, ReviewTimeout: 10 * time.Second}}
 	out, attempts, _, err := r.runCrush(context.Background(), &domain.Review{}, worktree, "test prompt", nil)
 	if err != nil || out != "agent output" || attempts != 2 {
@@ -153,7 +204,7 @@ func TestCrushPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repo.Close()
-	if err := writeCrushConfig(dir, repo, true); err != nil {
+	if err := writeCrushConfig(dir, repo); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "crush.json"))
@@ -176,7 +227,7 @@ func TestCrushPolicy(t *testing.T) {
 			t.Fatalf("native tool %s enabled", name)
 		}
 	}
-	for _, tool := range []string{"bash", "new_future_tool", "mcp__github__push", "mcp__elyoraa__read_file", "mcp__elyoraa__git"} {
+	for _, tool := range []string{"bash", "new_future_tool", "mcp__github__push", "mcp__mem0__search", "mcp__mem0__add", "mcp__elyoraa__read_file", "mcp__elyoraa__git"} {
 		cmd := exec.Command("sh", "-c", policy.Hooks["PreToolUse"][0].Command)
 		cmd.Env = append(os.Environ(), "CRUSH_TOOL_NAME="+tool)
 		err := cmd.Run()
@@ -253,11 +304,19 @@ func TestGitAskpass_HostLock(t *testing.T) {
 		{"password no userinfo", "Password for 'https://github.com/o/r.git':", "tok-value", false},
 		{"password with userinfo", "Password for 'https://x-access-token@github.com/o/r.git':", "tok-value", false},
 		{"port", "Password for 'https://github.com:8443/o/r.git':", "tok-value", false},
+		{"http downgrade", "Password for 'http://github.com/o/r.git':", "", true},
+		{"uppercase scheme", "Password for 'HTTPS://github.com/o/r.git':", "", true},
 		{"other host", "Password for 'https://evil.example/o/r.git':", "", true},
 		{"allowed host in path", "Password for 'https://evil.example/x?://github.com/':", "", true},
 		{"allowed host in path 2", "Password for 'https://evil.example/@github.com/x':", "", true},
+		{"query userinfo smuggle", "Password for 'https://evil.example?@github.com':", "", true},
+		{"fragment userinfo smuggle", "Password for 'https://evil.example#@github.com':", "", true},
+		{"backslash userinfo smuggle", `Password for 'https://evil.example\?@github.com':`, "", true},
+		{"allowed host after slash", "Password for 'https://evil.example/github.com':", "", true},
+		{"allowed host in userinfo", "Password for 'https://github.com@evil.example/repo':", "", true},
 		{"host suffix", "Password for 'https://github.com.evil.example/x':", "", true},
 		{"userinfo smuggle", "Password for 'https://x-access-token@github.com@evil.example/x':", "", true},
+		{"missing scheme", "Password for 'github.com/o/r.git':", "", true},
 		{"no url", "Password:", "", true},
 	}
 	for _, tc := range cases {
@@ -289,5 +348,41 @@ func TestGitAskpass_HostLock(t *testing.T) {
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "ELYORAA_GIT_TOKEN_FILE=" + tokenFile}
 	if out, err := cmd.Output(); err == nil {
 		t.Fatalf("askpass answered without ELYORAA_GIT_HOST: %q", out)
+	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func TestCrushDiagnosticsRedactSecrets(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "crush")
+	secret := "sk-abcdefghijklmnopqrstuvwxyz123456"
+	script := "#!/bin/sh\necho 'failure token " + secret + "' >&2\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin}}
+	_, err := r.execCrush(t.Context(), dir, nil, "", 1, 0)
+	processErr, ok := err.(*crushProcessError)
+	if !ok {
+		t.Fatalf("expected process diagnostics error, got %T %v", err, err)
+	}
+	if strings.Contains(processErr.diagnostics, secret) || !strings.Contains(processErr.diagnostics, "[redacted]") {
+		t.Fatalf("diagnostics were not redacted: %q", processErr.diagnostics)
+	}
+}
+
+func TestRedactedTailDoesNotLeakBoundarySplitSecret(t *testing.T) {
+	secret := "sk-abcdefghijklmnopqrstuvwxyz123456"
+	maxBytes := len(secret) - 15
+	raw := strings.Repeat("x", 30) + "\n" + secret
+	tail := redactedTailString(raw, maxBytes)
+	if strings.Contains(tail, secret[len(secret)-10:]) {
+		t.Fatalf("tail leaked a boundary-split secret suffix: %q", tail)
+	}
+	if !strings.Contains(tail, "[redacted]") {
+		t.Fatalf("tail lost the redaction marker: %q", tail)
 	}
 }

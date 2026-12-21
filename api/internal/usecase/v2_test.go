@@ -53,7 +53,7 @@ func TestDiscoveryIndependenceMetamorphic(t *testing.T) {
 			}
 		}
 		dir := t.TempDir()
-		if err := writeCrushConfig(dir, &crushRepo{url: "http://127.0.0.1:0/mcp", token: "FIXED", progress: p}, false); err != nil {
+		if err := writeCrushConfig(dir, &crushRepo{url: "http://127.0.0.1:0/mcp", token: "FIXED", progress: p}); err != nil {
 			t.Fatal(err)
 		}
 		cfgBytes, err := os.ReadFile(filepath.Join(dir, "crush.json"))

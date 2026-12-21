@@ -71,7 +71,7 @@ func TestReviewMemoryIsolation(t *testing.T) {
 	t.Setenv("MEM0_API_KEY", "unused")
 	for _, progress := range []*reviewProgress{nil, newReviewProgress(&github.PRInfo{})} {
 		dir := t.TempDir()
-		if err := writeCrushConfig(dir, &crushRepo{progress: progress}, false); err != nil {
+		if err := writeCrushConfig(dir, &crushRepo{progress: progress}); err != nil {
 			t.Fatal(err)
 		}
 		b, err := os.ReadFile(filepath.Join(dir, "crush.json"))

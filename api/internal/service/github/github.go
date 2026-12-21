@@ -491,7 +491,11 @@ func (c *Client) CreateIssue(ctx context.Context, installationID int64, owner, r
 		Body:  go_github.Ptr(redactSecrets(body)),
 	}
 	if len(labels) > 0 {
-		req.Labels = &labels
+		redactedLabels := make([]string, len(labels))
+		for i, label := range labels {
+			redactedLabels[i] = redactSecrets(label)
+		}
+		req.Labels = &redactedLabels
 	}
 	issue, _, err := client.Issues.Create(ctx, owner, repo, req)
 	if err != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -83,8 +82,7 @@ func (c *Cache) CloneBare(ctx context.Context, owner, repo, tokenFile string) er
 	}
 	defer os.RemoveAll(dir)
 	remote := strings.TrimSuffix(c.baseURL, "/") + "/" + owner + "/" + repo + ".git"
-	cmd := exec.CommandContext(ctx, "git", "clone", "--bare", "--", remote, dir)
-	cmd.Env = c.gitEnv(tokenFile)
+	cmd := c.gitCommand(ctx, tokenFile, "clone", "--bare", "--", remote, dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("clone %s/%s: %w (%s)", owner, repo, err, strings.TrimSpace(string(out)))
 	}

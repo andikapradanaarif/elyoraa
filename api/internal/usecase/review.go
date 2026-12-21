@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"text/template"
 	"time"
@@ -1488,7 +1489,7 @@ func (r *ReviewUsecase) ReconcileStuckJobs(ctx context.Context) {
 		if j.PendingCommentID != 0 {
 			editCtx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
 			err := r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID,
-				"Interrupted by a restart — re-mention me or retry this job via `POST /jobs/retry/"+j.JobKey+"`.")
+				"Interrupted by a restart — re-mention me to retry this job.")
 			cancel()
 			if err != nil {
 				slog.Warn("reconcile: pending comment edit failed",
@@ -1585,7 +1586,11 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	prompt = "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, mcp__elyoraa__git (read-only argv, without a shell), and mcp__elyoraa__sync. Paths are relative to the repository worktree. Use these tools to inspect code within the advertised scope. Shell execution, edits, and direct network access are unavailable.\n\n" + prompt
+	toolPrompt := "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, mcp__elyoraa__git (read-only argv, without a shell), and mcp__elyoraa__sync. Paths are relative to the repository worktree. Use these tools to inspect code within the advertised scope. Shell execution, edits, and direct network access are unavailable.\n\n"
+	if progress != nil {
+		toolPrompt = "Repository access is through the elyoraa MCP tools only: mcp__elyoraa__read_file, mcp__elyoraa__list_files, mcp__elyoraa__search, and mcp__elyoraa__git (read-only argv, without a shell). Paths are relative to the repository worktree. Use these tools to inspect code within the advertised scope. Shell execution, edits, and direct network access are unavailable.\n\n"
+	}
+	prompt = toolPrompt + prompt
 
 	maxRetries := r.cfg.CrushMaxRetries
 	if progress != nil {
@@ -1638,7 +1643,7 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 				return "", attempt - 1, 0, err
 			}
 
-			if err := writeCrushConfig(tmpDir, repo, !j.IsReview()); err != nil {
+			if err := writeCrushConfig(tmpDir, repo); err != nil {
 				repo.Close()
 				cancel()
 				return "", attempt - 1, 0, err
@@ -1664,13 +1669,13 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 				if execCtx.Err() == nil && progress.observation != nil {
 					progress.observation.RecoveryModelCalls++
 				}
-				out, runErr = r.execCrush(execCtx, tmpDir, args, input, attempt, false, recoveryPipeDrain)
+				out, runErr = r.execCrush(execCtx, tmpDir, args, input, attempt, recoveryPipeDrain)
 				if execCtx.Err() != nil {
 					runErr = execCtx.Err()
 				}
 				stopExec()
 			} else {
-				out, runErr = r.execCrush(execCtx, tmpDir, args, input, attempt, !j.IsReview() && progress == nil, 0)
+				out, runErr = r.execCrush(execCtx, tmpDir, args, input, attempt, 0)
 			}
 			if progress != nil {
 				progress.sealToolSession()
@@ -1714,7 +1719,7 @@ func (r *ReviewUsecase) runCrushWithProgress(ctx context.Context, j *domain.Revi
 		// the coordinator for salvage.
 		tail := ""
 		if progress == nil && !j.IsReview() {
-			tail = tailString(out, maxOutputLogBytes)
+			tail = redactedTailString(out, maxOutputLogBytes)
 		}
 		wait := r.backoff(attempt)
 		stopEarly := progress != nil && (progress.snapshot() != nil || (parentHasDeadline && time.Until(parentDeadline) <= wait+min(attemptTimeout/4, 30*time.Second)))
@@ -1888,13 +1893,19 @@ func crushFailureMark(operation string, err error) string {
 // crushPreflight checks the installed fork without loading untrusted config.
 // Provider/model authentication is validated by the run itself; `crush models`
 // also lists unconfigured providers and cannot establish credential validity.
+// redactedTailString redacts before truncating so a credential split by the
+// tail boundary cannot leak a nearly complete suffix.
+func redactedTailString(value string, maxBytes int) string {
+	return tailString(github.RedactIssueField(value), maxBytes)
+}
+
 func (r *ReviewUsecase) crushPreflight(ctx context.Context, dir string) error {
 	pfCtx, cancel := context.WithTimeout(ctx, crushPreflightTimeout)
 	defer cancel()
 	cmd := r.crushCommand(pfCtx, dir, []string{"--version"}, 0)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("crush --version: %w: %s", err, tailString(string(out), 2048))
+		return fmt.Errorf("crush --version: %w: %s", err, redactedTailString(string(out), 2048))
 	}
 	return nil
 }
@@ -1903,21 +1914,18 @@ const recoveryPipeDrain = 100 * time.Millisecond
 
 // execCrush sends the prompt on stdin and parses stdout alone: diagnostics on
 // stderr must never be mistaken for an agent's JSON review or action block.
-func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int, allowMemory bool, waitDelay time.Duration) (string, error) {
+func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int, waitDelay time.Duration) (string, error) {
 	cmd := r.crushCommand(ctx, dir, args, attempt)
 	if waitDelay > 0 {
 		cmd.WaitDelay = waitDelay
 	}
 	cmd.Env = append(cmd.Env, "CRUSH_EVAL_TELEMETRY="+filepath.Join(dir, fmt.Sprintf("usage-%d.json", attempt)))
-	if key := os.Getenv("MEM0_API_KEY"); allowMemory && key != "" {
-		cmd.Env = append(cmd.Env, "MEM0_API_KEY="+key)
-	}
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if err != nil && stderr.Len() > 0 {
-		err = &crushProcessError{error: err, diagnostics: tailString(stderr.String(), maxOutputLogBytes)}
+		err = &crushProcessError{error: err, diagnostics: redactedTailString(stderr.String(), maxOutputLogBytes)}
 	}
 	return stdout.String(), err
 }
@@ -1929,32 +1937,80 @@ type crushProcessError struct {
 
 func (e *crushProcessError) Unwrap() error { return e.error }
 
+var crushEnvExact = map[string]bool{
+	"PATH": true, "HOME": true, "LANG": true, "TZ": true, "TERM": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "no_proxy": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+}
+
+var crushEnvProviderPrefixes = []string{
+	"ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "OPENROUTER_", "VERTEX",
+	"AZURE_", "AWS_", "BEDROCK_", "XAI_", "GROQ_", "MISTRAL_", "DEEPSEEK_",
+	"COHERE_", "TOGETHER_",
+}
+
+func allowedCrushEnvKey(key string) bool {
+	if crushEnvExact[key] || strings.HasPrefix(key, "LC_") {
+		return true
+	}
+	for _, prefix := range crushEnvProviderPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func crushChildEnvironment(inherited, controlled []string) []string {
+	values := make(map[string]string, len(inherited)+len(controlled))
+	for _, entry := range inherited {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok && allowedCrushEnvKey(key) {
+			values[key] = value
+		}
+	}
+	for _, entry := range controlled {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			values[key] = value
+		}
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, key := range keys {
+		env = append(env, key+"="+values[key])
+	}
+	return env
+}
+
 func (r *ReviewUsecase) crushCommand(ctx context.Context, dir string, args []string, attempt int) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, r.cfg.CrushBin, args...)
+	isolateChildProcessGroup(cmd)
 	cmd.Dir = dir
 	cmd.WaitDelay = 30 * time.Second
-	// The model provider may need environment credentials. Repository tools run
-	// in Go and never expose this environment or the trusted Crush configuration.
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch key {
-		case "ADMIN_TOKEN", "DATABASE_URL", "TEST_DATABASE_URL", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "MEM0_API_KEY", "ELYORAA_TOKEN_DIR", "QUEUE_FILE_PATH", "ENV_FILE", "GIT_ASKPASS", "GIT_ASKPASS_PATH":
-			continue
-		}
-		cmd.Env = append(cmd.Env, entry)
-	}
-	cmd.Env = append(cmd.Env,
-		"CRUSH_GLOBAL_CONFIG="+r.cfg.CrushConfigDir,
-		"CRUSH_GLOBAL_DATA="+r.cfg.CrushDataDir,
-		"CRUSH_DATA_DIR="+filepath.Join(dir, fmt.Sprintf("attempt-%d", attempt)),
+	// The model provider may need environment credentials, but the child is not
+	// the server: forward only system basics and explicit provider namespaces.
+	// Server secrets (database, webhook, GitHub App, queue and admin settings)
+	// are never inherited. Repository tools run in Go and never expose this
+	// environment or the trusted Crush configuration.
+	controlled := []string{
+		"CRUSH_GLOBAL_CONFIG=" + r.cfg.CrushConfigDir,
+		"CRUSH_GLOBAL_DATA=" + r.cfg.CrushDataDir,
+		"CRUSH_DATA_DIR=" + filepath.Join(dir, fmt.Sprintf("attempt-%d", attempt)),
 		"CRUSH_CLIENT_SERVER=false",
 		"CRUSH_DISABLE_METRICS=1",
 		"CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1",
-		"CRUSH_SKILLS_DIR="+filepath.Join(dir, "skills"),
-		"XDG_CACHE_HOME="+dir,
-		"TMPDIR="+dir,
+		"CRUSH_SKILLS_DIR=" + filepath.Join(dir, "skills"),
+		"XDG_CACHE_HOME=" + dir,
+		"TMPDIR=" + dir,
 		"GIT_TERMINAL_PROMPT=0",
-	)
+	}
+	cmd.Env = crushChildEnvironment(os.Environ(), controlled)
 	return cmd
 }
 

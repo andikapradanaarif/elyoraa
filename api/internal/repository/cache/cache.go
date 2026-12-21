@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -48,6 +49,20 @@ var fetchRacePatterns = []string{
 	"failed to lock",
 	"unable to create",
 	"cannot lock",
+}
+
+// serverGitCommand applies global hardening to every server-side git invocation.
+// Hooks and fsmonitor are untrusted repository-controlled execution surfaces.
+func serverGitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	argv := []string{"--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
+	argv = append(argv, args...)
+	return exec.CommandContext(ctx, "git", argv...)
+}
+
+func (c *Cache) gitCommand(ctx context.Context, tokenFile string, args ...string) *exec.Cmd {
+	cmd := serverGitCommand(ctx, args...)
+	cmd.Env = c.gitEnv(tokenFile)
+	return cmd
 }
 
 // Cache manages bare clones and per-review worktrees.
@@ -150,9 +165,8 @@ func (c *Cache) fetch(ctx context.Context, bare, tokenFile string) error {
 		// its worktree; without the flag that pins the shared ref and makes every
 		// other job's fetch abort with "refusing to fetch into branch checked
 		// out". The worst outcome here is one agent's own checkout going stale.
-		cmd := exec.CommandContext(ctx, "git", "-C", bare, "fetch",
+		cmd := c.gitCommand(ctx, tokenFile, "-C", bare, "fetch",
 			"--prune", "--update-head-ok")
-		cmd.Env = c.gitEnv(tokenFile)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			return nil
@@ -201,8 +215,26 @@ func isFetchRace(out []byte) bool {
 	return false
 }
 
+func validWorktreeRef(ref string) bool {
+	if ref == "HEAD" {
+		return true
+	}
+	if len(ref) != 40 {
+		return false
+	}
+	for _, c := range ref {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // AddWorktree creates a detached-HEAD worktree at the given SHA.
 func (c *Cache) AddWorktree(ctx context.Context, owner, repo string, prNumber int, sha string) (string, func(), error) {
+	if strings.HasPrefix(sha, "-") || !validWorktreeRef(sha) {
+		return "", nil, fmt.Errorf("invalid worktree revision %q", sha)
+	}
 	shortSHA := sha[:min(12, len(sha))]
 	nonce, err := randomNonce()
 	if err != nil {
@@ -223,7 +255,7 @@ func (c *Cache) AddWorktree(ctx context.Context, owner, repo string, prNumber in
 		return "", nil, err
 	}
 	defer release()
-	cmd := exec.CommandContext(ctx, "git", "-C", bare, "worktree", "add", "--detach", worktreePath, sha)
+	cmd := c.gitCommand(ctx, "", "-c", "core.symlinks=false", "-C", bare, "worktree", "add", "--detach", worktreePath, sha)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", nil, fmt.Errorf("git worktree add: %w\n%s", err, out)
 	}
@@ -369,8 +401,9 @@ func (c *Cache) DiskUsageGB() (int64, error) {
 func (c *Cache) ensureFetchRefspecs(ctx context.Context, bare string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out, _ := exec.CommandContext(ctx, "git", "-C", bare, "config",
-		"--get-all", "remote.origin.fetch").Output()
+	getCmd := c.gitCommand(ctx, "", "-C", bare, "config",
+		"--get-all", "remote.origin.fetch")
+	out, _ := getCmd.Output()
 	have := strings.Split(string(out), "\n")
 	for _, want := range fetchRefspecs {
 		found := false
@@ -383,7 +416,7 @@ func (c *Cache) ensureFetchRefspecs(ctx context.Context, bare string) error {
 		if found {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, "git", "-C", bare, "config",
+		cmd := c.gitCommand(ctx, "", "-C", bare, "config",
 			"--add", "remote.origin.fetch", want)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("add refspec %q: %w\n%s", want, err, out)
@@ -391,6 +424,36 @@ func (c *Cache) ensureFetchRefspecs(ctx context.Context, bare string) error {
 	}
 	return nil
 }
+
+var readRepoFileLimit = 1 << 20
+
+type boundedOutput struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+var errBoundedOutputLimit = errors.New("bounded output limit exceeded")
+
+func (w *boundedOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := w.limit - w.buf.Len()
+	if remaining < 0 {
+		remaining = 0
+	}
+	truncated := len(p) > remaining
+	if truncated {
+		w.overflow = true
+		p = p[:remaining]
+	}
+	written, _ := w.buf.Write(p)
+	if truncated {
+		return written, errBoundedOutputLimit
+	}
+	return n, nil
+}
+
+func (w *boundedOutput) Bytes() []byte { return w.buf.Bytes() }
 
 // ReadRepoFile returns a file's contents from the bare clone's default branch
 // (HEAD). Used for repo-level config like .elyoraa.yml — always the default
@@ -401,24 +464,29 @@ func (c *Cache) ReadRepoFile(ctx context.Context, owner, repo, name string) ([]b
 	if !c.IsCloned(owner, repo) {
 		return nil, ErrRepoNotCloned
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", c.barePath(owner, repo),
+	cmd := c.gitCommand(ctx, "", "-C", c.barePath(owner, repo),
 		"show", "HEAD:"+name)
-	out, err := cmd.Output()
+	stdout := &boundedOutput{limit: readRepoFileLimit}
+	cmd.Stdout = stdout
+	err := cmd.Run()
+	if stdout.overflow {
+		return nil, fmt.Errorf("read %s: exceeds %d byte limit", name, readRepoFileLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
-	return out, nil
+	return stdout.Bytes(), nil
 }
 
 func (c *Cache) removeWorktree(worktreePath, bare string) {
 	_ = c.killProcessGroup(worktreePath)
 
-	cmd := exec.Command("git", "-C", bare, "worktree", "remove", "--force", worktreePath)
+	cmd := c.gitCommand(context.Background(), "", "-C", bare, "worktree", "remove", "--force", worktreePath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		// If the git metadata is missing, just delete the directory.
 		_ = os.RemoveAll(worktreePath)
 		// Also remove worktree record from bare repo if it exists.
-		_ = exec.Command("git", "-C", bare, "worktree", "prune").Run()
+		_ = c.gitCommand(context.Background(), "", "-C", bare, "worktree", "prune").Run()
 		_ = fmt.Errorf("worktree remove %s: %w\n%s", worktreePath, err, out)
 	}
 }
@@ -444,13 +512,21 @@ func (c *Cache) killProcessGroup(worktreePath string) error {
 		}
 		if cwd == worktreePath {
 			pgid, err := syscall.Getpgid(pid)
-			if err == nil {
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			if err != nil || !killableProcessGroup(pid, pgid) {
+				continue
 			}
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
 	return nil
+}
+
+// killableProcessGroup is the self-preservation boundary for worktree cleanup:
+// never signal init/kernel process groups, this server process, or the process
+// group shared with the server and its other workers.
+func killableProcessGroup(pid, pgid int) bool {
+	return pid != os.Getpid() && pgid > 1 && pgid != syscall.Getpgrp()
 }
 
 // Unknown registrations must never authorize deletion. Compare canonical
@@ -464,13 +540,13 @@ func (c *Cache) isActiveWorktree(bare, path string) bool {
 	if err != nil {
 		return true
 	}
-	return linkedWorktree(bare, abs)
+	return c.linkedWorktree(bare, abs)
 }
 
-func (c *Cache) hasActiveWorktrees(bare string) bool { return linkedWorktree(bare, "") }
+func (c *Cache) hasActiveWorktrees(bare string) bool { return c.linkedWorktree(bare, "") }
 
-func linkedWorktree(bare, want string) bool {
-	out, err := exec.Command("git", "-C", bare, "worktree", "list", "--porcelain", "-z").Output()
+func (c *Cache) linkedWorktree(bare, want string) bool {
+	out, err := c.gitCommand(context.Background(), "", "-C", bare, "worktree", "list", "--porcelain", "-z").Output()
 	if err != nil || !strings.HasPrefix(string(out), "worktree ") {
 		return true
 	}
@@ -489,8 +565,37 @@ func (c *Cache) WriteTokenFile(token string) (string, func(), error) {
 	return c.writeToken(token)
 }
 
+// SweepStaleTokens removes installation-token files abandoned by a process
+// that exited before cleanup. It is startup-only: callers must not invoke it
+// while another operation in the same token directory may still be active.
+func (c *Cache) SweepStaleTokens() error {
+	if err := os.MkdirAll(c.tokenDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(c.tokenDir, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(c.tokenDir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "github-token-") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(c.tokenDir, entry.Name())); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (c *Cache) writeToken(token string) (string, func(), error) {
 	if err := os.MkdirAll(c.tokenDir, 0o700); err != nil {
+		return "", nil, err
+	}
+	if err := os.Chmod(c.tokenDir, 0o700); err != nil {
 		return "", nil, err
 	}
 	f, err := os.CreateTemp(c.tokenDir, "github-token-*")
@@ -511,11 +616,26 @@ func (c *Cache) writeToken(token string) (string, func(), error) {
 }
 
 func (c *Cache) gitEnv(tokenFile string) []string {
-	env := os.Environ()
-	env = append(env, "GIT_ASKPASS="+c.askpassPath)
-	env = append(env, "GIT_TERMINAL_PROMPT=0")
-	env = append(env, "ELYORAA_GIT_TOKEN_FILE="+tokenFile)
-	env = append(env, "ELYORAA_GIT_HOST="+c.gitHost)
+	env := []string{
+		"HOME=/nonexistent",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	for _, key := range []string{"PATH", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	if c.askpassPath != "" {
+		env = append(env, "GIT_ASKPASS="+c.askpassPath)
+	}
+	if tokenFile != "" {
+		env = append(env, "ELYORAA_GIT_TOKEN_FILE="+tokenFile)
+	}
+	if c.gitHost != "" {
+		env = append(env, "ELYORAA_GIT_HOST="+c.gitHost)
+	}
 	return env
 }
 
