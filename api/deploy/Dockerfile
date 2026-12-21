@@ -25,7 +25,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=crush-builder /out/crush /usr/local/bin/crush
 
-RUN groupadd -g 10001 elyoraa && useradd -m -u 10001 -g 10001 -s /bin/sh elyoraa
+RUN groupadd -g 1000 elyoraa && useradd -m -u 1000 -g 1000 -s /bin/sh elyoraa
 
 WORKDIR /app
 COPY --from=builder /build/elyoraa /app/elyoraa
@@ -51,5 +51,5 @@ ENV TMPDIR=/tmp/elyoraa
 
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD sh -c 'curl -f "http://localhost:${PORT:-8080}/health"' || exit 1
+  CMD ["/app/elyoraa", "healthcheck"]
 ENTRYPOINT ["/app/entrypoint.sh"]

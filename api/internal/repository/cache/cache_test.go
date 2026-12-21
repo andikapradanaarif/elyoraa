@@ -476,6 +476,8 @@ func TestGitEnvAllowlist(t *testing.T) {
 	}
 	t.Setenv("PATH", "/test/bin")
 	t.Setenv("HTTPS_PROXY", "https://proxy.example")
+	t.Setenv("https_proxy", "https://lower-proxy.example")
+	t.Setenv("all_proxy", "socks5://lower-all-proxy.example")
 	c := New(t.TempDir(), "/askpass", t.TempDir(), "https://github.com")
 	env := c.gitEnv("token-file")
 	values := map[string]string{}
@@ -492,6 +494,8 @@ func TestGitEnvAllowlist(t *testing.T) {
 		"PATH":                   "/test/bin",
 		"HOME":                   "/nonexistent",
 		"HTTPS_PROXY":            "https://proxy.example",
+		"https_proxy":            "https://lower-proxy.example",
+		"all_proxy":              "socks5://lower-all-proxy.example",
 		"GIT_CONFIG_NOSYSTEM":    "1",
 		"GIT_CONFIG_GLOBAL":      "/dev/null",
 		"GIT_TERMINAL_PROMPT":    "0",

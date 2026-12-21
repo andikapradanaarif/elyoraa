@@ -97,6 +97,28 @@ func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInf
 	return validatedReview{output: out, locations: verified, state: state, outcome: outcome, target: *j}, nil
 }
 
+func redactPublicationComments(in []domain.Comment) []domain.Comment {
+	out := cloneComments(in)
+	for i := range out {
+		out[i].Body = github.RedactIssueField(out[i].Body)
+		out[i].RootCause = github.RedactIssueField(out[i].RootCause)
+		out[i].Baseline = github.RedactIssueField(out[i].Baseline)
+		out[i].Verification = github.RedactIssueField(out[i].Verification)
+		out[i].RegressionTest = github.RedactIssueField(out[i].RegressionTest)
+	}
+	return out
+}
+
+func redactPublicationSummary(summary, state string) string {
+	const verdictMarker = "<!-- elyoraa-verdict -->"
+	summary = strings.ReplaceAll(summary, verdictMarker, "")
+	summary = github.RedactIssueField(summary)
+	if state == "COMMENT" {
+		summary += "\n\n" + verdictMarker
+	}
+	return summary
+}
+
 // Keep the publish entry point tied to a completed validation and use its
 // verified findings for inline mapping and confirmed-rejection fallback.
 func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, summary, marker, skipLabel string) (reviewPublication, error) {
@@ -108,7 +130,8 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 		target.BaseSHA != j.BaseSHA || target.HeadSHA != j.HeadSHA || target.DeliveryID != j.DeliveryID {
 		return reviewPublication{}, queue.ErrJobCancelled
 	}
-	inline := validated.locations.Inline
+	inline := redactPublicationComments(validated.locations.Inline)
+	summary = redactPublicationSummary(summary, validated.state)
 	comments := r.gh.MapCommentsToPositions(pr.Files, inline)
 	if len(comments) != len(inline) {
 		// Keep the entire verified set if an inline transformation failed.

@@ -101,15 +101,27 @@ type Config struct {
 	GitAskpassPath string
 }
 
-// Load reads configuration from environment variables and applies defaults.
-// It first loads a .env file (or the file pointed to by ENV_FILE) if one exists,
-// so values can be kept out of the shell environment during local development.
-func Load() (*Config, error) {
+func loadDotenv() {
 	envFile := os.Getenv("ENV_FILE")
 	if envFile == "" {
 		envFile = ".env"
 	}
 	_ = godotenv.Load(envFile)
+}
+
+// LoadPort resolves only the HTTP port, using the same dotenv path and
+// precedence as Load. The container healthcheck uses it without requiring the
+// rest of the application's mandatory secret configuration.
+func LoadPort() string {
+	loadDotenv()
+	return getEnv("PORT", "8080")
+}
+
+// Load reads configuration from environment variables and applies defaults.
+// It first loads a .env file (or the file pointed to by ENV_FILE) if one exists,
+// so values can be kept out of the shell environment during local development.
+func Load() (*Config, error) {
+	loadDotenv()
 
 	cfg := &Config{
 		Port:                   getEnv("PORT", "8080"),

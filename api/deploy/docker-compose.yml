@@ -41,7 +41,7 @@ services:
       - github-app-private-key
     tmpfs:
       - /tmp/elyoraa
-      - /var/lib/elyoraa/tokens:mode=0700,uid=10001,gid=10001
+      - /var/lib/elyoraa/tokens:mode=0700,uid=1000,gid=1000
 
   # Web console (admin SPA): Solid app served by nginx, proxying /admin/api
   # to elyoraa. Requires DATABASE_URL (members live in Postgres) and
@@ -69,7 +69,7 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: elyoraa
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD-}
       POSTGRES_DB: elyoraa
     volumes:
       - pg-data:/var/lib/postgresql/data
