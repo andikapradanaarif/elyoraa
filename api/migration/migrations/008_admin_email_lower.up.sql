@@ -3,9 +3,8 @@ ALTER TABLE admin_members
     ADD COLUMN setup_token_expires_at TIMESTAMPTZ;
 
 -- Fold mixed-case duplicates into the oldest row before enforcing a
--- case-insensitive email identity. Sessions are moved to the surviving row;
--- admin role, an existing PIN, and invite provenance are preserved when the
--- surviving row does not already have them.
+-- case-insensitive email identity. Admin role, an existing PIN, and invite
+-- provenance are preserved when the surviving row does not already have them.
 CREATE TEMP TABLE admin_member_email_map AS
 SELECT
     id,
@@ -33,11 +32,19 @@ JOIN admin_member_email_map AS cmap
    AND cmap.id = cmap.canonical_id
 WHERE canonical.id = cmap.id;
 
-UPDATE admin_sessions AS s
-SET member_id = map.canonical_id
-FROM admin_member_email_map AS map
+-- Fail closed on every session in a collision group. A session issued to a
+-- member row must not become an admin session when duplicate rows are merged;
+-- forcing re-authentication is safer than trying to infer which identity each
+-- browser session was originally authorized as.
+DELETE FROM admin_sessions AS s
+USING admin_member_email_map AS map
 WHERE s.member_id = map.id
-  AND map.id <> map.canonical_id;
+  AND map.normalized_email IN (
+      SELECT normalized_email
+      FROM admin_member_email_map
+      GROUP BY normalized_email
+      HAVING count(*) > 1
+  );
 
 DELETE FROM admin_members AS m
 USING admin_member_email_map AS map
@@ -48,7 +55,9 @@ DROP TABLE admin_member_email_map;
 
 UPDATE admin_members SET email = lower(trim(email));
 
-ALTER TABLE admin_members DROP CONSTRAINT IF EXISTS admin_members_email_key;
+-- Keep the original raw-email UNIQUE constraint as well. It is redundant for
+-- normalized rows, but retaining it preserves ON CONFLICT (email) arbiter
+-- compatibility if an operator rolls back the image without down-migrating.
 ALTER TABLE admin_members
     ADD CONSTRAINT admin_members_email_normalized CHECK (email = lower(trim(email)));
 CREATE UNIQUE INDEX admin_members_email_lower_unique ON admin_members (lower(email));

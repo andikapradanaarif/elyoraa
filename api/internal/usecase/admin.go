@@ -275,9 +275,17 @@ func constantTimeTokenEqual(got, want string) bool {
 	return subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1
 }
 
-func (u *AdminUsecase) validSetupToken(m repository.AdminMember, setupToken string) bool {
+type setupCredentialKind int
+
+const (
+	setupCredentialInvalid setupCredentialKind = iota
+	setupCredentialInvite
+	setupCredentialMasterBootstrap
+)
+
+func (u *AdminUsecase) setupCredential(m repository.AdminMember, setupToken string) setupCredentialKind {
 	if setupToken == "" {
-		return false
+		return setupCredentialInvalid
 	}
 	masterEmail := ""
 	if u.cfg != nil {
@@ -291,13 +299,18 @@ func (u *AdminUsecase) validSetupToken(m repository.AdminMember, setupToken stri
 				expected = u.cfg.AdminToken
 			}
 		}
-		return constantTimeTokenEqual(setupToken, expected)
+		if constantTimeTokenEqual(setupToken, expected) {
+			return setupCredentialMasterBootstrap
+		}
 	}
 	if m.SetupTokenHash == "" || m.SetupTokenExpiresAt == nil || !m.SetupTokenExpiresAt.After(time.Now()) {
-		return false
+		return setupCredentialInvalid
 	}
 	got := tokenHash(setupToken)
-	return subtle.ConstantTimeCompare([]byte(got), []byte(m.SetupTokenHash)) == 1
+	if subtle.ConstantTimeCompare([]byte(got), []byte(m.SetupTokenHash)) == 1 {
+		return setupCredentialInvite
+	}
+	return setupCredentialInvalid
 }
 
 // SetupPIN completes first-login setup with a one-time invite token — or the
@@ -321,12 +334,18 @@ func (u *AdminUsecase) SetupPIN(ctx context.Context, email, setupToken, pin, ip 
 		}
 		return "", zero, err
 	}
-	if m.PinHash != "" || !u.validSetupToken(m, setupToken) {
+	credential := u.setupCredential(m, setupToken)
+	if m.PinHash != "" || credential == setupCredentialInvalid {
 		u.throttle.fail(email, ip)
 		return "", zero, ErrInvalidSetupCredentials
 	}
 	pinHash := storePINHash(pin)
-	ok, err := u.store.SetPin(ctx, m.ID, pinHash)
+	requireSetupToken := credential == setupCredentialInvite
+	setupTokenHash := ""
+	if requireSetupToken {
+		setupTokenHash = tokenHash(setupToken)
+	}
+	ok, err := u.store.SetPin(ctx, m.ID, pinHash, setupTokenHash, requireSetupToken)
 	if err != nil {
 		return "", zero, err
 	}

@@ -20,6 +20,19 @@ server {
 		return 200 "ok\n";
 	}
 
+	# Legacy setup links may carry one-time tokens in the query string. Keep
+	# those URLs out of the container access log; new links should use the
+	# fragment form instead because fragments are never sent to the server.
+	location = /login {
+		access_log off;
+		add_header Cache-Control "no-cache" always;
+		add_header X-Content-Type-Options "nosniff" always;
+		add_header X-Frame-Options "DENY" always;
+		add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+		add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+		try_files /index.html =404;
+	}
+
 	# Same-origin console API proxy to the Go backend.
 	# Keep API_UPSTREAM without a trailing slash so nginx preserves the path.
 	location /admin/api/ {
@@ -29,7 +42,7 @@ server {
 		proxy_set_header X-Real-IP $remote_addr;
 		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 		proxy_set_header X-Forwarded-Proto $scheme;
-		proxy_set_header X-Elyoraa-Admin-Proxy ${ADMIN_PROXY_SECRET};
+		proxy_set_header X-Elyoraa-Admin-Proxy "${ADMIN_PROXY_SECRET}";
 		proxy_read_timeout 30s;
 		proxy_send_timeout 30s;
 		client_max_body_size 2m;

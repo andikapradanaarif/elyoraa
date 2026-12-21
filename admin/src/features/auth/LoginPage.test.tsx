@@ -90,4 +90,16 @@ describe("LoginPage", () => {
 		expect(getToken()).toBe("session-token");
 		dispose();
 	});
+	it("prefers fragment setup parameters that never reach server logs", async () => {
+		const { container, dispose } = renderLogin("/login#setup=fragment-token&email=frag%40example.com");
+		await flush();
+
+		expect(container.textContent).toContain("Use your one-time setup token to choose a PIN.");
+		const email = container.querySelector<HTMLInputElement>('input[type="email"]');
+		expect(email?.value).toBe("frag@example.com");
+		const passwords = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="password"]'));
+		expect(passwords[0]?.value).toBe("fragment-token");
+		dispose();
+	});
+
 });

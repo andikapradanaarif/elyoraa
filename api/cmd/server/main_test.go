@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -72,5 +73,42 @@ func TestRegisterConsoleSharedPortRequiresProxySecret(t *testing.T) {
 	adminProxySecretMiddleware("", protected).ServeHTTP(rec, httptest.NewRequest("GET", "/admin/api/auth/me", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatal("empty proxy secret must fail closed")
+	}
+}
+
+func TestListenServersBindsPublicAndAdminSeparately(t *testing.T) {
+	publicLn, adminLn, err := listenServers("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listenServers: %v", err)
+	}
+	if publicLn == nil || adminLn == nil {
+		t.Fatal("separate listeners were not both returned")
+	}
+	if publicLn.Addr().String() == adminLn.Addr().String() {
+		t.Fatal("listeners unexpectedly share one address")
+	}
+	_ = publicLn.Close()
+	_ = adminLn.Close()
+}
+
+func TestListenServersAdminConflictFailsBeforeStartup(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupied.Close() }()
+
+	publicLn, adminLn, err := listenServers("127.0.0.1:0", occupied.Addr().String())
+	if err == nil {
+		if publicLn != nil {
+			_ = publicLn.Close()
+		}
+		if adminLn != nil {
+			_ = adminLn.Close()
+		}
+		t.Fatal("admin listener conflict was not reported")
+	}
+	if publicLn != nil || adminLn != nil {
+		t.Fatal("failed bind leaked a listener handle")
 	}
 }

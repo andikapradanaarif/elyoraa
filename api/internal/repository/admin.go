@@ -146,13 +146,21 @@ func (s *AdminStore) CreateMember(ctx context.Context, email, invitedBy, setupTo
 }
 
 // SetPin writes the PIN hash only when none is set yet and consumes the
-// one-time setup token in the same atomic update, so a completed setup can
-// never be repeated by someone else. Reports whether the write happened.
-func (s *AdminStore) SetPin(ctx context.Context, memberID int64, pinHash string) (bool, error) {
+// one-time setup token in the same atomic update. When requireSetupToken is
+// true, the current database token must still match setupTokenHash and be
+// unexpired at write time; this closes the rotation/expiry race between
+// credential verification and PIN insertion. Master bootstrap setup uses
+// requireSetupToken=false because its credential comes from server config.
+// Reports whether the write happened.
+func (s *AdminStore) SetPin(ctx context.Context, memberID int64, pinHash, setupTokenHash string, requireSetupToken bool) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE admin_members
 		SET pin_hash = $1, setup_token_hash = NULL, setup_token_expires_at = NULL
-		WHERE id = $2 AND pin_hash IS NULL`, pinHash, memberID)
+		WHERE id = $2 AND pin_hash IS NULL
+		  AND (
+		      $4::bool = false
+		      OR (setup_token_hash = $3 AND setup_token_hash <> '' AND setup_token_expires_at > NOW())
+		  )`, pinHash, memberID, setupTokenHash, requireSetupToken)
 	return tag.RowsAffected() == 1, err
 }
 

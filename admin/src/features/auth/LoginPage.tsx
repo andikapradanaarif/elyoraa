@@ -13,9 +13,13 @@ export default function LoginPage() {
 	const navigate = useNavigate();
 	const location = useLocation();
 	const query = new URLSearchParams(untrack(() => location.search));
-	const querySetupToken = query.get("setup") ?? "";
+	// Fragment parameters never reach nginx/access logs and are the preferred
+	// setup-link form. Query parameters remain only for backwards-compatible
+	// legacy links and are stripped below before they can persist in history.
+	const fragment = new URLSearchParams(untrack(() => location.hash).replace(/^#/, ""));
+	const querySetupToken = fragment.get("setup") ?? query.get("setup") ?? "";
 	const [mode, setMode] = createSignal<"login" | "setup">(querySetupToken ? "setup" : "login");
-	const [email, setEmail] = createSignal(query.get("email") ?? "");
+	const [email, setEmail] = createSignal(fragment.get("email") ?? query.get("email") ?? "");
 	const [setupToken, setSetupToken] = createSignal(querySetupToken);
 	const [pin, setPin] = createSignal("");
 	const [confirm, setConfirm] = createSignal("");
@@ -24,7 +28,7 @@ export default function LoginPage() {
 	const [busy, setBusy] = createSignal(false);
 
 	onSettled(() => {
-		if (querySetupToken || query.get("email")) {
+		if (querySetupToken || query.get("email") || fragment.get("email")) {
 			// Setup tokens are bearer credentials: copy them into component state,
 			// then remove them from the address bar and history entry.
 			navigate("/login", { replace: true });

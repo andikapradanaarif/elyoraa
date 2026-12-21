@@ -14,6 +14,7 @@ FROM nginx:1.27-alpine AS runtime
 
 # Only substitute console upstream/proxy variables so nginx variables ($uri, $host, etc.) stay intact.
 ENV API_UPSTREAM=http://elyoraa:8081
+ENV ADMIN_PROXY_SECRET=""
 ENV NGINX_ENVSUBST_FILTER="API_UPSTREAM|ADMIN_PROXY_SECRET"
 
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -145,22 +146,6 @@ func main() {
 		adminH = handler.NewAdmin(adminUC, registrar, store, cfg.RegisteredRepos != "")
 	}
 
-	// Jobs recorded as "processing" at boot were killed mid-flight by the
-	// last shutdown — mark them failed (retryable via POST /jobs/retry) and
-	// fix their pending comments.
-	reviewUC.ReconcileStuckJobs(ctx)
-
-	go q.Start(ctx)
-	go runSweeper(ctx, c, cfg.WorktreeTTLHours)
-	// The evictor deletes registered clones — an operator-managed registry
-	// must not shrink itself, so it only runs when explicitly enabled.
-	if cfg.WorkspaceDiskBudgetGB > 0 {
-		go runEvictor(ctx, c, cfg.WorkspaceDiskBudgetGB)
-	}
-	if db != nil && cfg.AuditRetentionDays > 0 {
-		go runRetention(ctx, store, cfg.AuditRetentionDays)
-	}
-
 	mux := http.NewServeMux()
 	h.Register(mux)
 	var adminMux *http.ServeMux
@@ -188,25 +173,48 @@ func main() {
 		}
 	}
 
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("server error", "error", err)
-			cancel()
-		}
-	}()
-	if adminSrv != nil {
-		go func() {
-			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				slog.Error("admin server error", "error", err)
-				cancel()
-			}
-		}()
-	}
-
 	adminAddr := ""
 	if adminSrv != nil {
 		adminAddr = adminSrv.Addr
 	}
+	publicLn, adminLn, err := listenServers(srv.Addr, adminAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Jobs recorded as "processing" at boot were killed mid-flight by the
+	// last shutdown — mark them failed (retryable via POST /jobs/retry) and
+	// fix their pending comments. Workers and maintenance start only after
+	// every required listener is bound so a port conflict cannot leave the
+	// process serving health checks without review capacity.
+	reviewUC.ReconcileStuckJobs(ctx)
+
+	go q.Start(ctx)
+	go runSweeper(ctx, c, cfg.WorktreeTTLHours)
+	// The evictor deletes registered clones — an operator-managed registry
+	// must not shrink itself, so it only runs when explicitly enabled.
+	if cfg.WorkspaceDiskBudgetGB > 0 {
+		go runEvictor(ctx, c, cfg.WorkspaceDiskBudgetGB)
+	}
+	if db != nil && cfg.AuditRetentionDays > 0 {
+		go runRetention(ctx, store, cfg.AuditRetentionDays)
+	}
+
+	serverErr := make(chan error, 2)
+	go func() {
+		if err := srv.Serve(publicLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- fmt.Errorf("public server: %w", err)
+		}
+	}()
+	if adminSrv != nil {
+		go func() {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErr <- fmt.Errorf("admin server: %w", err)
+			}
+		}()
+	}
+
 	slog.Info("elyoraa started",
 		"addr", srv.Addr,
 		"admin_addr", adminAddr,
@@ -218,7 +226,11 @@ func main() {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	select {
+	case <-sig:
+	case err := <-serverErr:
+		slog.Error("http server failed; shutting down", "error", err)
+	}
 
 	// Stop accepting HTTP first, then drain workers: in-flight jobs keep
 	// their (root) context while we wait, so a clean shutdown lets a running
@@ -236,6 +248,26 @@ func main() {
 	drainCancel()
 
 	cancel()
+}
+
+// listenServers reserves every required HTTP listener synchronously. Binding
+// before workers start makes a port conflict a visible startup failure rather
+// than a half-running process; a failed admin bind closes the public listener
+// it already reserved.
+func listenServers(publicAddr, adminAddr string) (net.Listener, net.Listener, error) {
+	publicLn, err := net.Listen("tcp", publicAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("public listener %s: %w", publicAddr, err)
+	}
+	if adminAddr == "" {
+		return publicLn, nil, nil
+	}
+	adminLn, err := net.Listen("tcp", adminAddr)
+	if err != nil {
+		_ = publicLn.Close()
+		return nil, nil, fmt.Errorf("admin listener %s: %w", adminAddr, err)
+	}
+	return publicLn, adminLn, nil
 }
 
 // registerConsole mounts the console API either behind the shared public
