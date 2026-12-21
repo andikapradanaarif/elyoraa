@@ -376,8 +376,8 @@ func TestCrushDiagnosticsRedactSecrets(t *testing.T) {
 
 func TestRedactedTailDoesNotLeakBoundarySplitSecret(t *testing.T) {
 	secret := "sk-abcdefghijklmnopqrstuvwxyz123456"
-	maxBytes := 64
-	raw := strings.Repeat("x", maxBytes-5) + secret
+	maxBytes := len(secret) - 15
+	raw := strings.Repeat("x", 30) + "\n" + secret
 	tail := redactedTailString(raw, maxBytes)
 	if strings.Contains(tail, secret[len(secret)-10:]) {
 		t.Fatalf("tail leaked a boundary-split secret suffix: %q", tail)

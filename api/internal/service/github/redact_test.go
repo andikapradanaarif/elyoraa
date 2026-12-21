@@ -30,7 +30,8 @@ func TestRedactSecrets(t *testing.T) {
 		{"mem0", "m0-abcdefghijklmnopqrstuvwxyz", "m0-abcdefghijklmnopqrstuvwxyz"},
 		{"toml creds", `access_token = "deadbeefcafe123456"`, "deadbeefcafe123456"},
 		{"json token", `{"access_token":"deadbeefcafe123456"}`, "deadbeefcafe123456"},
-		{"yaml password", `password: deadbeefcafe123456`, "deadbeefcafe123456"},
+		{"yaml password", `password: "deadbeefcafe123456"`, "deadbeefcafe123456"},
+		{"yaml access token", `access_token: deadbeefcafe123456`, "deadbeefcafe123456"},
 		{"bearer", `Authorization: Bearer deadbeefcafe123456`, "deadbeefcafe123456"},
 		{"basic", `Authorization: Basic dXNlcjpwYXNz`, "dXNlcjpwYXNz"},
 		{"jwt", jwt, jwt},
@@ -51,14 +52,44 @@ func TestRedactSecrets(t *testing.T) {
 }
 
 func TestRedactSecrets_Passthrough(t *testing.T) {
-	in := "LGTM — minor nit on the session timeout handling in auth/session.go."
-	if out := redactSecrets(in); out != in {
-		t.Fatalf("ordinary text must pass through: %q", out)
+	for _, in := range []string{
+		"LGTM — minor nit on the session timeout handling in auth/session.go.",
+		"use sk-ant matcher, not sk-",
+		"Note on token: validation skips empty input",
+		"password: req.body.password",
+		`secret = os.Getenv("X")`,
+		`api_key = os.Getenv("X")`,
+		`private_key = config.PrivateKey`,
+		`access_token: validation`,
+		"use disk-something-very-long-identifier here",
+		"use asm0-abcdefghijklmnopqrstuvwxyz here",
+		"use xAIzaabcdefghijklmnopqrstuvwxyz123456 here",
+		"use xeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c here",
+		"xaccess_token: deadbeefcafe123456",
+		`mytoken: "deadbeefcafe123456"`,
+	} {
+		if out := redactSecrets(in); out != in {
+			t.Fatalf("ordinary text must pass through: %q became %q", in, out)
+		}
 	}
-	// Short sk- prefixes are not keys.
-	in2 := "use sk-ant matcher, not sk-"
-	if out := redactSecrets(in2); out != in2 {
-		t.Fatalf("non-secret sk- text must pass through: %q", out)
+}
+
+func TestRedactSecretsTruncatedPEMPreservesTrailingText(t *testing.T) {
+	in := "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7\nordinary prose remains\n<!-- elyoraa-size-v1 false 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->\n<!-- elyoraa-in-progress -->\n<!-- elyoraa-issue:123 -->"
+	out := redactSecrets(in)
+	if strings.Contains(out, "MIIEpAIBAAKCAQEA7") {
+		t.Fatalf("private-key material survived redaction: %q", out)
+	}
+	for _, preserved := range []string{"ordinary prose remains", "elyoraa-size-v1", "elyoraa-in-progress", "elyoraa-issue:123"} {
+		if !strings.Contains(out, preserved) {
+			t.Fatalf("truncated PEM redaction removed %q: %q", preserved, out)
+		}
+	}
+
+	encrypted := "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIE\ntrailing prose"
+	out = redactSecrets(encrypted)
+	if strings.Contains(out, "MIIE\n") || !strings.Contains(out, "trailing prose") {
+		t.Fatalf("encrypted truncated PEM redaction incorrect: %q", out)
 	}
 }
 

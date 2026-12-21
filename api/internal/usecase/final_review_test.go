@@ -73,6 +73,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	const (
 		pemMaterial   = "MIIEpAIBAAKCAQEA7"
 		verdictMarker = "<!-- elyoraa-verdict -->"
+		sizeMarker    = "<!-- elyoraa-size-v1 false 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->"
 		pubMarker     = "<!-- elyoraa-pub:m1 -->"
 	)
 	validated := validatedReview{
@@ -82,7 +83,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		target:  *j,
 	}
 
-	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker
+	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker
 	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, pubMarker, ""); err != nil {
 		t.Fatalf("normal publication failed: %v", err)
 	}
@@ -97,6 +98,10 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 	if strings.Contains(body, pemMaterial) {
 		t.Fatalf("private-key material survived redaction: %q", body)
+	}
+	verdictAt, sizeAt, pubAt := strings.Index(body, verdictMarker), strings.Index(body, sizeMarker), strings.Index(body, pubMarker)
+	if verdictAt < 0 || sizeAt < 0 || pubAt < 0 || verdictAt >= sizeAt || sizeAt >= pubAt {
+		t.Fatalf("trusted marker order changed: verdict=%d size=%d publication=%d body=%q", verdictAt, sizeAt, pubAt, body)
 	}
 
 	mu.Lock()

@@ -40,7 +40,7 @@ services:
     secrets:
       - github-app-private-key
     tmpfs:
-      - /tmp/elyoraa
+      - /tmp/elyoraa:mode=0700,uid=1000,gid=1000
       - /var/lib/elyoraa/tokens:mode=0700,uid=1000,gid=1000
 
   # Web console (admin SPA): Solid app served by nginx, proxying /admin/api
