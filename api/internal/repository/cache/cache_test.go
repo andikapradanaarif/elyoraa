@@ -585,3 +585,83 @@ func TestServerGitCommandHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveCloneValidatesSlugAndRefusesActiveWorktrees(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+
+	if err := c.RemoveClone(t.Context(), "owner", "."); err == nil {
+		t.Fatal("dot repository slug accepted")
+	}
+	wt, done, err := c.AddWorktree(t.Context(), "o", "r", 5, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RemoveClone(t.Context(), "o", "r"); err == nil || !strings.Contains(err.Error(), "active worktrees") {
+		t.Fatalf("RemoveClone with active worktree error = %v", err)
+	}
+	done()
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Fatalf("worktree cleanup left %s", wt)
+	}
+	if err := c.RemoveClone(t.Context(), "o", "r"); err != nil {
+		t.Fatalf("RemoveClone after worktree cleanup: %v", err)
+	}
+	if c.IsCloned("o", "r") {
+		t.Fatal("bare clone still exists after removal")
+	}
+	if _, err := os.Stat(c.worktreeBase("o", "r")); !os.IsNotExist(err) {
+		t.Fatal("empty worktree base was not removed")
+	}
+}
+
+func TestRemoveCloneWaitsForRepoLock(t *testing.T) {
+	seed, _, _ := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	bare := c.barePath("o", "r")
+
+	release, err := c.repoLock(t.Context(), bare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	err = c.RemoveClone(ctx, "o", "r")
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		release()
+		t.Fatalf("RemoveClone while repo lock held error = %v, want deadline", err)
+	}
+	release()
+
+	if err := c.RemoveClone(t.Context(), "o", "r"); err != nil {
+		t.Fatalf("RemoveClone after lock release: %v", err)
+	}
+}
+
+func TestRemoveCloneSerializesWithFetchLock(t *testing.T) {
+	seed, _, _ := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	bare := c.barePath("o", "r")
+
+	unlock := c.lockFetch(bare)
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- c.RemoveClone(context.Background(), "o", "r") }()
+	select {
+	case err := <-doneCh:
+		unlock()
+		t.Fatalf("RemoveClone completed while fetch lock held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("RemoveClone after fetch lock release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemoveClone did not finish after fetch lock release")
+	}
+}

@@ -1,9 +1,9 @@
 import { useLocation, useNavigate } from "@solidjs/router";
 import type { ParentProps } from "solid-js";
-import { For, onSettled, Show } from "solid-js";
+import { For, onCleanup, onSettled, Show } from "solid-js";
 import { Button } from "@/components";
 import { authApi, onAuthExpired } from "@/services/api";
-import { clearSession, getMember, hasSession } from "@/services/session";
+import { clearSession, getMember, getToken, hasSession, setSession } from "@/services/session";
 
 const NAV = [
 	{ href: "/jobs", label: "Jobs" },
@@ -17,15 +17,27 @@ export default function AppShell(props: ParentProps) {
 	const navigate = useNavigate();
 	const location = useLocation();
 
+	onCleanup(
+		onAuthExpired(() => {
+			navigate("/login", { replace: true });
+		}),
+	);
+
 	onSettled(() => {
 		if (!hasSession()) {
 			navigate("/login", { replace: true });
 			return;
 		}
-		const unsubscribe = onAuthExpired(() => {
-			navigate("/login", { replace: true });
-		});
-		return () => unsubscribe();
+		const token = getToken();
+		void authApi
+			.me()
+			.then((res) => {
+				if (token) setSession(token, res.member);
+			})
+			.catch(() => {
+				// Network failures must not log the user out; a real 401 is
+				// cleared centrally by the API client.
+			});
 	});
 
 	async function logout() {

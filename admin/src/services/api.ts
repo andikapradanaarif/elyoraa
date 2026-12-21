@@ -111,8 +111,10 @@ export interface LoginResponse {
 
 export const authApi = {
 	login: (email: string, pin: string) => api.post<LoginResponse>("/auth/login", { email, pin }),
-	setupPin: (email: string, pin: string) => api.post<LoginResponse>("/auth/setup-pin", { email, pin }),
+	setupPin: (email: string, setupToken: string, pin: string) =>
+		api.post<LoginResponse>("/auth/setup-pin", { email, setup_token: setupToken, pin }),
 	logout: () => api.post<void>("/auth/logout"),
+	me: () => api.get<{ member: import("./session").Member }>("/auth/me"),
 };
 
 export const jobsApi = {
@@ -130,7 +132,8 @@ export const projectsApi = {
 
 export const membersApi = {
 	list: () => api.get<{ members: import("./session").Member[] }>("/members"),
-	invite: (email: string) => api.post<{ member: import("./session").Member }>("/members", { email }),
+	invite: (email: string) =>
+		api.post<{ member: import("./session").Member; setup_token: string }>("/members", { email }),
 	remove: (id: number) => api.del<void>(`/members/${id}`),
 };
 

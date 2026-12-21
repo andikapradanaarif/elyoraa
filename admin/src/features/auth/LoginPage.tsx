@@ -1,18 +1,22 @@
-import { useNavigate } from "@solidjs/router";
-import { createSignal, onSettled, Show } from "solid-js";
+import { useLocation, useNavigate } from "@solidjs/router";
+import { createSignal, onSettled, Show, untrack } from "solid-js";
 import { Alert, Button, Input } from "@/components";
 import { ApiError, authApi } from "@/services/api";
 import { hasSession, setSession } from "@/services/session";
 
 /**
- * Sign-in with email + 6-digit PIN. A member whose PIN was never set —
- * the master admin on first boot, or a fresh invitee — is switched to the
- * setup flow when the server answers 409.
+ * Sign-in with email + 6-digit PIN. First-time account setup is an explicit
+ * mode requiring the one-time token supplied by the master admin — never an
+ * automatic login fallback, so account state is not enumerable.
  */
 export default function LoginPage() {
 	const navigate = useNavigate();
-	const [mode, setMode] = createSignal<"login" | "setup">("login");
-	const [email, setEmail] = createSignal("");
+	const location = useLocation();
+	const query = new URLSearchParams(untrack(() => location.search));
+	const querySetupToken = query.get("setup") ?? "";
+	const [mode, setMode] = createSignal<"login" | "setup">(querySetupToken ? "setup" : "login");
+	const [email, setEmail] = createSignal(query.get("email") ?? "");
+	const [setupToken, setSetupToken] = createSignal(querySetupToken);
 	const [pin, setPin] = createSignal("");
 	const [confirm, setConfirm] = createSignal("");
 	const [error, setError] = createSignal("");
@@ -20,10 +24,22 @@ export default function LoginPage() {
 	const [busy, setBusy] = createSignal(false);
 
 	onSettled(() => {
+		if (querySetupToken || query.get("email")) {
+			// Setup tokens are bearer credentials: copy them into component state,
+			// then remove them from the address bar and history entry.
+			navigate("/login", { replace: true });
+		}
 		if (hasSession()) {
 			navigate("/jobs", { replace: true });
 		}
 	});
+
+	function switchMode(next: "login" | "setup") {
+		setMode(next);
+		setError("");
+		setNotice("");
+		setConfirm("");
+	}
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -34,23 +50,26 @@ export default function LoginPage() {
 			setError("Enter a 6-digit PIN.");
 			return;
 		}
-		if (mode() === "setup" && pin() !== confirm()) {
-			setError("PINs don't match.");
-			return;
+		if (mode() === "setup") {
+			if (!setupToken().trim()) {
+				setError("Enter your one-time setup token.");
+				return;
+			}
+			if (pin() !== confirm()) {
+				setError("PINs don't match.");
+				return;
+			}
 		}
 		setBusy(true);
 		try {
 			const res =
 				mode() === "setup"
-					? await authApi.setupPin(email().trim(), pin())
+					? await authApi.setupPin(email().trim(), setupToken().trim(), pin())
 					: await authApi.login(email().trim(), pin());
 			setSession(res.token, res.member);
 			navigate("/jobs", { replace: true });
 		} catch (err) {
-			if (err instanceof ApiError && err.status === 409 && mode() === "login" && err.body.includes("setup")) {
-				setMode("setup");
-				setNotice("First sign-in for this account — choose your 6-digit PIN.");
-			} else if (err instanceof ApiError && err.status === 429) {
+			if (err instanceof ApiError && err.status === 429) {
 				setError("Too many failed attempts — try again later.");
 			} else if (err instanceof ApiError && err.body) {
 				setError(err.body);
@@ -67,7 +86,9 @@ export default function LoginPage() {
 			<div class="w-full max-w-sm rounded-[2px] border border-line bg-paper-card p-6 shadow-sm">
 				<h1 class="mb-1 text-lg font-semibold tracking-tight text-ink">elyoraa console</h1>
 				<p class="mb-5 text-sm text-ink-2">
-					{mode() === "setup" ? "Choose your PIN to finish setting up the account." : "Sign in with your email and PIN."}
+					{mode() === "setup"
+						? "Use your one-time setup token to choose a PIN."
+						: "Sign in with your email and PIN."}
 				</p>
 				<Show when={notice()}>
 					<div class="mb-3">
@@ -88,6 +109,16 @@ export default function LoginPage() {
 						value={email()}
 						onInput={(e) => setEmail(e.currentTarget.value)}
 					/>
+					<Show when={mode() === "setup"}>
+						<Input
+							label="Setup token"
+							type="password"
+							required
+							autoComplete="off"
+							value={setupToken()}
+							onInput={(e) => setSetupToken(e.currentTarget.value)}
+						/>
+					</Show>
 					<Input
 						label="PIN"
 						type="password"
@@ -113,6 +144,13 @@ export default function LoginPage() {
 					<Button type="submit" isLoading={busy()} class="mt-1">
 						{mode() === "setup" ? "Set PIN and sign in" : "Sign in"}
 					</Button>
+					<button
+						type="button"
+						class="self-center text-sm text-ink-2 underline-offset-2 hover:text-ink hover:underline"
+						onClick={() => switchMode(mode() === "setup" ? "login" : "setup")}
+					>
+						{mode() === "setup" ? "Back to sign in" : "Have a setup token? Set your PIN"}
+					</button>
 				</form>
 			</div>
 		</div>

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,10 +15,10 @@ import (
 
 // CloneStatus is the console-visible state of one repository registration.
 type CloneStatus struct {
-	Owner  string `json:"owner"`
-	Repo   string `json:"repo"`
-	State  string `json:"state"` // "ready", "cloning", or "failed"
-	Error  string `json:"error,omitempty"`
+	Owner string `json:"owner"`
+	Repo  string `json:"repo"`
+	State string `json:"state"` // "ready", "cloning", or "failed"
+	Error string `json:"error,omitempty"`
 }
 
 // ProjectRegistrar registers repositories by bare-cloning them into the
@@ -26,14 +28,20 @@ type CloneStatus struct {
 type ProjectRegistrar struct {
 	cache *cache.Cache
 	gh    *github.Client
+	ctx   context.Context
 
-	mu      sync.Mutex
-	pending map[string]*CloneStatus
+	mu       sync.Mutex
+	pending  map[string]*CloneStatus
+	cloneSem chan struct{}
 }
 
-// NewProjectRegistrar creates the registrar.
-func NewProjectRegistrar(c *cache.Cache, gh *github.Client) *ProjectRegistrar {
-	return &ProjectRegistrar{cache: c, gh: gh, pending: map[string]*CloneStatus{}}
+// NewProjectRegistrar creates the registrar. parent is the server lifetime
+// context: shutdown cancels in-flight registration clones.
+func NewProjectRegistrar(parent context.Context, c *cache.Cache, gh *github.Client) *ProjectRegistrar {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return &ProjectRegistrar{cache: c, gh: gh, ctx: parent, pending: map[string]*CloneStatus{}, cloneSem: make(chan struct{}, 2)}
 }
 
 // List merges the on-disk registry with in-flight clone states.
@@ -58,16 +66,17 @@ func (r *ProjectRegistrar) List(ctx context.Context) ([]CloneStatus, error) {
 	return out, nil
 }
 
-// Register validates the slug, confirms the App is installed on the repo,
-// and starts the background clone. Returns immediately — poll List for the
-// outcome.
+// Register validates the slug and starts a bounded background registration
+// clone. Installation lookup and token minting run in that worker too, so a
+// slow GitHub API cannot consume the console request's write timeout. A
+// failed entry may be retried by registering the same repository again.
 func (r *ProjectRegistrar) Register(ctx context.Context, owner, repo string) error {
 	if !cache.ValidRepoSlug(owner, repo) {
 		return fmt.Errorf("invalid repository — use owner/repo form")
 	}
 	key := owner + "/" + repo
 	r.mu.Lock()
-	if _, busy := r.pending[key]; busy {
+	if st, busy := r.pending[key]; busy && st.State != "failed" {
 		r.mu.Unlock()
 		return errCloneInProgress
 	}
@@ -79,35 +88,56 @@ func (r *ProjectRegistrar) Register(ctx context.Context, owner, repo string) err
 		return nil
 	}
 
-	// The installation lookup and token minting are quick API calls — do them
-	// in the request path so obvious failures (app not installed) surface
-	// synchronously, then clone in the background.
-	instID, err := r.gh.FindInstallationID(ctx, owner, repo)
-	if err != nil {
-		r.finish(key, err)
-		return err
+	select {
+	case r.cloneSem <- struct{}{}:
+	default:
+		r.finish(key, errTooManyConcurrentClones)
+		return errTooManyConcurrentClones
 	}
-	token, err := r.gh.InstallationToken(ctx, instID)
-	if err != nil {
-		r.finish(key, err)
-		return fmt.Errorf("installation token: %w", err)
-	}
-
-	go r.clone(key, owner, repo, token)
+	go func() {
+		defer func() { <-r.cloneSem }()
+		r.clone(key, owner, repo)
+	}()
 	return nil
 }
 
-func (r *ProjectRegistrar) clone(key, owner, repo, token string) {
+func (r *ProjectRegistrar) clone(key, owner, repo string) {
+	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Minute)
+	defer cancel()
+	instID, err := r.gh.FindInstallationID(ctx, owner, repo)
+	if err != nil {
+		r.finish(key, err)
+		return
+	}
+	token, err := r.gh.InstallationToken(ctx, instID)
+	if err != nil {
+		r.finish(key, fmt.Errorf("installation token: %w", err))
+		return
+	}
 	tokenFile, cleanup, err := r.cache.WriteTokenFile(token)
 	if err != nil {
 		r.finish(key, err)
 		return
 	}
 	defer cleanup()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
 	slog.Info("registration clone started", "repo", key)
 	r.finish(key, r.cache.CloneBare(ctx, owner, repo, tokenFile))
+}
+
+var filesystemPathPattern = regexp.MustCompile(`(^|[\s"'(=])/[^\s"')]+`)
+
+// publicCloneError is shown to console members, so it carries the failure
+// class without exposing server filesystem paths or credential material from
+// git stderr. URLs are preserved: their slashes follow a host character, not
+// whitespace or an opening quote/paren.
+func publicCloneError(err error) string {
+	const maxLen = 300
+	msg := strings.TrimSpace(github.RedactIssueField(err.Error()))
+	msg = filesystemPathPattern.ReplaceAllString(msg, `$1[path]`)
+	if len(msg) > maxLen {
+		msg = msg[:maxLen-len("…")] + "…"
+	}
+	return msg
 }
 
 func (r *ProjectRegistrar) finish(key string, err error) {
@@ -118,9 +148,10 @@ func (r *ProjectRegistrar) finish(key string, err error) {
 		return
 	}
 	if err != nil {
+		safeErr := publicCloneError(err)
 		st.State = "failed"
-		st.Error = err.Error()
-		slog.Warn("registration clone failed", "repo", key, "error", err)
+		st.Error = safeErr
+		slog.Warn("registration clone failed", "repo", key, "error", safeErr)
 		return
 	}
 	// Success — drop the pending entry; the disk scan now reports it ready.
@@ -128,20 +159,22 @@ func (r *ProjectRegistrar) finish(key string, err error) {
 	slog.Info("registration clone completed", "repo", key)
 }
 
-// ClearFailed drops failed entries so they stop cluttering the list and a
-// retry becomes possible.
-func (r *ProjectRegistrar) ClearFailed(key string) {
+// ClearFailed drops a failed entry so it stops cluttering the list. It
+// reports whether such an entry existed.
+func (r *ProjectRegistrar) ClearFailed(key string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if st, ok := r.pending[key]; ok && st.State == "failed" {
 		delete(r.pending, key)
+		return true
 	}
+	return false
 }
 
 // Remove unregisters a repository by deleting its bare clone.
-func (r *ProjectRegistrar) Remove(owner, repo string) error {
+func (r *ProjectRegistrar) Remove(ctx context.Context, owner, repo string) error {
 	if !cache.ValidRepoSlug(owner, repo) {
 		return fmt.Errorf("invalid repository slug")
 	}
-	return r.cache.RemoveClone(owner, repo)
+	return r.cache.RemoveClone(ctx, owner, repo)
 }

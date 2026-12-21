@@ -109,9 +109,9 @@ The Debian image builds the user's [Crush fork](https://github.com/andikapradana
 
 ## Admin console
 
-- `admin/` is the web console SPA: Vite 8 + Solid 2 + Tailwind 4 + Bun, mirroring story's structure. Shared components live in `admin/src/components/` (copied from story/ui — Table, Input, Select, Button, Chip, Alert, etc.). Verify with `cd admin && bun run lint && bun run typecheck && bun run build`.
-- Console API: `api/internal/handler/admin.go` under `/admin/api/*` — PIN auth with first-login setup (`MASTER_ADMIN_EMAIL` env bootstraps the master account; no email sending), members invite/remove, projects add (bare clone) /remove, jobs query, activity feed. Migration `007_admin_members`.
-- Production: `elyoraa-admin` nginx container (image `ghcr.io/andikapradanaarif/elyoraa-admin:<sha>`) binds `127.0.0.1:8091`, proxies `/admin/api/` to the `elyoraa` container over the external `elyoraa-net`; host nginx exposes it at `elyoraa-admin.lumavi.id`.
+- `admin/` is the web console SPA: Vite 8 + Solid 2 + Tailwind 4 + Bun, mirroring story's structure. Shared components live in `admin/src/components/` (copied from story/ui — Table, Input, Select, Button, Chip, Alert, etc.). Verify with `cd admin && bun run lint && bun run typecheck && bun run test && bun run build`.
+- Console API: `api/internal/handler/admin.go` under `/admin/api/*` — tokenized first PIN setup (`MASTER_ADMIN_EMAIL` plus `ADMIN_BOOTSTRAP_TOKEN`, or `ADMIN_TOKEN` fallback, bootstraps the master; invites use one-time setup tokens), members invite/remove, projects add (bare clone) /remove, jobs query, activity feed. Migrations `007_admin_members` and `008_admin_email_lower`.
+- Production: `elyoraa-admin` nginx container (image `ghcr.io/andikapradanaarif/elyoraa-admin:<sha>`) binds `127.0.0.1:8091`, proxies `/admin/api/` to the `elyoraa` container's unpublished internal `ADMIN_PORT` (default `8081`) over the external `elyoraa-net`; host nginx exposes it at `elyoraa-admin.lumavi.id`.
 
 ## Architecture
 

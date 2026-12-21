@@ -15,7 +15,10 @@ import (
 type Config struct {
 	CheckRuns               bool
 	ReviewThreadAck         bool          // post thread-visible lifecycle comments for auto-reviews (default true)
-	MasterAdminEmail        string        // console bootstrap account — first login sets the PIN
+	MasterAdminEmail        string        // console bootstrap account — first login requires a bootstrap token
+	AdminPort               string        // dedicated internal console API listener; empty or Port means public mux + proxy secret
+	AdminProxySecret        string        // required when the console shares the public listener
+	AdminBootstrapToken     string        // first PIN setup credential for MASTER_ADMIN_EMAIL; falls back to AdminToken
 	MentionAckMode          string        // "reaction" (default), "comment", or "disabled"
 	MentionBareCommands     bool          // opt-in strict leading bare-handle commands (default false)
 	CheckProgressInterval   time.Duration // minimum interval between in-progress Check Run updates (default 2m; 0 disables)
@@ -123,6 +126,11 @@ func LoadPort() string {
 func Load() (*Config, error) {
 	loadDotenv()
 
+	adminPort, adminPortSet := os.LookupEnv("ADMIN_PORT")
+	if !adminPortSet {
+		adminPort = "8081"
+	}
+
 	cfg := &Config{
 		Port:                   getEnv("PORT", "8080"),
 		DatabaseURL:            os.Getenv("DATABASE_URL"),
@@ -137,6 +145,9 @@ func Load() (*Config, error) {
 		CheckRuns:              getBool("GITHUB_CHECK_RUNS", false),
 		ReviewThreadAck:        getBool("REVIEW_THREAD_ACK", true),
 		MasterAdminEmail:       os.Getenv("MASTER_ADMIN_EMAIL"),
+		AdminPort:              adminPort,
+		AdminProxySecret:       os.Getenv("ADMIN_PROXY_SECRET"),
+		AdminBootstrapToken:    os.Getenv("ADMIN_BOOTSTRAP_TOKEN"),
 		MentionAckMode:         strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
 		MentionBareCommands:    getBool("MENTION_BARE_COMMANDS", false),
 		CheckProgressInterval:  getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
@@ -208,6 +219,12 @@ func Load() (*Config, error) {
 	}
 	if cfg.AdminToken == "" {
 		fmt.Fprintln(os.Stderr, "warning: ADMIN_TOKEN is unset — /jobs* and the metrics endpoint will return 404")
+	}
+	if cfg.DatabaseURL != "" && cfg.AdminConsoleOnPublicPort() && cfg.AdminProxySecret == "" {
+		return nil, fmt.Errorf("ADMIN_PROXY_SECRET is required when the admin console shares the public listener (set a separate ADMIN_PORT instead)")
+	}
+	if cfg.DatabaseURL != "" && cfg.MasterAdminEmail != "" && cfg.AdminBootstrapToken == "" && cfg.AdminToken == "" {
+		fmt.Fprintln(os.Stderr, "warning: MASTER_ADMIN_EMAIL is set without ADMIN_BOOTSTRAP_TOKEN or ADMIN_TOKEN — first-time master PIN setup will fail")
 	}
 	if cfg.RespondMaxActions < 1 {
 		return nil, fmt.Errorf("RESPOND_MAX_ACTIONS must be >= 1, got %d", cfg.RespondMaxActions)
@@ -352,4 +369,10 @@ func crushDataDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "share", "crush")
+}
+
+// AdminConsoleOnPublicPort reports whether console routes must share the
+// public webhook listener. The default is a separate internal ADMIN_PORT.
+func (c *Config) AdminConsoleOnPublicPort() bool {
+	return c.AdminPort == "" || c.AdminPort == c.Port
 }

@@ -14,6 +14,8 @@ export default function MembersPage() {
 	const [email, setEmail] = createSignal("");
 	const [error, setError] = createSignal("");
 	const [notice, setNotice] = createSignal("");
+	const [setupToken, setSetupToken] = createSignal("");
+	const [setupEmail, setSetupEmail] = createSignal("");
 	const [busy, setBusy] = createSignal(false);
 	const [loading, setLoading] = createSignal(true);
 
@@ -41,14 +43,26 @@ export default function MembersPage() {
 		setNotice("");
 		setBusy(true);
 		try {
-			await membersApi.invite(email().trim());
-			setNotice(`${email().trim()} invited — they set their PIN on first sign-in.`);
+			const invited = email().trim();
+			const res = await membersApi.invite(invited);
+			setSetupEmail(res.member.email);
+			setSetupToken(res.setup_token);
+			setNotice("");
 			setEmail("");
 			await load();
 		} catch (err) {
 			setError(err instanceof ApiError && err.body ? err.body : "invite failed");
 		} finally {
 			setBusy(false);
+		}
+	}
+
+	async function copySetupToken() {
+		try {
+			await navigator.clipboard.writeText(setupToken());
+			setNotice("Setup token copied.");
+		} catch {
+			setError("Copy failed — select and copy the token manually.");
 		}
 	}
 
@@ -116,6 +130,24 @@ export default function MembersPage() {
 		<div class="flex flex-col gap-4">
 			<h1 class="text-lg font-semibold text-ink">Members</h1>
 
+			<Show when={setupToken()}>
+				<Alert severity="warning" onClose={() => setSetupToken("")}>
+					<div class="flex flex-col gap-2">
+						<div>
+							<span class="font-medium">One-time setup token for {setupEmail()}.</span> Share it through a
+							trusted channel — it is shown only now and expires in 24 hours.
+						</div>
+						<div class="flex flex-wrap items-center gap-2">
+							<code class="max-w-full overflow-x-auto rounded-[2px] border border-warning-300 bg-white/70 px-2 py-1 font-mono text-xs select-all">
+								{setupToken()}
+							</code>
+							<Button variant="outlined" size="sm" onClick={() => void copySetupToken()}>
+								Copy
+							</Button>
+						</div>
+					</div>
+				</Alert>
+			</Show>
 			<Show when={notice()}>
 				<Alert severity="info">{notice()}</Alert>
 			</Show>
