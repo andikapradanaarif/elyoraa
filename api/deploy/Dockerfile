@@ -25,7 +25,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=crush-builder /out/crush /usr/local/bin/crush
 
-RUN useradd -m -s /bin/sh elyoraa
+RUN groupadd -g 10001 elyoraa && useradd -m -u 10001 -g 10001 -s /bin/sh elyoraa
 
 WORKDIR /app
 COPY --from=builder /build/elyoraa /app/elyoraa
@@ -41,13 +41,15 @@ RUN mkdir -p /home/elyoraa/.config/crush /home/elyoraa/.local/share/crush && \
 
 # Pre-create workspace, token, queue, and tmp dirs.
 RUN mkdir -p /var/lib/elyoraa/workspace /var/lib/elyoraa/tokens /var/lib/elyoraa/queue /tmp/elyoraa && \
-    chown -R elyoraa:elyoraa /var/lib/elyoraa /tmp/elyoraa
+    chown -R elyoraa:elyoraa /var/lib/elyoraa /tmp/elyoraa && \
+    chmod 700 /var/lib/elyoraa/tokens
 
 USER elyoraa
 ENV HOME=/home/elyoraa
 ENV XDG_CONFIG_HOME=/home/elyoraa/.config
+ENV TMPDIR=/tmp/elyoraa
 
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD sh -c 'PORT="${PORT:-8080}"; [ -f /app/.env ] && . /app/.env 2>/dev/null; curl -f "http://localhost:${PORT:-8080}/health"' || exit 1
+  CMD sh -c 'curl -f "http://localhost:${PORT:-8080}/health"' || exit 1
 ENTRYPOINT ["/app/entrypoint.sh"]

@@ -28,7 +28,7 @@ cat <<'RECOVERY_RESPONSE'
 ` + responseJSON + `
 RECOVERY_RESPONSE
 `
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	prompts := filepath.Join(dir, "prompts")
@@ -258,9 +258,6 @@ cat <<'RECOVERY_RESPONSE'
 ` + "```" + `
 RECOVERY_RESPONSE
 `
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
 	prompts := filepath.Join(dir, "prompts")
 	if err := os.Mkdir(prompts, 0755); err != nil {
 		t.Fatal(err)
@@ -286,7 +283,10 @@ RECOVERY_RESPONSE
 	runGit(t, worktree, "commit", "-m", "fixture")
 	p.head = strings.TrimSpace(runGitOutput(t, worktree, "rev-parse", "HEAD"))
 	p.base = p.head
-	t.Setenv("FIXTURE_REVIEW_HEAD", p.head)
+	script = strings.ReplaceAll(script, "${FIXTURE_REVIEW_HEAD}", p.head)
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin, PromptsDir: prompts, ReviewTimeout: 10 * time.Second, CrushAttemptTimeout: 5 * time.Second, CrushPreflightCheck: false, ReviewRecoveryAttempts: 1, ReviewRecoveryTimeout: 3 * time.Second}}
 	base := &domain.Output{Summary: "assessment", HighSeveritySweep: "checked", Comments: []domain.Comment{{CheckpointID: id, Path: "a.go", Line: 3, Severity: "high", RootCause: "missing mutex", Baseline: "base serializes writes", Body: "Concurrent cache writes panic", Verification: "two writes race"}}}
 	budget := testRecoveryBudget(1)

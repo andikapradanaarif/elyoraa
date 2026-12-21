@@ -102,16 +102,16 @@ func TestMalformedFreshOutputUsesTargetedRecoveryNotWholeRetry(t *testing.T) {
 	bin := filepath.Join(dir, "crush")
 	script := `#!/bin/sh
 set -eu
-cat >> "$COUNT_FILE" <<'EOF'
+cat >> __COUNT_FILE__ <<'EOF'
 x
 EOF
 printf 'not-json'
 `
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+	countFile := filepath.Join(dir, "count")
+	script = strings.ReplaceAll(script, "__COUNT_FILE__", shellQuote(countFile))
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	countFile := filepath.Join(dir, "count")
-	t.Setenv("COUNT_FILE", countFile)
 	pr := &github.PRInfo{Files: []*github.FileInfo{{Path: "a.go"}}}
 
 	// With bounded recovery available, malformed structure is localized damage:

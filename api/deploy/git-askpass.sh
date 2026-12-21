@@ -12,8 +12,21 @@ prompt=$1
 
 url=${prompt#*\'}     # text after the first quote
 url=${url%%\'*}       # ...up to the next quote
-rest=${url#*://}      # strip "scheme://" (unchanged if none)
-authority=${rest%%/*} # host[:port], possibly with userinfo
+
+# Only HTTPS may receive credentials. In particular, do not allow an http://
+# downgrade or a missing scheme to inherit the host check.
+case "$url" in
+  https://*) rest=${url#https://} ;;
+  *) rest= ;;
+esac
+
+# The authority ends at the first delimiter that can no longer be part of it.
+# Applying each strip in sequence is order-independent: delimiters after an
+# earlier delimiter disappear with that delimiter's suffix.
+authority=${rest%%/*}
+authority=${authority%%\?*}
+authority=${authority%%\#*}
+authority=${authority%%\\*}
 host=${authority##*@} # userinfo may itself contain @ — take the last segment
 host=${host%%:*}      # strip :port
 

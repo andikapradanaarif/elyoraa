@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -428,6 +429,27 @@ func TestSweepAndEvictionProtectSingleWorktree(t *testing.T) {
 	}
 }
 
+func TestKillableProcessGroupGuardsServer(t *testing.T) {
+	selfPID := os.Getpid()
+	selfPGID := syscall.Getpgrp()
+	for _, tc := range []struct {
+		name string
+		pid  int
+		pgid int
+		want bool
+	}{
+		{"server pid", selfPID, selfPGID + 1000, false},
+		{"server process group", selfPID + 1000, selfPGID, false},
+		{"init group", selfPID + 1000, 1, false},
+		{"kernel group", selfPID + 1000, 0, false},
+		{"isolated child group", selfPID + 1000, selfPGID + 1000, true},
+	} {
+		if got := killableProcessGroup(tc.pid, tc.pgid); got != tc.want {
+			t.Errorf("%s: killableProcessGroup(%d, %d) = %v, want %v", tc.name, tc.pid, tc.pgid, got, tc.want)
+		}
+	}
+}
+
 func TestConfiguredRegistry(t *testing.T) {
 	seed, _, _ := seedBareRepo(t, "o", "r")
 	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
@@ -445,5 +467,117 @@ func TestConfiguredRegistry(t *testing.T) {
 	}
 	if !c.IsCloned("o", "r") {
 		t.Fatal("clone not installed")
+	}
+}
+
+func TestGitEnvAllowlist(t *testing.T) {
+	for _, key := range []string{"DATABASE_URL", "POSTGRES_PASSWORD", "ADMIN_TOKEN", "MASTER_ADMIN_EMAIL", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_TOKEN", "GITHUB_WEBHOOK_SECRET", "GH_TOKEN", "GHCR_TOKEN", "OPENAI_API_KEY"} {
+		t.Setenv(key, "secret-value")
+	}
+	t.Setenv("PATH", "/test/bin")
+	t.Setenv("HTTPS_PROXY", "https://proxy.example")
+	c := New(t.TempDir(), "/askpass", t.TempDir(), "https://github.com")
+	env := c.gitEnv("token-file")
+	values := map[string]string{}
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		values[key] = value
+	}
+	for _, key := range []string{"DATABASE_URL", "POSTGRES_PASSWORD", "ADMIN_TOKEN", "MASTER_ADMIN_EMAIL", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_TOKEN", "GITHUB_WEBHOOK_SECRET", "GH_TOKEN", "GHCR_TOKEN", "OPENAI_API_KEY"} {
+		if _, ok := values[key]; ok {
+			t.Fatalf("git environment forwarded %s", key)
+		}
+	}
+	for key, want := range map[string]string{
+		"PATH":                   "/test/bin",
+		"HOME":                   "/nonexistent",
+		"HTTPS_PROXY":            "https://proxy.example",
+		"GIT_CONFIG_NOSYSTEM":    "1",
+		"GIT_CONFIG_GLOBAL":      "/dev/null",
+		"GIT_TERMINAL_PROMPT":    "0",
+		"GIT_ASKPASS":            "/askpass",
+		"ELYORAA_GIT_TOKEN_FILE": "token-file",
+		"ELYORAA_GIT_HOST":       "github.com",
+	} {
+		if values[key] != want {
+			t.Fatalf("git environment %s = %q, want %q (all env: %v)", key, values[key], want, env)
+		}
+	}
+}
+
+func TestTokenDirectoryPermissionsAndStartupSweep(t *testing.T) {
+	tokenDir := filepath.Join(t.TempDir(), "tokens")
+	if err := os.MkdirAll(tokenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := New(t.TempDir(), "", tokenDir, "")
+	stale := filepath.Join(tokenDir, "github-token-stale")
+	other := filepath.Join(tokenDir, "other-file")
+	for path := range map[string]bool{stale: true, other: true} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.SweepStaleTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("stale token survived startup sweep")
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatal("startup sweep removed an unrelated file")
+	}
+	info, err := os.Stat(tokenDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("token dir mode = %o, want 700", got)
+	}
+	tokenFile, cleanup, err := c.WriteTokenFile("token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
+		t.Fatal("token cleanup did not remove the token file")
+	}
+}
+
+func TestWorktreeRefValidation(t *testing.T) {
+	for _, ref := range []string{"-x", "", "abc", strings.Repeat("A", 40), strings.Repeat("g", 40)} {
+		if validWorktreeRef(ref) {
+			t.Fatalf("invalid ref %q accepted", ref)
+		}
+		if _, _, err := New(t.TempDir(), "", t.TempDir(), "").AddWorktree(t.Context(), "o", "r", 1, ref); err == nil {
+			t.Fatalf("AddWorktree accepted invalid ref %q", ref)
+		}
+	}
+	if !validWorktreeRef("HEAD") || !validWorktreeRef(strings.Repeat("a", 40)) || !validWorktreeRef(strings.Repeat("0123456789", 4)) {
+		t.Fatal("valid HEAD or lowercase hex SHA rejected")
+	}
+}
+
+func TestReadRepoFileOutputBound(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, _, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	preClone(t, c, seedDir, owner, repo)
+	oldLimit := readRepoFileLimit
+	readRepoFileLimit = 4
+	t.Cleanup(func() { readRepoFileLimit = oldLimit })
+	data, err := c.ReadRepoFile(t.Context(), owner, repo, ".elyoraa.yml")
+	if err == nil || !strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("oversized default-branch file was not bounded: len=%d err=%v data=%q", len(data), err, data)
+	}
+}
+
+func TestServerGitCommandHardening(t *testing.T) {
+	cmd := serverGitCommand(t.Context(), "-C", "repo", "status")
+	argv := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"core.hooksPath=/dev/null", "core.fsmonitor=false", "--no-pager"} {
+		if !strings.Contains(argv, want) {
+			t.Fatalf("server git argv missing %q: %v", want, cmd.Args)
+		}
 	}
 }

@@ -13,12 +13,16 @@ services:
     # the container stays down and every pending comment hangs until a human
     # notices; restart it so killed work requeues and webhooks keep landing.
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # Grace for SHUTDOWN_DRAIN_TIMEOUT plus HTTP shutdown — the default 10s
     # would SIGKILL mid-review. Keep >= the drain timeout you configure
     # (drain defaults to REVIEW_TIMEOUT, 30m).
     stop_grace_period: 35m
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       # Bind-mount the host repo directory into the container.
       # Clone repos to {WORKSPACE_HOST_PATH}/{owner}/{repo}.git on the host.
@@ -26,7 +30,7 @@ services:
       - ${WORKSPACE_HOST_PATH:?WORKSPACE_HOST_PATH must be set in .env}:/var/lib/elyoraa/workspace
       # Bind-mount the host's trusted Crush configuration so the CLI is authenticated.
       # Must be an absolute path (no ~).
-      - ${CRUSH_CONFIG_HOST_PATH:?CRUSH_CONFIG_HOST_PATH must be set in .env}:/home/elyoraa/.config/crush
+      - ${CRUSH_CONFIG_HOST_PATH:?CRUSH_CONFIG_HOST_PATH must be set in .env}:/home/elyoraa/.config/crush:ro
       # Crush persists provider credentials and selected models in its data directory.
       - ${CRUSH_DATA_HOST_PATH:?CRUSH_DATA_HOST_PATH must be set in .env}:/home/elyoraa/.local/share/crush
       # Queue + job-record persistence (QUEUE_BACKEND=file). Queued jobs and
@@ -37,6 +41,7 @@ services:
       - github-app-private-key
     tmpfs:
       - /tmp/elyoraa
+      - /var/lib/elyoraa/tokens:mode=0700,uid=10001,gid=10001
 
   # Web console (admin SPA): Solid app served by nginx, proxying /admin/api
   # to elyoraa. Requires DATABASE_URL (members live in Postgres) and
@@ -49,7 +54,7 @@ services:
     container_name: elyoraa-admin
     restart: unless-stopped
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     environment:
       API_UPSTREAM: http://elyoraa:8080
     depends_on:
@@ -57,14 +62,14 @@ services:
 
   # Optional Postgres for QUEUE_BACKEND=postgres (multi-replica / HA mode).
   # Enable with: docker compose --profile db up -d
-  # and set DATABASE_URL=postgres://elyoraa:${POSTGRES_PASSWORD:-changeme}@db:5432/elyoraa
+  # and set DATABASE_URL=postgres://elyoraa:${POSTGRES_PASSWORD}@db:5432/elyoraa
   # in .env. For production you probably want a managed Postgres instead.
   db:
     profiles: ["db"]
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: elyoraa
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       POSTGRES_DB: elyoraa
     volumes:
       - pg-data:/var/lib/postgresql/data

@@ -8,13 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -31,7 +35,11 @@ var crushDisabledTools = []string{
 	"read_mcp_resource", "map", "recall", "notebook_recall", "notebook_search",
 }
 
-func writeCrushConfig(dir string, repo *crushRepo, allowMemory bool) error {
+// writeCrushConfig writes the closed per-job tool policy. Remote mem0 is
+// deliberately not attached: one MEM0_API_KEY is not scoped by repository, and
+// a tool-name hook cannot enforce per-repo arguments. Until memory has server-
+// enforced repo isolation, it is unavailable to every job type.
+func writeCrushConfig(dir string, repo *crushRepo) error {
 	settings := map[string]any{}
 	settings["options"] = map[string]any{
 		"disabled_tools": crushDisabledTools,
@@ -45,30 +53,23 @@ func writeCrushConfig(dir string, repo *crushRepo, allowMemory bool) error {
 		"find_bugs_review": false, "fold_turns": false, "fold_segments": false,
 	}
 	allowed := []string{
-		"mcp__elyoraa__read_file", "mcp__elyoraa__list_files", "mcp__elyoraa__search", "mcp__elyoraa__git", "mcp__elyoraa__sync",
+		"mcp__elyoraa__read_file", "mcp__elyoraa__list_files", "mcp__elyoraa__search", "mcp__elyoraa__git",
 	}
-	extra := ""
 	if repo.progress != nil {
-		extra = "|mcp__elyoraa__checkpoint"
 		allowed = append(allowed, "mcp__elyoraa__checkpoint")
-	} else if allowMemory {
-		extra = "|mcp__mem0__*"
-		allowed = append(allowed, "mcp__mem0__search", "mcp__mem0__add")
+	} else {
+		allowed = append(allowed, "mcp__elyoraa__sync")
 	}
 	settings["permissions"] = map[string]any{"allowed_tools": allowed}
-	mcp := map[string]any{"elyoraa": map[string]any{
+	settings["mcp"] = map[string]any{"elyoraa": map[string]any{
 		"type": "http", "url": repo.url, "sessionless": true,
 		"headers": map[string]string{"Authorization": "Bearer " + repo.token},
 	}}
-	if key := os.Getenv("MEM0_API_KEY"); key != "" && allowMemory && repo.progress == nil {
-		mcp["mem0"] = map[string]any{"type": "http", "url": "https://mcp.mem0.ai/mcp", "headers": map[string]string{"Authorization": "Bearer $MEM0_API_KEY"}}
-	}
-	settings["mcp"] = mcp
 	// A closed tool boundary also covers new native tools in later fork builds
 	// and additional MCP servers in the user's trusted global configuration.
 	settings["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{
 		"name": "elyoraa-repository-only", "timeout": 5,
-		"command": `case "$CRUSH_TOOL_NAME" in mcp__elyoraa__read_file|mcp__elyoraa__list_files|mcp__elyoraa__search|mcp__elyoraa__git|mcp__elyoraa__sync` + extra + `) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
+		"command": `case "$CRUSH_TOOL_NAME" in ` + strings.Join(allowed, "|") + `) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
 	}}}
 
 	b, err := json.MarshalIndent(settings, "", "  ")
@@ -86,6 +87,7 @@ type crushRepo struct {
 	server           *http.Server
 	rootFS           *os.Root
 	sync             func(context.Context) error
+	syncCalls        atomic.Int64
 }
 
 func startCrushRepo(ctx context.Context, worktree string, sync func(context.Context) error) (*crushRepo, error) {
@@ -204,6 +206,9 @@ func (r *crushRepo) crushRepoTools() []any {
 	}
 	var tools []any
 	for _, d := range definitions {
+		if d.name == "sync" && r.progress != nil {
+			continue
+		}
 		if d.name == "git" && r.progress != nil {
 			d.description = "Only pinned PR content: [diff, BASE...HEAD, --, path] or [show, SHA:path] with the supplied base or head SHA. Optional offset continues a paginated diff."
 			d.properties["offset"] = map[string]string{"type": "integer"}
@@ -261,33 +266,78 @@ func crushSensitivePath(path string) bool {
 	return filepath.IsAbs(path)
 }
 
-func (r *crushRepo) read(path string, offset int64) (string, error) {
-	if crushSensitivePath(path) || offset < 0 {
-		return "", errors.New("path or offset is not allowed")
+// validatedRepoPath rejects traversal and ambiguous path syntax before any
+// cleaning. fs.ValidPath is deliberately evaluated on the slash-normalized raw
+// input: paths such as sub/link/../config must be rejected, not cleaned into a
+// seemingly benign descendant before the per-component symlink check.
+func validatedRepoPath(path string, allowEmpty bool) (string, error) {
+	if path == "" {
+		if allowEmpty {
+			return "", nil
+		}
+		return "", errors.New("path is required")
 	}
-	// Do not follow symlinks, even inside the root: a link can alias .env.
-	parts := strings.Split(filepath.ToSlash(filepath.Clean(path)), "/")
+	slash := filepath.ToSlash(path)
+	if !fs.ValidPath(slash) {
+		return "", errors.New("path is not allowed")
+	}
+	return filepath.Clean(path), nil
+}
+
+func validatedRepoFilePath(path string) (string, error) {
+	clean, err := validatedRepoPath(path, false)
+	if err != nil {
+		return "", err
+	}
+	if crushSensitivePath(clean) {
+		return "", errors.New("path is not allowed")
+	}
+	return clean, nil
+}
+
+// openRepoFile opens a regular repository file after proving that every
+// ancestor and the leaf are non-symlinks. The same validated path is used for
+// the checks and the open, so internal symlink aliases cannot redirect reads.
+func openRepoFile(root *os.Root, path string) (*os.File, fs.FileInfo, error) {
+	clean, err := validatedRepoFilePath(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	parts := strings.Split(filepath.ToSlash(clean), "/")
 	for i := range parts {
-		info, err := r.rootFS.Lstat(filepath.Join(parts[:i+1]...))
+		info, err := root.Lstat(filepath.Join(parts[:i+1]...))
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("symlinks are not allowed")
+			return nil, nil, errors.New("symlinks are not allowed")
 		}
 	}
-	f, err := r.rootFS.Open(path)
+	f, err := root.Open(clean)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errors.New("not a regular file")
+	}
+	return f, info, nil
+}
+
+func (r *crushRepo) read(path string, offset int64) (string, error) {
+	if offset < 0 {
+		return "", errors.New("path or offset is not allowed")
+	}
+	f, info, err := openRepoFile(r.rootFS, path)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("not a regular file")
-	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return "", err
 	}
@@ -297,6 +347,18 @@ func (r *crushRepo) read(path string, offset int64) (string, error) {
 		out += fmt.Sprintf("\n[truncated; read_file offset=%d to continue]", offset+int64(len(b)))
 	}
 	return out, err
+}
+
+var (
+	searchMaxPatternBytes   = 512
+	searchMaxScanBytes      = int64(32 << 20)
+	searchCallTimeout       = 15 * time.Second
+	searchBinaryPrefixBytes = 8192
+)
+
+func binaryFilePrefix(body string) bool {
+	n := min(len(body), searchBinaryPrefixBytes)
+	return strings.IndexByte(body[:n], 0) >= 0
 }
 
 func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) (string, error) {
@@ -324,8 +386,11 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 	case "read_file":
 		return r.read(p.Path, p.Offset)
 	case "sync":
-		if r.sync == nil {
+		if r.progress != nil || r.sync == nil {
 			return "", errors.New("sync unavailable")
+		}
+		if r.syncCalls.Add(1) > 2 {
+			return "", errors.New("sync call limit exceeded")
 		}
 		if err := r.sync(ctx); err != nil {
 			return "", err
@@ -337,24 +402,39 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 		}
 		return r.modelGit(ctx, p.Args)
 	case "list_files", "search":
-		if crushSensitivePath(p.Path) {
+		cleanPrefix, err := validatedRepoPath(p.Path, true)
+		if err != nil || crushSensitivePath(cleanPrefix) {
 			return "", errors.New("path is not allowed")
 		}
+		prefix := filepath.ToSlash(cleanPrefix)
+		if prefix == "." {
+			prefix = ""
+		}
 		var pattern *regexp.Regexp
-		var err error
+		searchCtx := ctx
+		cancel := context.CancelFunc(func() {})
 		if name == "search" {
+			if len(p.Pattern) > searchMaxPatternBytes {
+				return "", errors.New("search pattern is too long")
+			}
 			pattern, err = regexp.Compile(p.Pattern)
 			if err != nil {
 				return "", err
 			}
+			searchCtx, cancel = context.WithTimeout(ctx, searchCallTimeout)
 		}
+		defer cancel()
+
 		var out strings.Builder
 		count := 0
+		scanned := int64(0)
+		truncated := false
 		err = filepath.WalkDir(r.root, func(path string, entry os.DirEntry, walkErr error) error {
-			if err := ctx.Err(); err != nil {
+			if err := searchCtx.Err(); err != nil {
 				return err
 			}
-			if out.Len() >= 128<<10 || count >= 10000 {
+			if out.Len() >= 128<<10 || count >= 10000 || scanned >= searchMaxScanBytes {
+				truncated = true
 				return filepath.SkipAll
 			}
 			if walkErr != nil {
@@ -370,35 +450,52 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 				}
 				return nil
 			}
+			relSlash := filepath.ToSlash(rel)
+			inScope := prefix == "" || relSlash == prefix || strings.HasPrefix(relSlash, prefix+"/")
 			if entry.IsDir() {
+				ancestorOfScope := relSlash == "." || prefix != "" && strings.HasPrefix(prefix, relSlash+"/")
+				if !inScope && !ancestorOfScope {
+					return filepath.SkipDir
+				}
 				return nil
 			}
-			if !strings.HasPrefix(filepath.ToSlash(rel), p.Path) {
+			if !inScope {
 				return nil
 			}
 			count++
 			if pattern == nil {
-				fmt.Fprintln(&out, filepath.ToSlash(rel))
+				fmt.Fprintln(&out, relSlash)
 				return nil
 			}
 			body, err := r.read(rel, 0)
 			if err != nil {
 				return nil
 			}
+			scanned += int64(len(body))
+			if binaryFilePrefix(body) {
+				return nil
+			}
 			for i, line := range strings.Split(body, "\n") {
 				if pattern.MatchString(line) {
-					fmt.Fprintf(&out, "%s:%d:%s\n", filepath.ToSlash(rel), i+1, line)
+					fmt.Fprintf(&out, "%s:%d:%s\n", relSlash, i+1, line)
 					if out.Len() >= 128<<10 {
+						truncated = true
 						return filepath.SkipAll
 					}
 				}
 			}
 			return nil
 		})
-		if out.Len() >= 128<<10 || count >= 10000 {
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return out.String(), fmt.Errorf("search timed out: %w", err)
+			}
+			return out.String(), err
+		}
+		if truncated || out.Len() >= 128<<10 || count >= 10000 || scanned >= searchMaxScanBytes {
 			out.WriteString("\n[truncated; narrow the path prefix or search pattern]\n")
 		}
-		return out.String(), err
+		return out.String(), nil
 	default:
 		return "", errors.New("unknown repository tool")
 	}
@@ -410,8 +507,8 @@ func (r *crushRepo) git(ctx context.Context, args []string) (string, error) {
 	if len(args) == 0 {
 		return "", errors.New("git args required")
 	}
-	allowedCommands := map[string]bool{"diff": true, "show": true, "log": true, "status": true, "ls-files": true, "ls-tree": true, "rev-parse": true, "merge-base": true, "blame": true}
-	allowedFlags := map[string]bool{"--": true, "--stat": true, "--numstat": true, "--name-only": true, "--name-status": true, "--oneline": true, "--no-patch": true, "--patch": true, "--short": true, "--porcelain": true, "--all": true, "--first-parent": true, "--reverse": true, "--topo-order": true, "--raw": true, "-r": true, "-p": true, "--abbrev-ref": true, "--show-toplevel": true}
+	allowedCommands := map[string]bool{"diff": true, "show": true, "log": true, "status": true, "ls-files": true, "ls-tree": true, "rev-parse": true, "merge-base": true}
+	allowedFlags := map[string]bool{"--": true, "--stat": true, "--numstat": true, "--name-only": true, "--name-status": true, "--oneline": true, "--no-patch": true, "--patch": true, "--short": true, "--porcelain": true, "--all": true, "--first-parent": true, "--reverse": true, "--topo-order": true, "--raw": true, "-r": true, "-p": true, "--abbrev-ref": true}
 	if !allowedCommands[args[0]] {
 		return "", errors.New("git command is not allowed")
 	}
@@ -425,12 +522,69 @@ func (r *crushRepo) git(ctx context.Context, args []string) (string, error) {
 		if crushSensitivePath(arg) {
 			return "", errors.New("sensitive git path is not allowed")
 		}
-		// A show revision such as HEAD:.env must obey the same path policy.
-		if _, path, ok := strings.Cut(arg, ":"); ok && crushSensitivePath(path) {
-			return "", errors.New("sensitive git object path is not allowed")
+		// Every colon-delimited suffix must obey the path policy: index-stage
+		// revisions such as :0:.env.local otherwise hide the sensitive segment
+		// behind the first suffix.
+		for _, path := range strings.Split(arg, ":")[1:] {
+			if crushSensitivePath(path) {
+				return "", errors.New("sensitive git object path is not allowed")
+			}
 		}
 	}
-	return r.runReadOnlyGit(ctx, args)
+	out, err := r.runReadOnlyGit(ctx, args)
+	if err == nil && (args[0] == "ls-files" || args[0] == "ls-tree") {
+		out = filterSensitiveGitListing(args[0], out)
+	}
+	return out, err
+}
+
+func filterSensitiveGitListing(command, out string) string {
+	if out == "" {
+		return ""
+	}
+	trailingNewline := strings.HasSuffix(out, "\n")
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		path := line
+		if command == "ls-tree" {
+			if _, after, ok := strings.Cut(line, "\t"); ok {
+				path = after
+			}
+		}
+		if len(path) >= 2 && path[0] == '"' {
+			if unquoted, err := strconv.Unquote(path); err == nil {
+				path = unquoted
+			}
+		}
+		if !crushSensitivePath(path) {
+			kept = append(kept, line)
+		}
+	}
+	filtered := strings.Join(kept, "\n")
+	if trailingNewline && filtered != "" {
+		filtered += "\n"
+	}
+	return filtered
+}
+
+// isolateChildProcessGroup places a child in its own process group and makes
+// context cancellation SIGKILL that group. Without this, a child inherits the
+// server's process group and cleanup cannot distinguish it from other workers.
+func isolateChildProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if err == syscall.ESRCH {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
 }
 
 // Arguments must be validated by git above or fixed by the server.
@@ -445,6 +599,7 @@ func (r *crushRepo) runReadOnlyGit(ctx context.Context, args []string) (string, 
 		prefix = append(prefix, "--no-renames")
 	}
 	cmd := exec.CommandContext(ctx, "git", append(prefix, args[1:]...)...)
+	isolateChildProcessGroup(cmd)
 	cmd.Dir = r.root
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1"}
 	cmd.WaitDelay = time.Second

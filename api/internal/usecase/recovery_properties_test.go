@@ -191,7 +191,7 @@ func TestRecoveryToolsUseIsolatedPolicy(t *testing.T) {
 		stage, _ := p.stageRecovery(recoveryObjective{Kind: kind})
 		dir := t.TempDir()
 		repo := &crushRepo{progress: stage, url: "http://127.0.0.1:0/mcp", token: "fixture"}
-		if err := writeCrushConfig(dir, repo, false); err != nil {
+		if err := writeCrushConfig(dir, repo); err != nil {
 			t.Fatal(err)
 		}
 		cfg, err := os.ReadFile(filepath.Join(dir, "crush.json"))

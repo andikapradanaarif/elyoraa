@@ -7,18 +7,28 @@ import "regexp"
 // convinces it to copy a secret into its output, this is the last line of
 // defense before the content goes public.
 var secretPatterns = []*regexp.Regexp{
-	// PEM-encoded private keys (GitHub App key, TLS keys).
+	// PEM-encoded private keys (GitHub App key, TLS keys), complete or truncated.
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`),
+	// URLs with embedded credentials, including database URLs.
+	regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@`),
 	// GitHub tokens: PATs, OAuth, user-to-server, server-to-server, refresh, fine-grained.
 	regexp.MustCompile(`\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b`),
 	// Slack tokens.
 	regexp.MustCompile(`\bxox[bapors]-[A-Za-z0-9-]{10,}\b`),
-	// AWS access key IDs.
-	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
-	// OpenAI / Anthropic-style API keys.
-	regexp.MustCompile(`\bsk-(proj|ant)-[A-Za-z0-9_-]{16,}\b`),
-	// Crush CLI credentials.toml material.
-	regexp.MustCompile(`(?i)(access_token|refresh_token|session_token)\s*=\s*"[^"]{8,}"`),
+	// AWS temporary and long-lived access key IDs.
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+	// OpenRouter, OpenAI, Anthropic-style, Google, and mem0 API keys.
+	regexp.MustCompile(`sk-or-v1-[A-Za-z0-9_-]{16,}`),
+	regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`),
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`),
+	regexp.MustCompile(`m0-[A-Za-z0-9_-]{16,}`),
+	// JSON Web Tokens.
+	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+	// Bearer and Basic authorization material.
+	regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[A-Za-z0-9+/=._-]{8,}`),
+	// JSON/YAML/TOML key-value secrets, quoted or unquoted.
+	regexp.MustCompile(`(?i)["']?(?:access_token|refresh_token|session_token|api_key|secret|password|token)["']?\s*[:=]\s*[^\s#]{8,}`),
 }
 
 // redactSecrets replaces secret-shaped substrings with a marker. Applied to

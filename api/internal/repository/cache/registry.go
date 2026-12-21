@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -77,8 +76,7 @@ func (c *Cache) cloneAllowed(ctx context.Context, owner, repo, tokenFile string)
 	}
 	defer os.RemoveAll(dir)
 	remote := strings.TrimSuffix(c.baseURL, "/") + "/" + owner + "/" + repo + ".git"
-	cmd := exec.CommandContext(ctx, "git", "clone", "--bare", "--", remote, dir)
-	cmd.Env = c.gitEnv(tokenFile)
+	cmd := c.gitCommand(ctx, tokenFile, "clone", "--bare", "--", remote, dir)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("clone registered repository: %w", err)
 	}
