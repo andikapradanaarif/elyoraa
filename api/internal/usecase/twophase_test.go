@@ -57,7 +57,7 @@ echo '{"summary":"clean","comments":[]}'
 `
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
-	out, attempts, _, err := r.runCrush(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true)
 	if err != nil || attempts != 2 || !strings.Contains(out, "clean") {
 		t.Fatalf("out=%q attempts=%d err=%v", out, attempts, err)
 	}
@@ -72,7 +72,7 @@ echo 'the code seems fine, nothing to report'
 `
 	bin, dir = writeFakeCrush(t, script)
 	r = testCrushUsecase(bin, dir)
-	out, attempts, _, err = r.runCrush(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput)
+	out, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true)
 	if err == nil || attempts != 2 {
 		t.Fatalf("malformed output not bounded: out=%q attempts=%d err=%v", out, attempts, err)
 	}

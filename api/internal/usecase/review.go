@@ -1283,7 +1283,7 @@ const crushPreflightTimeout = 60 * time.Second
 // exec), recorded for calibration — pickup→finish includes retry backoffs
 // that would otherwise depress the measured lines-per-minute rate.
 func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error) (string, int, time.Duration, error) {
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil, false)
 }
 
 // runReviewCrush runs a review-phase Crush session: pinned read-only git
@@ -1300,15 +1300,18 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
 		return startReviewRepo(attemptCtx, worktree, j.BaseSHA, j.HeadSHA, changed)
 	}
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true)
 }
 
 // runCrushCore invokes the Crush CLI, retrying transient failures with
-// exponential backoff. Malformed validated output gets exactly one retry —
-// a simple format-repair attempt — and never more; validation failure is
-// fail-closed. It returns the combined output, the number of attempts used,
-// the final attempt's wall time, and the final error (if any).
-func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt) (string, int, time.Duration, error) {
+// exponential backoff. For review phases (boundedFormatRetry), malformed
+// validated output gets exactly one retry — a simple format-repair attempt —
+// and never more; validation failure is fail-closed. Other callers keep the
+// historical behavior of malformed output counting as an ordinary transient
+// failure across the full retry chain. It returns the combined output, the
+// number of attempts used, the final attempt's wall time, and the final
+// error (if any).
+func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool) (string, int, time.Duration, error) {
 	tmpDir, err := os.MkdirTemp("", "elyoraa-review-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -1423,7 +1426,14 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 		}
 		wait := r.backoff(attempt)
 		malformed := reason == "malformed output"
-		retryable := transient && attempt <= maxRetries || malformed && !malformedRetried
+		retryable := transient && attempt <= maxRetries
+		if malformed {
+			if boundedFormatRetry {
+				retryable = !malformedRetried
+			} else {
+				retryable = attempt <= maxRetries
+			}
+		}
 		if !retryable || ctx.Err() != nil {
 			if reason == "canceled" {
 				log.Info("crush run canceled", "output", tail)
