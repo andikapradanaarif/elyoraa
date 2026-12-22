@@ -42,73 +42,25 @@ func repeatedPath(prev *github.PreviousReview, head string, comments []domain.Co
 	return best
 }
 
-type stabilizationPlan struct {
-	Path      string `json:"path"`
-	Invariant string `json:"invariant"`
-	Check     string `json:"check"`
-}
-
-func stabilizationAdvice(prev *github.PreviousReview, head string, comments []domain.Comment, plan *stabilizationPlan) string {
-	if len(comments) == 0 {
+// convergenceAdvice is strictly post-discovery presentation: it is computed
+// only after the verdict is known and never reaches either model pass. When
+// a PR keeps requiring changes across consecutive revisions, the most useful
+// feedback is no longer another finding — it is the meta-signal that the
+// review loop is not converging. Threshold 0 disables the advisory.
+func convergenceAdvice(rounds int, prev *github.PreviousReview, head string, comments []domain.Comment, rejected bool, botHandle string) string {
+	if rounds <= 0 || !rejected {
 		return ""
 	}
-	focus := repeatedPath(prev, head, comments)
 	count := rejectionStreak(prev, head, "")
-	if focus == "" && count < 5 {
+	if count < rounds {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n### Before the next revision (advisory)\n")
-	if focus != "" {
-		fmt.Fprintf(&b, "Findings touched `%s` on at least %d consecutive revisions. ", strings.ReplaceAll(focus, "`", ""), rejectionStreak(prev, head, focus))
-		if plan != nil && plan.Path == focus && strings.TrimSpace(plan.Invariant) != "" && strings.TrimSpace(plan.Check) != "" && len(plan.Invariant)+len(plan.Check) <= 600 {
-			fmt.Fprintf(&b, "\n\n**Behavior to preserve** — %s\n\n**Regression test** — %s", plan.Invariant, plan.Check)
-		} else {
-			b.WriteString("Combine the reported cases into a parameterized regression test and check adjacent inputs against the same contract.")
-		}
+	b.WriteString("\n\n### Review convergence advisory\n")
+	fmt.Fprintf(&b, "This PR has now required changes across %d consecutive revisions. ", count)
+	if focus := repeatedPath(prev, head, comments); focus != "" {
+		fmt.Fprintf(&b, "Findings touched `%s` on at least %d consecutive rounds. ", strings.ReplaceAll(focus, "`", ""), rejectionStreak(prev, head, focus))
 	}
-	if count >= 5 {
-		if focus != "" {
-			b.WriteString("\n\n")
-		}
-		fmt.Fprintf(&b, "Elyoraa requested changes on at least %d consecutive revisions. Revisit the design before adding another special case. Keep the fix scoped to the original feature and move independent work to a separate PR.", count)
-	}
+	fmt.Fprintf(&b, "Consider narrowing the PR or splitting unrelated changes (`@%s /split`), and consolidate the fixes behind regression tests rather than continuing long back-and-forth rounds.", botHandle)
 	return b.String()
-}
-
-// Group only explicit matches within a file. Never lose a distinct trigger,
-// regression check or higher severity when combining related manifestations.
-func groupFindings(comments []domain.Comment) []domain.Comment {
-	type key struct{ path, cause string }
-	index := map[key]int{}
-	severity := map[string]int{"low": 1, "medium": 2, "high": 3}
-	out := make([]domain.Comment, 0, len(comments))
-	for _, c := range comments {
-		k := key{c.Path, normalizeCause(c.RootCause)}
-		i, ok := index[k]
-		if !ok || k.cause == "" {
-			index[k] = len(out)
-			out = append(out, c)
-			continue
-		}
-		group := &out[i]
-		if severity[c.Severity] > severity[group.Severity] {
-			group.Severity = c.Severity
-		}
-		group.Body += fmt.Sprintf("\n\n**Also at line %d** — %s", c.Line, c.Body)
-		if group.Baseline != c.Baseline {
-			group.Baseline += fmt.Sprintf("\n- Line %d — %s", c.Line, c.Baseline)
-		}
-		if group.Verification != c.Verification {
-			group.Verification += fmt.Sprintf("\n- Line %d — %s", c.Line, c.Verification)
-		}
-		if c.RegressionTest != "" && group.RegressionTest != c.RegressionTest {
-			if group.RegressionTest == "" {
-				group.RegressionTest = c.RegressionTest
-			} else {
-				group.RegressionTest += "\n- " + c.RegressionTest
-			}
-		}
-	}
-	return out
 }

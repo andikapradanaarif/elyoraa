@@ -532,6 +532,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	r.SizeRate = lpm
 	budget := budgetMinutesFor(u.cfg, rc)
 
+	mode := sizeGateModeFor(u.cfg, rc)
 	// Only read attributes when a manifest actually needs measuring.
 	measure := func(info *github.PRInfo) prSize {
 		excl := reviewExclusions(ctx, u.cache, r.Owner, r.Repo, rc.IgnoredPaths)
@@ -540,7 +541,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 			f.MetadataOnly = excl(f.Path)
 		}
 		s := estimatePRSizeWith(info, lpm, excl)
-		applyFileLimit(info, &s, u.cfg.MaxChangedFiles)
+		applyFileLimit(info, &s, u.cfg.MaxChangedFiles, mode == "deterministic")
 		return s
 	}
 	var size prSize
@@ -631,6 +632,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	if counterBased && st.changedFiles <= manifestLimit(u.cfg.MaxChangedFiles) && size.mayExceedBudget(lpm, budget) {
 		if info := u.gatePRInfo(ctx, r); info != nil {
 			size = measure(info)
+			counterBased = false
 		} else if !r.SizeOversize {
 			size.Effort += size.Files * maxFileOverhead
 			size.EstMinutes = (size.Effort + lpm - 1) / lpm
@@ -638,6 +640,51 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		r.SizeEstMinutes = size.EstMinutes
 		r.SizeLines = size.Additions + size.Deletions
 		r.SizeOversize = size.tooBig(budget)
+	}
+
+	if mode == "agent" {
+		// Topic cohesion matters more than raw size: every non-trivial PR is
+		// judged by the fast semantic gate, whether it is a small multi-topic
+		// change or a large-but-mechanical one. Only three outcomes bypass
+		// the gate at enqueue: trivially small (zero-cost fast path), truly
+		// unfetchable, or extreme effort with no mechanical excuse.
+		if trivialPR(size) {
+			return
+		}
+		// True GitHub manifest truncation means the PR cannot be fetched
+		// completely — no verdict is honest without the full file list.
+		// Counter-based truncation above the deterministic threshold is NOT
+		// evidence of API truncation, so use the raw count.
+		rawFiles := st.changedFiles
+		if prInfo != nil {
+			rawFiles = prInfo.ChangedFiles
+		}
+		apiTruncated := rawFiles > manifestLimit(u.cfg.MaxChangedFiles)
+		if !counterBased && prInfo != nil {
+			apiTruncated = apiTruncated || prInfo.FilesTruncated
+		}
+		if apiTruncated {
+			r.Type = "split"
+			return
+		}
+		// Extreme churn: counter-based estimates include generated files, so
+		// an apparent blowout earns one exact re-measure before the ceiling
+		// applies. When the fetch fails the gate re-measures in Process.
+		if counterBased && budget > 0 && size.Additions+size.Deletions > 5*budget*lpm {
+			if info := u.gatePRInfo(ctx, r); info != nil {
+				size = measure(info)
+				counterBased = false
+				r.SizeEstMinutes = size.EstMinutes
+				r.SizeLines = size.Additions + size.Deletions
+				r.SizeOversize = size.tooBig(budget)
+			}
+		}
+		if !counterBased && extremeChurn(size, budget) {
+			r.Type = "split"
+			return
+		}
+		r.Type = "gate"
+		return
 	}
 
 	if !r.SizeOversize {
@@ -649,19 +696,6 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		"files", size.Files, "additions", size.Additions, "deletions", size.Deletions,
 		"est_minutes", size.EstMinutes, "budget_minutes", budget,
 		"truncated", size.Truncated)
-
-	if sizeGateModeFor(u.cfg, rc) == "agent" {
-		// Nomination bands: triage is only worth a run near the boundary.
-		// Clearly-huge or truncated PRs go straight to the split proposal —
-		// no amount of "actually it's simple" rescues 3× budget or an
-		// unfetchably-large file list.
-		if size.Truncated || (budget > 0 && size.EstMinutes > 3*budget) {
-			r.Type = "split"
-			return
-		}
-		r.Type = "gate"
-		return
-	}
 	r.Type = "split"
 }
 

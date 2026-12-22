@@ -43,18 +43,13 @@ For EACH previous finding:
 5. Verify that the PR introduced the defect or violated a new contract. Keep pre-existing defects and speculative improvements out of blockers.
 6. Do not modify any files. Read-only inspection.
 
-{{if .Focus}}## Recurring changes in `{{.Focus}}`
-
-A file recurring across reviews does not imply a repeated defect. Finish the prior checks first. In the remaining time, identify one shared behavioral invariant in this file. Compare sibling operations on representative boundary inputs and try to disprove the suspected pattern. Suggest one compact parameterized test with inputs, operation, and expected observable result. Keep it within the PR's declared scope. Do not add new blockers based on recurrence or propose broader functionality. Omit stabilization if there is no common behavior.
-{{end}}
 ## Output format
 
 Return a JSON block inside ` ```json ` fences with this exact shape:
 
 ```json
 {
-	{{if .Focus}}"stabilization": {"path":"exact recurring path","invariant":"one behavior","check":"one table-driven test, at most 600 bytes combined"},
- {{end}}"prior_findings_status": [
+	"prior_findings_status": [
 		{
 			"path": "path/of/prior/finding.go",
 			"line": 42,

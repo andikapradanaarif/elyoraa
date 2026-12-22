@@ -597,11 +597,14 @@ func TestRenderGatePrompt(t *testing.T) {
 	}
 	for _, want := range []string{
 		"openapi.pb.go", "auth/session.go", "15", "verdict", "generated",
-		"git diff def456...abc123",
+		"def456...abc123",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("gate prompt missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "mcp__elyoraa__sync") || strings.Contains(out, "git log") {
+		t.Fatal("gate prompt must stay pinned read-only: no sync, no history")
 	}
 	if strings.Contains(out, "<no value>") {
 		t.Fatalf("prompt has unresolved template keys:\n%s", out)

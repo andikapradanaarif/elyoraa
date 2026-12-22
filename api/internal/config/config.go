@@ -51,24 +51,27 @@ type Config struct {
 	MaxChangedFiles       int
 	PRSizeGate            bool
 	PRReviewBudgetMinutes int
-	PRLinesPerMinute      int
-	LogLevel              string
-	MetricsPath           string
-	ReviewTimeout         time.Duration
-	CommentTimeout        time.Duration
-	HTTPReadTimeout       time.Duration
-	HTTPWriteTimeout      time.Duration
-	CrushMaxRetries       int
-	CrushRetryBackoffs    []time.Duration
-	CrushAttemptTimeout   time.Duration
-	CrushPreflightCheck   bool
-	MentionRouter         string        // "keywords" (default) or "agent"
-	SizeGateMode          string        // "deterministic" (default) or "agent"
-	RespondModel          string        // default CrushModel
-	RespondTimeout        time.Duration // default ReviewTimeout
-	RespondMaxActions     int
-	GateModel             string        // default RespondModel, then CrushModel
-	GateTimeout           time.Duration // triage-pass budget only; the job itself gets ReviewTimeout
+	// ReviewConvergenceRounds is the consecutive-rejection count that posts
+	// a post-discovery convergence advisory. 0 disables it.
+	ReviewConvergenceRounds int
+	PRLinesPerMinute        int
+	LogLevel                string
+	MetricsPath             string
+	ReviewTimeout           time.Duration
+	CommentTimeout          time.Duration
+	HTTPReadTimeout         time.Duration
+	HTTPWriteTimeout        time.Duration
+	CrushMaxRetries         int
+	CrushRetryBackoffs      []time.Duration
+	CrushAttemptTimeout     time.Duration
+	CrushPreflightCheck     bool
+	MentionRouter           string        // "keywords" (default) or "agent"
+	SizeGateMode            string        // "deterministic" (default) or "agent"
+	RespondModel            string        // default CrushModel
+	RespondTimeout          time.Duration // default ReviewTimeout
+	RespondMaxActions       int
+	GateModel               string        // default RespondModel, then CrushModel
+	GateTimeout             time.Duration // triage-pass budget only; the job itself gets ReviewTimeout
 	// AdminToken protects /jobs* and the metrics path. When empty, those
 	// endpoints return 404.
 	AdminToken string
@@ -137,63 +140,64 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Port:                  getEnv("PORT", "8080"),
-		DatabaseURL:           os.Getenv("DATABASE_URL"),
-		CrushBin:              getEnv("CRUSH_BIN", "crush"),
-		CrushConfigDir:        getEnv("CRUSH_CONFIG_DIR", crushConfigDir()),
-		CrushModel:            os.Getenv("CRUSH_MODEL"),
-		CrushDataDir:          getEnv("CRUSH_AUTH_DATA_DIR", crushDataDir()),
-		PromptsDir:            getEnv("PROMPTS_DIR", "/app/prompts"),
-		BotHandle:             getEnv("BOT_HANDLE", "elyoraa"),
-		TokenDir:              getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
-		WorkspaceBase:         getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
-		CheckRuns:             env.getBool("GITHUB_CHECK_RUNS", false),
-		ReviewThreadAck:       env.getBool("REVIEW_THREAD_ACK", true),
-		MasterAdminEmail:      os.Getenv("MASTER_ADMIN_EMAIL"),
-		AdminPort:             adminPort,
-		AdminProxySecret:      os.Getenv("ADMIN_PROXY_SECRET"),
-		AdminBootstrapToken:   os.Getenv("ADMIN_BOOTSTRAP_TOKEN"),
-		MentionAckMode:        strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
-		MentionBareCommands:   env.getBool("MENTION_BARE_COMMANDS", false),
-		CheckProgressInterval: env.getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
-		MaxConcurrentResponds: env.getInt("MAX_CONCURRENT_RESPONDS", 1),
-		RegisteredRepos:       os.Getenv("REGISTERED_REPOS"),
-		MaxConcurrentReviews:  env.getInt("MAX_CONCURRENT_REVIEWS", 2),
-		WorktreeTTLHours:      time.Duration(env.getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
-		WorkspaceDiskBudgetGB: env.getInt("WORKSPACE_DISK_BUDGET_GB", 0),
-		QueueBackend:          getEnv("QUEUE_BACKEND", "memory"),
-		QueueFilePath:         queueFilePath(),
-		QueueJobLease:         env.getDuration("QUEUE_JOB_LEASE", 0),
-		MaxPatchBytes:         env.getInt("MAX_PATCH_BYTES", 100_000),
-		MaxChangedFiles:       env.getInt("MAX_CHANGED_FILES", 50),
-		PRSizeGate:            env.getBool("PR_SIZE_GATE", true),
-		PRReviewBudgetMinutes: env.getInt("PR_REVIEW_BUDGET_MINUTES", 15),
-		PRLinesPerMinute:      env.getInt("PR_LINES_PER_MINUTE", 100),
-		LogLevel:              getEnv("LOG_LEVEL", "info"),
-		MetricsPath:           getEnv("METRICS_PATH", "/metrics"),
-		ReviewTimeout:         env.getDuration("REVIEW_TIMEOUT", 30*time.Minute),
-		CommentTimeout:        env.getDuration("COMMENT_TIMEOUT", time.Minute),
-		HTTPReadTimeout:       env.getDuration("HTTP_READ_TIMEOUT", 10*time.Second),
-		HTTPWriteTimeout:      env.getDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
-		CrushMaxRetries:       env.getInt("CRUSH_MAX_RETRIES", 3),
-		CrushRetryBackoffs:    env.getDurationList("CRUSH_RETRY_BACKOFFS", []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}),
-		CrushAttemptTimeout:   env.getDuration("CRUSH_ATTEMPT_TIMEOUT", 0),
-		CrushPreflightCheck:   env.getBool("CRUSH_PREFLIGHT_CHECK", true),
-		MentionRouter:         getEnv("MENTION_ROUTER", "keywords"),
-		SizeGateMode:          getEnv("SIZE_GATE_MODE", "deterministic"),
-		RespondModel:          getEnv("RESPOND_MODEL", ""),
-		RespondTimeout:        env.getDuration("RESPOND_TIMEOUT", 0),
-		RespondMaxActions:     env.getInt("RESPOND_MAX_ACTIONS", 4),
-		GateModel:             getEnv("GATE_MODEL", ""),
-		GateTimeout:           env.getDuration("GATE_TIMEOUT", 5*time.Minute),
-		AdminToken:            os.Getenv("ADMIN_TOKEN"),
-		MentionRateLimit:      env.getInt("MENTION_RATE_LIMIT", 20),
-		MentionRateWindow:     env.getDuration("MENTION_RATE_WINDOW", time.Hour),
-		ShutdownDrainTimeout:  env.getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
-		WebhookMaxBytes:       int64(env.getInt("WEBHOOK_MAX_BYTES", 5<<20)),
-		AuditRetentionDays:    env.getInt("AUDIT_RETENTION_DAYS", 30),
-		DailyJobCapPerRepo:    env.getInt("DAILY_JOB_CAP_PER_REPO", 0),
-		Paused:                env.getBool("ELYORAA_PAUSED", false),
+		Port:                    getEnv("PORT", "8080"),
+		DatabaseURL:             os.Getenv("DATABASE_URL"),
+		CrushBin:                getEnv("CRUSH_BIN", "crush"),
+		CrushConfigDir:          getEnv("CRUSH_CONFIG_DIR", crushConfigDir()),
+		CrushModel:              os.Getenv("CRUSH_MODEL"),
+		CrushDataDir:            getEnv("CRUSH_AUTH_DATA_DIR", crushDataDir()),
+		PromptsDir:              getEnv("PROMPTS_DIR", "/app/prompts"),
+		BotHandle:               getEnv("BOT_HANDLE", "elyoraa"),
+		TokenDir:                getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
+		WorkspaceBase:           getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
+		CheckRuns:               env.getBool("GITHUB_CHECK_RUNS", false),
+		ReviewThreadAck:         env.getBool("REVIEW_THREAD_ACK", true),
+		MasterAdminEmail:        os.Getenv("MASTER_ADMIN_EMAIL"),
+		AdminPort:               adminPort,
+		AdminProxySecret:        os.Getenv("ADMIN_PROXY_SECRET"),
+		AdminBootstrapToken:     os.Getenv("ADMIN_BOOTSTRAP_TOKEN"),
+		MentionAckMode:          strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
+		MentionBareCommands:     env.getBool("MENTION_BARE_COMMANDS", false),
+		CheckProgressInterval:   env.getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
+		MaxConcurrentResponds:   env.getInt("MAX_CONCURRENT_RESPONDS", 1),
+		RegisteredRepos:         os.Getenv("REGISTERED_REPOS"),
+		MaxConcurrentReviews:    env.getInt("MAX_CONCURRENT_REVIEWS", 2),
+		WorktreeTTLHours:        time.Duration(env.getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
+		WorkspaceDiskBudgetGB:   env.getInt("WORKSPACE_DISK_BUDGET_GB", 0),
+		QueueBackend:            getEnv("QUEUE_BACKEND", "memory"),
+		QueueFilePath:           queueFilePath(),
+		QueueJobLease:           env.getDuration("QUEUE_JOB_LEASE", 0),
+		MaxPatchBytes:           env.getInt("MAX_PATCH_BYTES", 100_000),
+		MaxChangedFiles:         env.getInt("MAX_CHANGED_FILES", 50),
+		PRSizeGate:              env.getBool("PR_SIZE_GATE", true),
+		PRReviewBudgetMinutes:   env.getInt("PR_REVIEW_BUDGET_MINUTES", 15),
+		ReviewConvergenceRounds: env.getInt("REVIEW_CONVERGENCE_ROUNDS", 3),
+		PRLinesPerMinute:        env.getInt("PR_LINES_PER_MINUTE", 100),
+		LogLevel:                getEnv("LOG_LEVEL", "info"),
+		MetricsPath:             getEnv("METRICS_PATH", "/metrics"),
+		ReviewTimeout:           env.getDuration("REVIEW_TIMEOUT", 30*time.Minute),
+		CommentTimeout:          env.getDuration("COMMENT_TIMEOUT", time.Minute),
+		HTTPReadTimeout:         env.getDuration("HTTP_READ_TIMEOUT", 10*time.Second),
+		HTTPWriteTimeout:        env.getDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
+		CrushMaxRetries:         env.getInt("CRUSH_MAX_RETRIES", 3),
+		CrushRetryBackoffs:      env.getDurationList("CRUSH_RETRY_BACKOFFS", []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}),
+		CrushAttemptTimeout:     env.getDuration("CRUSH_ATTEMPT_TIMEOUT", 0),
+		CrushPreflightCheck:     env.getBool("CRUSH_PREFLIGHT_CHECK", true),
+		MentionRouter:           getEnv("MENTION_ROUTER", "keywords"),
+		SizeGateMode:            getEnv("SIZE_GATE_MODE", "deterministic"),
+		RespondModel:            getEnv("RESPOND_MODEL", ""),
+		RespondTimeout:          env.getDuration("RESPOND_TIMEOUT", 0),
+		RespondMaxActions:       env.getInt("RESPOND_MAX_ACTIONS", 4),
+		GateModel:               getEnv("GATE_MODEL", ""),
+		GateTimeout:             env.getDuration("GATE_TIMEOUT", 5*time.Minute),
+		AdminToken:              os.Getenv("ADMIN_TOKEN"),
+		MentionRateLimit:        env.getInt("MENTION_RATE_LIMIT", 20),
+		MentionRateWindow:       env.getDuration("MENTION_RATE_WINDOW", time.Hour),
+		ShutdownDrainTimeout:    env.getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
+		WebhookMaxBytes:         int64(env.getInt("WEBHOOK_MAX_BYTES", 5<<20)),
+		AuditRetentionDays:      env.getInt("AUDIT_RETENTION_DAYS", 30),
+		DailyJobCapPerRepo:      env.getInt("DAILY_JOB_CAP_PER_REPO", 0),
+		Paused:                  env.getBool("ELYORAA_PAUSED", false),
 
 		GitBaseURL:     getEnv("GIT_BASE_URL", ""),
 		GitAskpassPath: getEnv("GIT_ASKPASS_PATH", "/app/git-askpass.sh"),
@@ -282,6 +286,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.CheckProgressInterval < 0 {
 		return nil, fmt.Errorf("CHECK_PROGRESS_INTERVAL must be >= 0, got %s", cfg.CheckProgressInterval)
+	}
+	if cfg.ReviewConvergenceRounds < 0 {
+		return nil, fmt.Errorf("REVIEW_CONVERGENCE_ROUNDS must be >= 0, got %d", cfg.ReviewConvergenceRounds)
 	}
 
 	appID, err := getInt64("GITHUB_APP_ID")

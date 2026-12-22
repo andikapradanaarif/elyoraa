@@ -282,7 +282,7 @@ echo '{"prior_findings_status":[{"path":"store.go","line":9,"status":"still_pres
 	review := &domain.Output{}
 	observation := queue.ReviewAttempt{}
 
-	_, ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, review, "", &observation)
+	ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, review, "", &observation)
 	if !ok {
 		t.Fatal("reconcile failed")
 	}
