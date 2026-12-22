@@ -217,7 +217,8 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 	if findingsAt < 0 || followupsAt < 0 || verdictAt < 0 || sizeAt < 0 || pubAt < 0 {
 		t.Fatalf("missing sections:\n%s", body)
 	}
-	if !(findingsAt < followupsAt && followupsAt < verdictAt && verdictAt < sizeAt && sizeAt < pubAt) {
+	ordered := findingsAt < followupsAt && followupsAt < verdictAt && verdictAt < sizeAt && sizeAt < pubAt
+	if !ordered {
 		t.Fatalf("section order wrong: findings=%d followups=%d verdict=%d size=%d pub=%d\n%s",
 			findingsAt, followupsAt, verdictAt, sizeAt, pubAt, body)
 	}
