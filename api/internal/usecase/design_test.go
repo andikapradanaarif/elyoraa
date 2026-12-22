@@ -101,6 +101,28 @@ func TestPinnedReviewGitPolicy(t *testing.T) {
 	if !strings.Contains(first, "[truncated; continue with offset=") {
 		t.Fatalf("large diff was not paged: %d bytes", len(first))
 	}
+	// Walking the continuation offsets must reassemble the complete diff —
+	// a silently truncated first read would lose the tail additions.
+	var assembled string
+	for offset := int64(0); ; {
+		page, err := pinned.reviewGit(t.Context(), []string{"diff", base + "..." + head, "--", "a.sql"}, offset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := "\n[truncated; continue with offset="
+		idx := strings.LastIndex(page, marker)
+		if idx < 0 {
+			assembled += page
+			break
+		}
+		assembled += page[:idx]
+		if n, err := fmt.Sscanf(page[idx+len(marker):], "%d]", &offset); n != 1 || err != nil {
+			t.Fatalf("bad continuation hint in %q", page[idx:])
+		}
+	}
+	if lines := strings.Count(assembled, "+some data"); lines != 16000 {
+		t.Fatalf("paged diff incomplete: got %d additions, want 16000", lines)
+	}
 	// History, blame, and arbitrary revisions are unreachable.
 	for _, args := range [][]string{
 		{"log", "--oneline"},

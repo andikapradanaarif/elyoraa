@@ -560,6 +560,12 @@ func (r *crushRepo) runReadOnlyGit(ctx context.Context, args []string) (string, 
 		// +1 keeps oversize files distinguishable from exact-boundary reads.
 		out.limit = (2 << 20) + 1
 	}
+	if r.pinned() && args[0] == "diff" && len(args) == 4 {
+		// Pinned review diffs are byte-paged by reviewGit, which needs the
+		// whole patch (or a detectable overflow) rather than a silently
+		// truncated 128 KiB prefix.
+		out.limit = (1 << 20) + 1
+	}
 	cmd.Stdout, cmd.Stderr = out, out
 	err := cmd.Run()
 	return out.String(), err
