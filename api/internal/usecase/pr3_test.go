@@ -379,3 +379,205 @@ func TestCheckControllerSerializesConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+// A rejected /accept must be feedback-only intake: it neither claims a review
+// slot nor cancels the in-flight split whose proposal generation is running.
+func TestRejectedAcceptDoesNotCancelInFlightSplit(t *testing.T) {
+	var comments int
+	var lastBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/issues/7/comments":
+			var payload struct{ Body string }
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			lastBody = payload.Body
+			comments++
+			_, _ = fmt.Fprint(w, `{"id":1}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := p2Config()
+	cfg.CommentTimeout = 5 * time.Second
+	u := testWebhookUsecase(cfg)
+	u.gh = fixtureClient(t, srv.URL)
+	store := &recordingStore{}
+	u.store = store
+
+	// Seed the in-flight split job a maintainer started moments ago.
+	split := autoJob()
+	split.Type = "split"
+	split.Origin = domain.OriginDispatched
+	splitCtx, _, ok := u.d.TryStart(t.Context(), split)
+	if !ok {
+		t.Fatal("could not seed split job")
+	}
+
+	j := autoJob()
+	j.InstallationID = 1
+	j.DeliveryID = "accept-mention"
+	j.TriggerKind = "issue_comment"
+	j.TriggerID = 99
+	j.TriggerComment = "@elyoraa /accept"
+	j.TriggerAuthor = "alice"
+	j.TriggerAssociation = "MEMBER"
+	j.Origin = domain.OriginMentionKeyword
+	u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, bigPRInfo(), sizeStats{})
+
+	if _, err := u.enqueueReview(t.Context(), j, nil, domain.RepoConfig{}); err != nil {
+		t.Fatalf("rejected accept should be a completed intake outcome, got %v", err)
+	}
+	select {
+	case <-splitCtx.Done():
+		t.Fatal("rejected accept cancelled the in-flight split")
+	default:
+	}
+	if comments != 1 || !strings.Contains(lastBody, "No issues created") {
+		t.Fatalf("expected one deterministic rejection comment, got %d body=%q", comments, lastBody)
+	}
+	if u.d.Active() != 1 {
+		t.Fatalf("rejected accept claimed a slot: active=%d", u.d.Active())
+	}
+	if len(store.statuses) == 0 || store.statuses[len(store.statuses)-1] != "completed" {
+		t.Fatalf("delivery not marked completed: %v", store.statuses)
+	}
+}
+
+// Inline mention acknowledgements are deferred until after durable queue
+// admission: a queue-full drop must never leave a stranded "I'll post the
+// result here" reply in the thread.
+func TestInlineAckDeferredUntilAdmission(t *testing.T) {
+	var mu sync.Mutex
+	var inlineBodies []string
+	var issueComments int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case p == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case p == "/repos/o/r/pulls/7/comments" && r.Method == http.MethodPost:
+			var payload struct{ Body string }
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			inlineBodies = append(inlineBodies, payload.Body)
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"id":88}`)
+		case p == "/repos/o/r/issues/7/comments":
+			mu.Lock()
+			issueComments++
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"id":99}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	inlineJob := func(delivery string) domain.Review {
+		j := autoJob()
+		j.InstallationID = 1
+		j.DeliveryID = delivery
+		j.Type = "respond"
+		j.JobKey = "respond/o/r/7/" + delivery
+		j.TriggerKind = "pr_review_comment"
+		j.TriggerID = 55
+		j.TriggerThreadRootID = 55
+		j.TriggerCommentID = 55
+		j.TriggerComment = "@elyoraa what does this do?"
+		j.TriggerAuthor = "alice"
+		j.TriggerAssociation = "MEMBER"
+		return j
+	}
+
+	// Success path: admitted inline mention receives exactly one threaded ack.
+	cfg := p2Config()
+	cfg.CommentTimeout = 5 * time.Second
+	u := testWebhookUsecase(cfg)
+	u.gh = fixtureClient(t, srv.URL)
+	u.store = &recordingStore{}
+	if _, err := u.enqueueReview(t.Context(), inlineJob("d1"), nil, domain.RepoConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(inlineBodies) != 1 || !strings.Contains(inlineBodies[0], "request received") || issueComments != 0 {
+		t.Fatalf("admitted inline mention: replies=%q issue-comments=%d", inlineBodies, issueComments)
+	}
+	mu.Unlock()
+
+	// Queue-full path: the drop must not leave any ack reply behind.
+	cfg2 := p2Config()
+	cfg2.CommentTimeout = 5 * time.Second
+	q := queue.New(1, nil, nil, 1)
+	if !q.Submit(t.Context(), autoJob()) {
+		t.Fatal("could not fill queue")
+	}
+	u2 := testWebhookUsecase(cfg2)
+	u2.gh = fixtureClient(t, srv.URL)
+	u2.q = q
+	u2.store = &recordingStore{}
+	beforeReplies := len(inlineBodies)
+	_, err := u2.enqueueReview(t.Context(), inlineJob("d2"), nil, domain.RepoConfig{})
+	if !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("expected ErrQueueFull, got %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, body := range inlineBodies[beforeReplies:] {
+		if strings.Contains(body, "request received") {
+			t.Fatalf("queue-full inline mention left an ack promise behind: %q", body)
+		}
+	}
+	// The single queue-full feedback note may itself be threaded — that is
+	// the one truthful user-facing outcome.
+	if len(inlineBodies) != beforeReplies+1 || !strings.Contains(inlineBodies[len(inlineBodies)-1], "wasn't queued") {
+		t.Fatalf("expected exactly one queue-full feedback reply: %q", inlineBodies[beforeReplies:])
+	}
+}
+
+// Verdict evidence must survive publication even when the model writes a
+// very long summary: prose is trimmed, findings/structure are not.
+func TestFitReviewBodyProtectsFindings(t *testing.T) {
+	finding := "#### `high` — sql injection in query builder\nverified evidence"
+	tail := "\n\n### Additional verified findings\n" + finding + "\n\n<!-- elyoraa-verdict -->"
+	prose := strings.Repeat("prose ", 20000) // ~120 KB of model prose
+	got := fitReviewBody(prose, "", tail)
+	if len(got) > github.MaxOutboundBodyBytes {
+		t.Fatalf("body len=%d exceeds cap", len(got))
+	}
+	if !strings.Contains(got, finding) {
+		t.Fatal("blocking finding dropped by body budgeting")
+	}
+	if !strings.Contains(got, "review summary truncated") {
+		t.Fatal("missing prose truncation notice")
+	}
+
+	// Pathological case: structural sections nearly fill the cap — prose is
+	// dropped entirely rather than displacing evidence.
+	bigTail := strings.Repeat("f", github.MaxOutboundBodyBytes-400)
+	got = fitReviewBody("some prose", "", bigTail)
+	if strings.Contains(got, "some prose") {
+		t.Fatal("prose displaced evidence in a nearly-full body")
+	}
+	if len(got) > github.MaxOutboundBodyBytes {
+		t.Fatalf("structural body len=%d exceeds cap", len(got))
+	}
+
+	// Small bodies pass through unchanged.
+	if got := fitReviewBody("short", "pre:", ":tail"); got != "pre:short:tail" {
+		t.Fatalf("small body mutated: %q", got)
+	}
+	// Multibyte prose is never split mid-rune.
+	mb := strings.Repeat("héllo wörld ", 6000)
+	got = fitReviewBody(mb, "", tail)
+	for _, r := range got {
+		if r == 0xFFFD {
+			t.Fatal("replacement rune indicates split UTF-8 sequence")
+		}
+	}
+}

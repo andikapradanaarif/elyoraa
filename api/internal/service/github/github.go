@@ -308,12 +308,12 @@ func (c *Client) PostReview(ctx context.Context, installationID int64, owner, re
 			Path: go_github.Ptr(cm.Path),
 			Line: go_github.Ptr(cm.Line),
 			Side: go_github.Ptr("RIGHT"),
-			Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(cm.Body))),
+			Body: go_github.Ptr(TruncateGitHubBody(redactSecrets(cm.Body))),
 		})
 	}
 
 	posted, _, err := client.PullRequests.CreateReview(ctx, owner, repo, number, &go_github.PullRequestReviewRequest{
-		Body:     go_github.Ptr(redactSecrets(TruncateGitHubBody(summary))),
+		Body:     go_github.Ptr(TruncateGitHubBody(redactSecrets(summary))),
 		Event:    go_github.Ptr(state),
 		Comments: draftComments,
 		CommitID: go_github.Ptr(headSHA),
@@ -550,7 +550,7 @@ func (c *Client) CreateIssue(ctx context.Context, installationID int64, owner, r
 
 	req := &go_github.IssueRequest{
 		Title: go_github.Ptr(redactSecrets(title)),
-		Body:  go_github.Ptr(redactSecrets(TruncateGitHubBody(body))),
+		Body:  go_github.Ptr(TruncateGitHubBody(redactSecrets(body))),
 	}
 	if len(labels) > 0 {
 		redactedLabels := make([]string, len(labels))
@@ -768,7 +768,9 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 				first = matches[0]
 			}
 			if resp.LastPage <= 1 {
-				reviews = matches
+				// The complete history is already in firstPageMatches. Leave
+				// reviews empty so the fallback below assigns it exactly once;
+				// duplicating the page would corrupt round/finding alignment.
 				break
 			}
 			if resp.LastPage > 4 {
@@ -946,7 +948,7 @@ func boundedFeedback(s string, limit int) string {
 // PostPendingComment posts a temporary "Review in progress…" issue comment.
 func (c *Client) PostPendingComment(ctx context.Context, installationID int64, owner, repo string, number int, body string) (int64, error) {
 	client := c.installationClient(ctx, installationID)
-	cm, _, err := client.Issues.CreateComment(ctx, owner, repo, number, &go_github.IssueComment{Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(body)))})
+	cm, _, err := client.Issues.CreateComment(ctx, owner, repo, number, &go_github.IssueComment{Body: go_github.Ptr(TruncateGitHubBody(redactSecrets(body)))})
 	if err != nil {
 		return 0, fmt.Errorf("create pending comment: %w", err)
 	}
@@ -956,7 +958,7 @@ func (c *Client) PostPendingComment(ctx context.Context, installationID int64, o
 // EditComment updates an existing issue/PR comment.
 func (c *Client) EditComment(ctx context.Context, installationID int64, owner, repo string, commentID int64, body string) error {
 	client := c.installationClient(ctx, installationID)
-	_, _, err := client.Issues.EditComment(ctx, owner, repo, commentID, &go_github.IssueComment{Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(body)))})
+	_, _, err := client.Issues.EditComment(ctx, owner, repo, commentID, &go_github.IssueComment{Body: go_github.Ptr(TruncateGitHubBody(redactSecrets(body)))})
 	if err != nil {
 		return fmt.Errorf("edit comment: %w", err)
 	}

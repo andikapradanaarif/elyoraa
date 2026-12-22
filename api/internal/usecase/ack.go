@@ -77,11 +77,17 @@ func (u *WebhookUsecase) acknowledgeMention(ctx context.Context, j *domain.Revie
 	if j.DeliveryID != "" {
 		body += "\n<!-- elyoraa-ack:" + fingerprint(j.DeliveryID)[:16] + " -->"
 	}
-	replyTo := j.TriggerThreadRootID
-	if j.TriggerKind != "pr_review_comment" {
-		replyTo = 0
+	if j.TriggerKind == "pr_review_comment" && j.TriggerThreadRootID != 0 {
+		// Inline acknowledgements cannot join the pending-comment lifecycle:
+		// the final respond reply is a new threaded comment, so nothing would
+		// ever edit or delete the acknowledgement. Posting it before durable
+		// queue admission would leave a visible "I'll post the result here"
+		// promise even when admission then fails. Defer it until admission
+		// succeeds; workers never consume the reply's ID.
+		j.AckState = "deferred"
+		return
 	}
-	id, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, replyTo, body)
+	id, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, 0, body)
 	if err != nil {
 		j.AckState = "unavailable"
 		if u.metrics != nil {
@@ -93,9 +99,38 @@ func (u *WebhookUsecase) acknowledgeMention(ctx context.Context, j *domain.Revie
 	}
 	j.AckState = "comment"
 	j.AckAt = time.Now()
-	if replyTo == 0 {
-		j.PendingCommentID = id
+	j.PendingCommentID = id
+	if u.metrics != nil {
+		u.metrics.IncMentionAck("comment")
+		u.metrics.RecordMentionAckDuration(time.Since(start))
 	}
+}
+
+// postDeferredInlineAck publishes the inline acknowledgement once durable
+// queue admission has succeeded — never on a queue-full drop, where the
+// queue-full feedback is the single source of truth.
+func (u *WebhookUsecase) postDeferredInlineAck(ctx context.Context, j *domain.Review) {
+	if j == nil || j.AckState != "deferred" || u.gh == nil {
+		return
+	}
+	start := time.Now()
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(u.cfg.CommentTimeout, 5*time.Second))
+	defer cancel()
+	body := ackFallbackBody + "\n\n" + inProgressMarker
+	if j.DeliveryID != "" {
+		body += "\n<!-- elyoraa-ack:" + fingerprint(j.DeliveryID)[:16] + " -->"
+	}
+	if _, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, j.TriggerThreadRootID, body); err != nil {
+		j.AckState = "unavailable"
+		if u.metrics != nil {
+			u.metrics.IncMentionAck("unavailable")
+			u.metrics.IncMentionAckFailure("comment")
+		}
+		slog.Warn("deferred inline ack failed", "job", j.JobKey, "error", err)
+		return
+	}
+	j.AckState = "comment"
+	j.AckAt = time.Now()
 	if u.metrics != nil {
 		u.metrics.IncMentionAck("comment")
 		u.metrics.RecordMentionAckDuration(time.Since(start))

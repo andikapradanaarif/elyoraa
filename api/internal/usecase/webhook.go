@@ -790,6 +790,19 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		}
 	}
 
+	// A rejected /accept is deterministic intake feedback, not work. It must
+	// never claim a review slot: as a same-PR job of a different type it
+	// would otherwise cancel the in-flight split whose proposal the human is
+	// trying to accept, and it must not consume mention quota either.
+	if mentionCommand(review.TriggerComment) == "accept" && !review.SplitCreate && review.Origin == domain.OriginDispatched {
+		if evt != nil {
+			_ = u.store.Record(ctx, evt)
+		}
+		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "completed", "")
+		u.emitMentionFeedback(ctx, review, "accept_rejected", "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+u.cfg.BotHandle+" /split`.")
+		return domain.Review{}, nil
+	}
+
 	// Persist the effective repo config on the job so Process doesn't have
 	// to re-read it — the file could change between enqueue and execution.
 	review.BudgetMinutes = budgetMinutesFor(u.cfg, rc)
@@ -928,6 +941,10 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 
 	if job.TriggerKind != "" {
+		if job.AckState == "deferred" {
+			u.postDeferredInlineAck(ctx, job)
+			syncJobRuntimeFields(u.d, job)
+		}
 		if u.metrics != nil {
 			u.metrics.IncMentionOutcome("accepted")
 		}

@@ -223,3 +223,49 @@ func TestClassifyPublicationErrorSideWordBoundary(t *testing.T) {
 		}
 	}
 }
+
+// Single-page history must not duplicate rounds: the round/finding index
+// depends on each review appearing exactly once.
+func TestPreviousReviewSinglePageDistinctRounds(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			// No Link header — the entire history fits on page one.
+			_, _ = fmt.Fprint(w, `[`+reviewJSON(1, "elyoraa[bot]", "CHANGES_REQUESTED", "first")+`,`+reviewJSON(2, "elyoraa[bot]", "CHANGES_REQUESTED", "second")+`]`)
+		case "/repos/o/r/pulls/1/comments":
+			_, _ = fmt.Fprint(w, `[{"id":11,"pull_request_review_id":2,"user":{"login":"elyoraa[bot]"},"path":"billing.go","line":6,"body":"new"},
+			{"id":10,"pull_request_review_id":1,"user":{"login":"elyoraa[bot]"},"path":"billing.go","line":5,"body":"old"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	prev, err := previousReview(t.Context(), testGoClient(t, server), "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil {
+		t.Fatalf("history %+v err %v", prev, err)
+	}
+	if len(prev.Rounds) != 2 || prev.Rounds[0].Head != "second" || prev.Rounds[1].Head != "first" {
+		t.Fatalf("duplicated or misordered rounds: %+v", prev.Rounds)
+	}
+	if !prev.Rounds[0].Paths["billing.go"] || !prev.Rounds[1].Paths["billing.go"] {
+		t.Fatalf("findings not attached to both rounds: %+v", prev.Rounds)
+	}
+}
+
+// Redaction must run before truncation: a credential whose closing delimiter
+// would be cut off is already replaced, so no fragment can leak.
+func TestRedactBeforeTruncateOrdering(t *testing.T) {
+	secret := `{"password":"sup3r-secret-value-12345"}`
+	// Place the secret so truncation would cut inside its closing delimiter.
+	padding := strings.Repeat("x", maxOutboundBodyBytes-len(secret)-30)
+	body := padding + secret + strings.Repeat("y", 500)
+	got := TruncateGitHubBody(redactSecrets(body))
+	if strings.Contains(got, "sup3r-secret-value-12345") {
+		t.Fatal("credential fragment survived outbound pipeline")
+	}
+	if len(got) > maxOutboundBodyBytes {
+		t.Fatalf("outbound len=%d exceeds cap", len(got))
+	}
+}

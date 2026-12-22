@@ -99,6 +99,33 @@ func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInf
 
 // Keep the publish entry point tied to a completed validation and use its
 // verified findings for inline mapping and confirmed-rejection fallback.
+// fitReviewBody composes the published review body so verdict evidence
+// survives GitHub's size cap. Free-form model prose is the only section
+// shortened — verified findings, follow-ups, advisories, and hidden markers
+// keep their full budget. When even the structural sections nearly fill the
+// cap the prose is dropped entirely rather than displacing evidence.
+func fitReviewBody(prose, prefix, tail string) string {
+	// Reserve room for the publication marker appended downstream and the
+	// client-side truncation notice should the safety net still engage.
+	const margin = 768
+	budget := github.MaxOutboundBodyBytes - len(prefix) - len(tail) - margin
+	if len(prose) <= budget {
+		return prefix + prose + tail
+	}
+	if budget < 1200 {
+		return prefix + tail
+	}
+	cut := budget
+	if cut > len(prose) {
+		cut = len(prose)
+	}
+	for cut > 0 && prose[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	prose = strings.TrimRight(prose[:cut], " \t\r\n") + "\n\n_[review summary truncated to fit GitHub's comment size limit]_"
+	return prefix + prose + tail
+}
+
 func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, summary, marker, skipLabel string) (reviewPublication, error) {
 	if validated.output == nil {
 		return reviewPublication{}, errors.New("missing final review validation")

@@ -15,7 +15,7 @@ type Review struct {
 	TriggerCommentID    int64     // reply target ID (kept for existing ReplyInline callers)
 	TriggerCreatedAt    time.Time // creation timestamp of triggering event when available
 	TriggerEditedAt     time.Time // edit timestamp of triggering event when available
-	AckState            string    // "" | "reaction" | "comment" | "unavailable"
+	AckState            string    // "" | "reaction" | "comment" | "deferred" (inline ack posts after durable queue admission) | "unavailable"
 	AckReactionID       int64     // bot-owned reaction ID for optional cleanup (never removes others)
 	AckAt               time.Time
 	CheckRunID          int64

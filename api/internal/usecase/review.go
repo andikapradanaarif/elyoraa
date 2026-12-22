@@ -776,71 +776,69 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	advice := stabilizationAdvice(prevReview, j.HeadSHA, verifiedAll, plan)
 	summaryOnly := validated.locations.Summary
 
-	summary := review.Summary
-	{
-		var sb strings.Builder
-		sb.WriteString(summary)
-		if len(review.PassesCompleted) > 0 {
-			sb.WriteString(fmt.Sprintf("\n\n_Review passes completed: %s_", strings.Join(review.PassesCompleted, ", ")))
-		}
-		if len(review.FilesReviewed) > 0 {
-			sb.WriteString(fmt.Sprintf("\n_Files reviewed: %d_", len(review.FilesReviewed)))
-		}
-		if review.HighSeveritySweep != "" {
-			sb.WriteString(fmt.Sprintf("\n_Fresh high-severity sweep: %s_", review.HighSeveritySweep))
-		}
-		if len(review.PriorFindings) > 0 {
-			var fixed, present, unclear int
-			for _, pf := range review.PriorFindings {
-				switch pf.Status {
-				case "fixed":
-					fixed++
-				case "still_present":
-					present++
-				default:
-					unclear++
-				}
-			}
-			sb.WriteString(fmt.Sprintf("\n_Previous findings re-check: %d fixed, %d still present, %d unclear_", fixed, present, unclear))
-		}
-		switch recheckState {
-		case "history_unavailable":
-			sb.WriteString("\n_Previous review history was unavailable; fresh independent review results are preserved._")
-		case "reconciliation_unavailable":
-			sb.WriteString("\n_Previous findings could not be re-verified; fresh independent review results are preserved._")
-		}
-		if len(rediscovered) > 0 {
-			fmt.Fprintf(&sb, "\n_Note: %d finding(s) matched an earlier dismissal and were independently rediscovered on the current revision; current evidence is preserved without suppression._", len(rediscovered))
-		}
-		summary = sb.String()
+	// The body is assembled as prose + structural tail so verified findings
+	// and protocol markers never compete with free-form text for GitHub's
+	// size cap: only the model's summary prose is shortened.
+	prose := review.Summary
+	var tail strings.Builder
+	if len(review.PassesCompleted) > 0 {
+		fmt.Fprintf(&tail, "\n\n_Review passes completed: %s_", strings.Join(review.PassesCompleted, ", "))
 	}
-	summary += formatSummaryFindings(summaryOnly)
+	if len(review.FilesReviewed) > 0 {
+		fmt.Fprintf(&tail, "\n_Files reviewed: %d_", len(review.FilesReviewed))
+	}
+	if review.HighSeveritySweep != "" {
+		fmt.Fprintf(&tail, "\n_Fresh high-severity sweep: %s_", review.HighSeveritySweep)
+	}
+	if len(review.PriorFindings) > 0 {
+		var fixed, present, unclear int
+		for _, pf := range review.PriorFindings {
+			switch pf.Status {
+			case "fixed":
+				fixed++
+			case "still_present":
+				present++
+			default:
+				unclear++
+			}
+		}
+		fmt.Fprintf(&tail, "\n_Previous findings re-check: %d fixed, %d still present, %d unclear_", fixed, present, unclear)
+	}
+	switch recheckState {
+	case "history_unavailable":
+		tail.WriteString("\n_Previous review history was unavailable; fresh independent review results are preserved._")
+	case "reconciliation_unavailable":
+		tail.WriteString("\n_Previous findings could not be re-verified; fresh independent review results are preserved._")
+	}
+	if len(rediscovered) > 0 {
+		fmt.Fprintf(&tail, "\n_Note: %d finding(s) matched an earlier dismissal and were independently rediscovered on the current revision; current evidence is preserved without suppression._", len(rediscovered))
+	}
+	tail.WriteString(formatSummaryFindings(summaryOnly))
 
 	if len(review.FollowUps) > 0 {
-		var sb strings.Builder
-		sb.WriteString(summary)
-		sb.WriteString("\n\n### Suggested follow-up issues (out of scope for this PR)\n")
+		tail.WriteString("\n\n### Suggested follow-up issues (out of scope for this PR)\n")
 		for _, f := range review.FollowUps {
-			sb.WriteString(fmt.Sprintf("- **%s** — %s\n", f.Title, f.Description))
+			fmt.Fprintf(&tail, "- **%s** — %s\n", f.Title, f.Description)
 		}
-		summary = sb.String()
 	}
 
-	summary += advice
+	tail.WriteString(advice)
 	// Growth is presentation-only. Neither model sees this comparison.
 	// Verdict runs across ALL verified findings (both inline and summary-only).
 	state, outcome := validated.state, validated.outcome
+	prefix := ""
 	if state != "REQUEST_CHANGES" {
-		summary = "**No blocking issues found.**\n\n" + summary
+		prefix = "**No blocking issues found.**\n\n"
 	}
 	if state == "COMMENT" {
-		summary += "\n\n<!-- elyoraa-verdict -->"
+		tail.WriteString("\n\n<!-- elyoraa-verdict -->")
 	}
 	growth := scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, state == "REQUEST_CHANGES", gen)
 	if r.metrics != nil && strings.Contains(growth, "PR growth advisory") {
 		r.metrics.IncGrowthAdvisory()
 	}
-	summary += growth
+	tail.WriteString(growth)
+	summary := fitReviewBody(prose, prefix, tail.String())
 	pubMarker := buildPublicationMarker(observation.Repo, observation.Number, j.HeadSHA, j.DeliveryID)
 
 	publishStart := time.Now()

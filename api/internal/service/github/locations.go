@@ -227,7 +227,7 @@ func (c *Client) PostReviewWithSides(ctx context.Context, installationID int64, 
 			Path: go_github.Ptr(cm.Path),
 			Line: go_github.Ptr(cm.Line),
 			Side: go_github.Ptr(side),
-			Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(cm.Body))),
+			Body: go_github.Ptr(TruncateGitHubBody(redactSecrets(cm.Body))),
 		}
 		if cm.StartLine > 0 && cm.StartLine < cm.Line {
 			dc.StartLine = go_github.Ptr(cm.StartLine)
@@ -237,7 +237,7 @@ func (c *Client) PostReviewWithSides(ctx context.Context, installationID int64, 
 	}
 
 	posted, _, err := client.PullRequests.CreateReview(ctx, owner, repo, number, &go_github.PullRequestReviewRequest{
-		Body:     go_github.Ptr(redactSecrets(TruncateGitHubBody(summary))),
+		Body:     go_github.Ptr(TruncateGitHubBody(redactSecrets(summary))),
 		Event:    go_github.Ptr(state),
 		Comments: draftComments,
 		CommitID: go_github.Ptr(headSHA),

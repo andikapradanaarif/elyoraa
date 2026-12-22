@@ -8,6 +8,10 @@ import "strings"
 // malformed-location retry or an uncertain oversized-body rejection.
 const maxOutboundBodyBytes = 64900
 
+// MaxOutboundBodyBytes exposes the safe outbound body cap so higher layers can
+// budget sections before the final safety-net truncation ever engages.
+const MaxOutboundBodyBytes = maxOutboundBodyBytes
+
 // TruncateGitHubBody bounds an outbound review/comment body while preserving
 // line-anchored hidden elyoraa protocol markers. Markers are moved after the
 // truncation notice only when truncation is necessary; ordinary bodies are
