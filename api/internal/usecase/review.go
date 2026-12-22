@@ -545,7 +545,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Verdict runs across ALL verified findings (both inline and summary-only).
 	state := validated.state
 	prefix := ""
-	if state != "REQUEST_CHANGES" {
+	// The clean-prefix asserts verification. When prior findings could not be
+	// re-verified the assertion is unproven — the degradation note in the
+	// body speaks for itself instead.
+	verifiedHistory := recheckState == "completed" || recheckState == "not_needed"
+	if state != "REQUEST_CHANGES" && verifiedHistory {
 		prefix = "**No blocking issues found.**\n\n"
 	}
 	if state == "COMMENT" {
