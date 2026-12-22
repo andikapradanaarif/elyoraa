@@ -239,9 +239,16 @@ func rediscovered(freshPath string, freshLine int, freshRootCause, freshBody, pr
 	if d := freshLine - priorLine; d < -5 || d > 5 {
 		return false
 	}
+	// Prior bodies are the published markdown rendering, so exact equality
+	// never fires; normalized containment of a substantial root cause or the
+	// finding body is still a simple exact substring check — no tokenization,
+	// no scoring.
 	prior := normalizeFindingText(priorBody)
-	if freshRootCause != "" && normalizeFindingText(freshRootCause) == prior {
+	if rc := normalizeFindingText(freshRootCause); len(rc) >= 24 && strings.Contains(prior, rc) {
 		return true
 	}
-	return normalizeFindingText(freshBody) == prior
+	if body := normalizeFindingText(freshBody); len(body) >= 24 && strings.Contains(prior, body) {
+		return true
+	}
+	return false
 }

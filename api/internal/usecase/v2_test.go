@@ -149,7 +149,7 @@ func TestRediscoveredDismissedTransparency(t *testing.T) {
 	// is preserved and counted for the transparency note — never suppressed.
 	prev := &github.PreviousReview{
 		Findings:  []github.PriorFinding{{Path: "new/auth.go", Line: 10, Body: "**Cause** — expired key counted by SCARD"}},
-		Dismissed: []github.PriorFinding{{Path: "new/auth.go", Line: 42, Body: "single logout clears account-wide QR tokens", DismissedBy: "owner", DismissedAssoc: "OWNER"}},
+		Dismissed: []github.PriorFinding{{Path: "new/auth.go", Line: 42, Body: "Revoking one device clears all QR tokens\n\n**Cause** — single logout clears account-wide QR tokens", DismissedBy: "owner", DismissedAssoc: "OWNER"}},
 	}
 	files := []*github.FileInfo{{Path: "new/auth.go", PreviousPath: "old/auth.go"}}
 	fresh := []domain.Comment{{Path: "old/auth.go", Line: 44, Severity: "medium", RootCause: "single logout clears account-wide QR tokens", Body: "Still clears account tokens"}}
