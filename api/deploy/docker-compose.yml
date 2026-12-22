@@ -37,6 +37,11 @@ services:
       # outcomes survive restarts/deploys.
       - queue-data:/var/lib/elyoraa/queue
     env_file: .env
+    environment:
+      # Dedicated internal console API listener. It is intentionally not in
+      # `ports`, so only the admin nginx container can reach it on the
+      # compose network; the public webhook listener remains :8080.
+      ADMIN_PORT: ${ADMIN_PORT:-8081}
     secrets:
       - github-app-private-key
     tmpfs:
@@ -56,7 +61,8 @@ services:
     ports:
       - "127.0.0.1:3000:80"
     environment:
-      API_UPSTREAM: http://elyoraa:8080
+      API_UPSTREAM: http://elyoraa:${ADMIN_PORT:-8081}
+      ADMIN_PROXY_SECRET: ${ADMIN_PROXY_SECRET-}
     depends_on:
       - elyoraa
 

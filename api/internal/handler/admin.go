@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/repository"
+	"github.com/andikapradanaarif/elyoraa/internal/repository/cache"
 	"github.com/andikapradanaarif/elyoraa/internal/usecase"
 )
 
@@ -68,6 +71,37 @@ func bearerToken(r *http.Request) string {
 		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	}
 	return ""
+}
+
+// clientIP returns the peer IP, honoring X-Real-IP only when the direct peer
+// is a loopback/private-network proxy. X-Forwarded-For is deliberately not
+// used: proxy_add_x_forwarded_for appends client-supplied values, so its
+// leftmost entry is spoofable unless the edge proxy is configured to strip it.
+func clientIP(r *http.Request) string {
+	remote := remoteIP(r.RemoteAddr)
+	if remote != "" && isTrustedProxyIP(remote) {
+		if forwarded, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil {
+			return forwarded.String()
+		}
+	}
+	return remote
+}
+
+func remoteIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return ""
+	}
+	return addr.String()
+}
+
+func isTrustedProxyIP(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && (addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast())
 }
 
 func (a *AdminHandler) requireMember(next http.HandlerFunc) http.HandlerFunc {
@@ -130,6 +164,12 @@ type loginRequest struct {
 	PIN   string `json:"pin"`
 }
 
+type setupPINRequest struct {
+	Email      string `json:"email"`
+	SetupToken string `json:"setup_token"`
+	PIN        string `json:"pin"`
+}
+
 func (a *AdminHandler) login(w http.ResponseWriter, r *http.Request) {
 	if !a.available(w, r) {
 		return
@@ -139,14 +179,14 @@ func (a *AdminHandler) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	token, m, err := a.uc.Login(r.Context(), strings.TrimSpace(req.Email), req.PIN)
+	token, m, err := a.uc.Login(r.Context(), req.Email, req.PIN, clientIP(r))
 	switch {
-	case errors.Is(err, usecase.ErrPINSetupNeeded):
-		writeErr(w, http.StatusConflict, "pin setup required")
 	case errors.Is(err, usecase.ErrLoginLocked):
 		writeErr(w, http.StatusTooManyRequests, "too many failed attempts — try again later")
-	case err != nil:
+	case errors.Is(err, usecase.ErrUnknownMember):
 		writeErr(w, http.StatusUnauthorized, "unknown email or wrong pin")
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "login failed")
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"token": token, "member": memberJSON(m)})
 	}
@@ -156,19 +196,21 @@ func (a *AdminHandler) setupPIN(w http.ResponseWriter, r *http.Request) {
 	if !a.available(w, r) {
 		return
 	}
-	var req loginRequest
+	var req setupPINRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	token, m, err := a.uc.SetupPIN(r.Context(), strings.TrimSpace(req.Email), req.PIN)
+	token, m, err := a.uc.SetupPIN(r.Context(), req.Email, req.SetupToken, req.PIN, clientIP(r))
 	switch {
 	case errors.Is(err, usecase.ErrInvalidPIN):
 		writeErr(w, http.StatusBadRequest, "pin must be exactly 6 digits")
-	case errors.Is(err, usecase.ErrPINAlreadySet):
-		writeErr(w, http.StatusConflict, "pin already set — log in instead")
+	case errors.Is(err, usecase.ErrLoginLocked):
+		writeErr(w, http.StatusTooManyRequests, "too many failed attempts — try again later")
+	case errors.Is(err, usecase.ErrInvalidSetupCredentials):
+		writeErr(w, http.StatusUnauthorized, "invalid setup credentials")
 	case err != nil:
-		writeErr(w, http.StatusUnauthorized, "unknown email")
+		writeErr(w, http.StatusInternalServerError, "setup failed")
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"token": token, "member": memberJSON(m)})
 	}
@@ -204,12 +246,16 @@ func (a *AdminHandler) inviteMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	m, err := a.uc.Invite(r.Context(), strings.TrimSpace(req.Email), memberOf(r).Email)
+	m, setupToken, err := a.uc.Invite(r.Context(), req.Email, memberOf(r).Email)
 	if err != nil {
+		if errors.Is(err, repository.ErrMemberAlreadyActive) {
+			writeErr(w, http.StatusConflict, "member already has a pin")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"member": memberJSON(m)})
+	writeJSON(w, http.StatusCreated, map[string]any{"member": memberJSON(m), "setup_token": setupToken})
 }
 
 func (a *AdminHandler) removeMember(w http.ResponseWriter, r *http.Request) {
@@ -223,7 +269,14 @@ func (a *AdminHandler) removeMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.uc.RemoveMember(r.Context(), id); err != nil {
-		writeErr(w, http.StatusInternalServerError, "remove failed")
+		switch {
+		case errors.Is(err, repository.ErrMemberNotFound):
+			writeErr(w, http.StatusNotFound, "member not found")
+		case errors.Is(err, repository.ErrMemberProtected):
+			writeErr(w, http.StatusBadRequest, "admin member cannot be deleted")
+		default:
+			writeErr(w, http.StatusInternalServerError, "remove failed")
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -260,12 +313,21 @@ func (a *AdminHandler) addProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AdminHandler) removeProject(w http.ResponseWriter, r *http.Request) {
+	if a.explicitRegistry {
+		writeErr(w, http.StatusConflict, "REGISTERED_REPOS is set — manage the registry in the environment instead")
+		return
+	}
 	owner, repo := r.PathValue("owner"), r.PathValue("repo")
-	if err := a.registrar.Remove(owner, repo); err != nil {
+	key := owner + "/" + repo
+	if err := a.registrar.Remove(r.Context(), owner, repo); err != nil {
+		if errors.Is(err, cache.ErrRepoNotCloned) && a.registrar.ClearFailed(key) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	a.registrar.ClearFailed(owner + "/" + repo)
+	a.registrar.ClearFailed(key)
 	w.WriteHeader(http.StatusNoContent)
 }
 

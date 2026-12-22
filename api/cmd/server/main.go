@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -138,14 +141,53 @@ func main() {
 				slog.Warn("master admin bootstrap failed", "error", err)
 			}
 		}
-		registrar := usecase.NewProjectRegistrar(c, githubClient)
+		registrar := usecase.NewProjectRegistrar(ctx, c, githubClient)
 		adminUC = usecase.NewAdminUsecase(cfg, adminStore, registrar)
 		adminH = handler.NewAdmin(adminUC, registrar, store, cfg.RegisteredRepos != "")
 	}
 
+	mux := http.NewServeMux()
+	h.Register(mux)
+	var adminMux *http.ServeMux
+	if adminH != nil {
+		adminMux = registerConsole(cfg, mux, adminH, h.FilterJobs)
+	}
+	handler := middleware.RequestID(mux)
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           handler,
+		ReadTimeout:       cfg.HTTPReadTimeout,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      cfg.HTTPWriteTimeout,
+	}
+
+	var adminSrv *http.Server
+	if adminMux != nil {
+		adminSrv = &http.Server{
+			Addr:              ":" + cfg.AdminPort,
+			Handler:           middleware.RequestID(adminMux),
+			ReadTimeout:       cfg.HTTPReadTimeout,
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      cfg.HTTPWriteTimeout,
+		}
+	}
+
+	adminAddr := ""
+	if adminSrv != nil {
+		adminAddr = adminSrv.Addr
+	}
+	publicLn, adminLn, err := listenServers(srv.Addr, adminAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Jobs recorded as "processing" at boot were killed mid-flight by the
 	// last shutdown — mark them failed (retryable via POST /jobs/retry) and
-	// fix their pending comments.
+	// fix their pending comments. Workers and maintenance start only after
+	// every required listener is bound so a port conflict cannot leave the
+	// process serving health checks without review capacity.
 	reviewUC.ReconcileStuckJobs(ctx)
 
 	go q.Start(ctx)
@@ -159,30 +201,23 @@ func main() {
 		go runRetention(ctx, store, cfg.AuditRetentionDays)
 	}
 
-	mux := http.NewServeMux()
-	h.Register(mux)
-	if adminH != nil {
-		adminH.RegisterConsole(mux, h.FilterJobs)
-	}
-	handler := middleware.RequestID(mux)
-
-	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           handler,
-		ReadTimeout:       cfg.HTTPReadTimeout,
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      cfg.HTTPWriteTimeout,
-	}
-
+	serverErr := make(chan error, 2)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("server error", "error", err)
-			cancel()
+		if err := srv.Serve(publicLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- fmt.Errorf("public server: %w", err)
 		}
 	}()
+	if adminSrv != nil {
+		go func() {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErr <- fmt.Errorf("admin server: %w", err)
+			}
+		}()
+	}
 
 	slog.Info("elyoraa started",
 		"addr", srv.Addr,
+		"admin_addr", adminAddr,
 		"concurrent", cfg.MaxConcurrentReviews,
 		"queue_backend", cfg.QueueBackend,
 		"queue_file", cfg.QueueFilePath,
@@ -191,7 +226,11 @@ func main() {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	select {
+	case <-sig:
+	case err := <-serverErr:
+		slog.Error("http server failed; shutting down", "error", err)
+	}
 
 	// Stop accepting HTTP first, then drain workers: in-flight jobs keep
 	// their (root) context while we wait, so a clean shutdown lets a running
@@ -199,6 +238,9 @@ func main() {
 	// is cancelled below.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	_ = srv.Shutdown(shutdownCtx)
+	if adminSrv != nil {
+		_ = adminSrv.Shutdown(shutdownCtx)
+	}
 	shutdownCancel()
 
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), cfg.ShutdownDrainTimeout)
@@ -206,6 +248,57 @@ func main() {
 	drainCancel()
 
 	cancel()
+}
+
+// listenServers reserves every required HTTP listener synchronously. Binding
+// before workers start makes a port conflict a visible startup failure rather
+// than a half-running process; a failed admin bind closes the public listener
+// it already reserved.
+func listenServers(publicAddr, adminAddr string) (net.Listener, net.Listener, error) {
+	publicLn, err := net.Listen("tcp", publicAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("public listener %s: %w", publicAddr, err)
+	}
+	if adminAddr == "" {
+		return publicLn, nil, nil
+	}
+	adminLn, err := net.Listen("tcp", adminAddr)
+	if err != nil {
+		_ = publicLn.Close()
+		return nil, nil, fmt.Errorf("admin listener %s: %w", adminAddr, err)
+	}
+	return publicLn, adminLn, nil
+}
+
+// registerConsole mounts the console API either behind the shared public
+// listener (protected by the proxy secret) or on its own internal mux. A
+// non-nil return means the caller must serve that mux on cfg.AdminPort.
+func registerConsole(cfg *config.Config, publicMux *http.ServeMux, adminH *handler.AdminHandler, listJobs func(r *http.Request, status, jobType, repo string, pr int) []map[string]any) *http.ServeMux {
+	adminMux := http.NewServeMux()
+	adminH.RegisterConsole(adminMux, listJobs)
+	if !cfg.AdminConsoleOnPublicPort() {
+		return adminMux
+	}
+	publicMux.Handle("/admin/api/", adminProxySecretMiddleware(cfg.AdminProxySecret, adminMux))
+	return nil
+}
+
+// adminProxySecretMiddleware verifies the machine-to-machine console proxy
+// credential without exposing timing through its length or content.
+func adminProxySecretMiddleware(secret string, next http.Handler) http.Handler {
+	want := sha256.Sum256([]byte(secret))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if secret == "" {
+			http.NotFound(w, r)
+			return
+		}
+		got := sha256.Sum256([]byte(r.Header.Get("X-Elyoraa-Admin-Proxy")))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func newQueueBackend(cfg *config.Config, db *pgxpool.Pool, instance string, lease time.Duration) (queue.Backend, error) {

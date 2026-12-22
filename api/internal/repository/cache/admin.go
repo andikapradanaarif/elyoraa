@@ -53,6 +53,7 @@ func (c *Cache) ListCloned() ([]ClonedRepo, error) {
 // the console writes this into the filesystem, so the shape is strict.
 func ValidRepoSlug(owner, repo string) bool {
 	return repoSlug.MatchString(owner+"/"+repo) &&
+		owner != "." && repo != "." &&
 		!strings.Contains(repo, "..") && !strings.Contains(owner, "..")
 }
 
@@ -95,13 +96,29 @@ func (c *Cache) CloneBare(ctx context.Context, owner, repo, tokenFile string) er
 // RemoveClone unregisters a repository by deleting its bare clone. Refused
 // while active worktrees exist — deleting the clone out from under a running
 // review corrupts the job.
-func (c *Cache) RemoveClone(owner, repo string) error {
+func (c *Cache) RemoveClone(ctx context.Context, owner, repo string) error {
+	if !ValidRepoSlug(owner, repo) {
+		return fmt.Errorf("invalid repository slug %q", owner+"/"+repo)
+	}
 	bare := c.barePath(owner, repo)
+	unlock := c.lockFetch(bare)
+	defer unlock()
+	release, err := c.repoLock(ctx, bare)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if !c.IsCloned(owner, repo) {
 		return ErrRepoNotCloned
 	}
 	if c.hasActiveWorktrees(bare) {
 		return fmt.Errorf("repository has active worktrees")
 	}
-	return os.RemoveAll(bare)
+	if err := os.RemoveAll(bare); err != nil {
+		return err
+	}
+	// Worktrees live in the sibling owner/repo directory. os.Remove only
+	// removes it when empty; ENOTEMPTY simply means unrelated state remains.
+	_ = os.Remove(c.worktreeBase(owner, repo))
+	return nil
 }

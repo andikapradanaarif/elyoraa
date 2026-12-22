@@ -14,9 +14,10 @@ export default defineConfig({
 		port: 3000,
 		proxy: {
 			// Dev convenience: same-origin /admin/api requests forward to the
-			// Go server so bearer auth and CORS stay simple.
+			// dedicated internal console listener so bearer auth and CORS stay
+			// simple. Override when ADMIN_PORT is customized locally.
 			"/admin/api": {
-				target: "http://localhost:8080",
+				target: process.env.ADMIN_API_TARGET ?? "http://localhost:8081",
 				changeOrigin: true,
 			},
 		},
