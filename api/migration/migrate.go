@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -44,10 +45,22 @@ func (m *Migrator) acquireLock(ctx context.Context) (*pgxpool.Conn, error) {
 	return conn, nil
 }
 
-func releaseLock(ctx context.Context, conn *pgxpool.Conn) {
+func releaseLock(conn *pgxpool.Conn) {
 	// Unlock before releasing so a lock leak can't outlive the migration —
 	// the connection returns to the pool and would otherwise hold it forever.
-	_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, migrationLockKey)
+	// Bounded: a hung server must not stall shutdown, and if the unlock can't
+	// be confirmed the connection is destroyed instead — a session-level lock
+	// dies with its session, which is the only safe way to return it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, migrationLockKey)
+	cancel()
+	if err != nil {
+		// Unlock unconfirmed — hijack and close the connection instead of
+		// releasing it into the pool. The session-level lock dies with the
+		// session.
+		_ = conn.Hijack().Close(context.Background())
+		return
+	}
 	conn.Release()
 }
 
@@ -61,7 +74,7 @@ func (m *Migrator) Up(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer releaseLock(context.Background(), lockConn)
+	defer releaseLock(lockConn)
 
 	// Everything runs on the pinned lock connection: the pool may have a
 	// single connection, and going back to the pool while holding it would
@@ -112,7 +125,7 @@ func (m *Migrator) Down(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer releaseLock(context.Background(), lockConn)
+	defer releaseLock(lockConn)
 
 	var version int
 	err = lockConn.QueryRow(ctx, `

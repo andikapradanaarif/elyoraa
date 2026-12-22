@@ -209,17 +209,22 @@ func (b *BoltDBBackend) next(ctx context.Context, respond bool) (domain.Review, 
 		err := b.db.Update(func(tx *bolt.Tx) error {
 			bkt := tx.Bucket([]byte(jobsBucket))
 			c := bkt.Cursor()
+			// Corrupt rows are collected here and deleted with Bucket.Delete
+			// AFTER the scan — Cursor.Delete removes the element in place
+			// without decrementing the cursor index, so the following Next
+			// would silently skip the row after the poison one: valid jobs
+			// could be stranded behind a capacity-1 wake channel or claimed
+			// out of FIFO order.
+			var poison [][]byte
 			var k, v []byte
 			for k, v = c.First(); k != nil; k, v = c.Next() {
 				var candidate domain.Review
 				if err := json.Unmarshal(v, &candidate); err != nil {
 					// A corrupt row must not spin at head-of-queue forever:
-					// every worker errors on it and nothing advances. Delete it
-					// in place — the payload is unrecoverable — and move on.
+					// every worker errors on it and nothing advances. The
+					// payload is unrecoverable — drop it and move on.
 					slog.Error("queue next: dropping poison row", "key", string(k), "error", err)
-					if derr := c.Delete(); derr != nil {
-						return derr
-					}
+					poison = append(poison, append([]byte(nil), k...))
 					continue
 				}
 				if b.lanes && (candidate.Type == "respond") != respond {
@@ -227,6 +232,11 @@ func (b *BoltDBBackend) next(ctx context.Context, respond bool) (domain.Review, 
 				}
 				j = candidate
 				break
+			}
+			for _, pk := range poison {
+				if err := bkt.Delete(pk); err != nil {
+					return err
+				}
 			}
 			if k == nil {
 				return nil

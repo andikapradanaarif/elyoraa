@@ -509,9 +509,6 @@ func (c *Cache) removeWorktree(worktreePath, bare string) {
 	lockFile := c.activeWts[worktreePath]
 	delete(c.activeWts, worktreePath)
 	c.mu.Unlock()
-	if lockFile != nil {
-		unlockWorktreeFile(lockFile, worktreePath)
-	}
 	_ = c.killProcessGroup(worktreePath)
 
 	cmd := c.gitCommand(context.Background(), "", "-C", bare, "worktree", "remove", "--force", worktreePath)
@@ -521,6 +518,17 @@ func (c *Cache) removeWorktree(worktreePath, bare string) {
 		// Also remove worktree record from bare repo if it exists.
 		_ = c.gitCommand(context.Background(), "", "-C", bare, "worktree", "prune").Run()
 		_ = fmt.Errorf("worktree remove %s: %w\n%s", worktreePath, err, out)
+	}
+	// The flock stays held until the directory is actually gone: releasing it
+	// mid-removal would let a concurrent RemoveClone/EvictLRU probe see no
+	// active worktrees and delete the clone out from under the removal. And
+	// the sibling lock file always goes — crash-orphaned worktrees swept by
+	// Sweep have no in-process lockFile, but their leftover .elyoraa-active
+	// file must not leak or owner/repo never empties for RemoveClone.
+	if lockFile != nil {
+		unlockWorktreeFile(lockFile, worktreePath)
+	} else {
+		_ = os.Remove(worktreeLockPath(worktreePath))
 	}
 }
 

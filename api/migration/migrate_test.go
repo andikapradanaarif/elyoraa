@@ -107,16 +107,16 @@ func TestAdvisoryLockBlocksUntilRelease(t *testing.T) {
 		second, err := m.acquireLock(ctx)
 		if err == nil {
 			close(acquired)
-			releaseLock(ctx, second)
+			releaseLock(second)
 		}
 	}()
 	select {
 	case <-acquired:
-		releaseLock(ctx, first)
+		releaseLock(first)
 		t.Fatal("second acquirer did not block on the held lock")
 	default:
 	}
-	releaseLock(ctx, first)
+	releaseLock(first)
 	<-acquired
 }
 

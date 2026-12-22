@@ -220,16 +220,23 @@ func (d *PostgresDedup) BindCancel(j domain.Review, cancel context.CancelFunc) b
 	case errors.Is(scanErr, pgx.ErrNoRows):
 		// Job recovered from the queue after a restart — no claim row
 		// survives (or the owner crashed). Re-register so a future
-		// supersede still finds it.
+		// supersede still finds it. RowsAffected matters here too: a
+		// concurrent TryStart committing between the SELECT and this INSERT
+		// owns the row now — binding anyway would attach this stale worker's
+		// cancel funcs to a slot owned by a different delivery.
 		payload, _ := json.Marshal(j)
-		if _, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO job_claims (job_key, owner, repo, pr_number, job_type,
 				delivery_id, origin, payload, pending_comment_id, instance)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 			ON CONFLICT (job_key) DO NOTHING`,
 			j.JobKey, j.Owner, j.Repo, j.PRNumber, j.Type, j.DeliveryID,
-			j.Origin, payload, j.PendingCommentID, d.instance); err != nil {
+			j.Origin, payload, j.PendingCommentID, d.instance)
+		if err != nil {
 			slog.Error("dedup bindcancel: re-register", "error", err)
+			return false
+		}
+		if tag.RowsAffected() == 0 {
 			return false
 		}
 	case scanErr != nil:

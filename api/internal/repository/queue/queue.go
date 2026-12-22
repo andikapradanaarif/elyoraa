@@ -80,6 +80,13 @@ func (q *Queue) Submit(ctx context.Context, j domain.Review) bool {
 		}
 		return false
 	}
+	// Stamp the enqueue time once, before Put: the queue payload a fast
+	// worker reads back, the tracker's regression guard, and the record's
+	// enqueued_at column must all agree on the same non-zero timestamp —
+	// a worker's Started upsert re-marshals whatever the payload carried.
+	if j.EnqueuedAt.IsZero() {
+		j.EnqueuedAt = time.Now()
+	}
 	if !q.backend.Put(ctx, j) {
 		if q.metrics != nil {
 			q.metrics.IncDroppedJobs()

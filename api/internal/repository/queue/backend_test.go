@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	bolt "go.etcd.io/bbolt"
@@ -330,5 +331,71 @@ func TestBoltPoisonRowSkipped(t *testing.T) {
 	// The poison row is gone — a second Next must not trip over it again.
 	if b.Len() != 0 {
 		t.Fatalf("queue len = %d, poison row or duplicate remains", b.Len())
+	}
+}
+
+// Regression for the in-cursor delete bug: Cursor.Delete doesn't decrement
+// the cursor index, so the next Next() used to skip the row right after the
+// poison one — stranding it or running jobs out of FIFO order. Reopening
+// the database means notEmpty carries no pre-buffered signal, so a stalled
+// first row would deadlock the claim.
+func TestBoltPoisonRowPreservesOrderAfterReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	b, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("OpenBoltDB: %v", err)
+	}
+	ctx := context.Background()
+
+	good1 := domain.Review{JobKey: "o/r/1/first", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "one"}
+	good2 := domain.Review{JobKey: "o/r/1/second", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "two"}
+	// Write [poison, good1, good2] directly at keys 0/1/2 — Put starts its
+	// counter at 0, so injecting through Put would collide with the poison key.
+	g1, _ := json.Marshal(good1)
+	g2, _ := json.Marshal(good2)
+	if err := b.db.Update(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket([]byte(jobsBucket))
+		for _, row := range []struct{ k, v []byte }{
+			{[]byte("00000000000000000000"), []byte("{corrupt")},
+			{[]byte("00000000000000000001"), g1},
+			{[]byte("00000000000000000002"), g2},
+		} {
+			if err := bkt.Put(row.k, row.v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: nothing has signalled notEmpty on this instance.
+	b2, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = b2.Close() }()
+
+	nctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	j1, ok := b2.Next(nctx)
+	if !ok {
+		t.Fatal("first claim stalled — row after poison was skipped")
+	}
+	if j1.JobKey != good1.JobKey {
+		t.Fatalf("first claim = %q, want %q (FIFO order broken)", j1.JobKey, good1.JobKey)
+	}
+	j2, ok := b2.Next(nctx)
+	if !ok {
+		t.Fatal("second claim stalled")
+	}
+	if j2.JobKey != good2.JobKey {
+		t.Fatalf("second claim = %q, want %q", j2.JobKey, good2.JobKey)
+	}
+	if b2.Len() != 0 {
+		t.Fatalf("queue len = %d after both claims", b2.Len())
 	}
 }

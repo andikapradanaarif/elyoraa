@@ -142,8 +142,11 @@ func (b *PostgresBackend) claim(ctx context.Context, respond bool) (domain.Revie
 		// would expire, the row requeue, and every worker loop on it
 		// indefinitely. Delete it — the payload is unrecoverable anyway.
 		slog.Error("queue claim: dropping poison row", "job_key", jobKey, "error", err)
-		if _, derr := b.pool.Exec(context.Background(),
-			`DELETE FROM job_queue WHERE job_key = $1 AND locked_by = $2`, jobKey, b.instance); derr != nil {
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, derr := b.pool.Exec(dctx,
+			`DELETE FROM job_queue WHERE job_key = $1 AND locked_by = $2`, jobKey, b.instance)
+		dcancel()
+		if derr != nil {
 			slog.Error("queue claim: poison row delete", "job_key", jobKey, "error", derr)
 		}
 		return domain.Review{}, false
@@ -335,6 +338,9 @@ func (t *PostgresJobTracker) Enqueued(ctx context.Context, j domain.Review) {
 	if enqueuedAt.IsZero() {
 		enqueuedAt = time.Now()
 	}
+	// Propagate into the marshalled payload — job->>'EnqueuedAt' feeds the
+	// regression guard's comparison and must match the column value.
+	j.EnqueuedAt = enqueuedAt
 	t.upsert(ctx, j, true, `delivery_id = $4, job_type = $5,
 		status = 'queued', error = NULL, attempts = 0, job = $6,
         refined_lines = NULL, attempt_seconds = NULL, actions = NULL,

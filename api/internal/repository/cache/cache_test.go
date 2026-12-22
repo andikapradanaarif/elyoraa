@@ -687,6 +687,12 @@ func TestSweepRemovesCrashOrphanedRegisteredWorktree(t *testing.T) {
 	if c.hasActiveWorktrees(bare) {
 		t.Fatal("unlocked orphan counts as active before sweep")
 	}
+	// A crash also strands the sibling lock file — nobody holds it (the
+	// process is dead) but the file itself must not leak forever.
+	lockLeftover := worktreeLockPath(orphan)
+	if err := os.WriteFile(lockLeftover, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Age it past the TTL.
 	old := time.Now().Add(-48 * time.Hour)
@@ -699,6 +705,9 @@ func TestSweepRemovesCrashOrphanedRegisteredWorktree(t *testing.T) {
 	}
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 		t.Fatal("crash-orphaned worktree survived sweep")
+	}
+	if _, err := os.Stat(lockLeftover); !os.IsNotExist(err) {
+		t.Fatal("crash-orphaned .elyoraa-active lock file survived sweep")
 	}
 	// The git registration must be pruned too, or RemoveClone stays locked out.
 	if c.hasActiveWorktrees(bare) {
