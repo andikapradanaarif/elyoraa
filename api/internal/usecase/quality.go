@@ -1,62 +1,11 @@
 package usecase
 
 import (
-	"fmt"
+	"slices"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
-
-// checkFindings validates both semantic completeness and exact inline locations.
-// Production review execution uses checkFindingSemantics + resolveReviewLocations
-// separately so valid findings outside GitHub's hunk context can publish in the
-// formal review body instead of forcing a partial review.
-func checkFindings(pr *github.PRInfo, review *domain.Output) string {
-	if reason := checkFindingSemantics(review); reason != "" {
-		return reason
-	}
-	review.Comments = dedupeExactFindings(review.Comments)
-	if !github.ValidReviewLocations(pr.Files, review.Comments) {
-		return "A finding could not be tied to the current diff. Check the reported locations."
-	}
-	return ""
-}
-
-// Do not silently discard a saved blocker on a clean final answer or when a
-// partial replacement omits an unretracted high/medium checkpoint.
-// Keep missing leads for human review, never as an automatic verdict.
-func checkSavedFindings(review, saved *domain.Output) string {
-	_, reason := applyCheckpointReconciliation(review, checkpointRecordsFromOutput(saved), nil)
-	return reason
-}
-
-// Keep valid fresh blockers actionable even if the optional pass submits
-// malformed evidence. Never publish a clean summary after adding a blocker.
-func finishRecheck(review *domain.Output, freshCount int) string {
-	if len(review.Comments) > freshCount {
-		for _, extra := range review.Comments[freshCount:] {
-			if reason := findingSemantics(extra); reason != "" {
-				return reason
-			}
-		}
-		if len(review.Comments) > freshCount {
-			if len(review.Comments) == 1 {
-				review.Summary = "Rechecking earlier feedback identified one blocking issue."
-			} else {
-				review.Summary = fmt.Sprintf("The combined review identified %d blocking issues, including findings from earlier feedback.", len(review.Comments))
-			}
-		}
-
-	}
-	if len(review.Comments) == 0 {
-		for _, pf := range review.PriorFindings {
-			if pf.Status == "still_present" {
-				return "A previous issue was marked still present without a corresponding current finding."
-			}
-		}
-	}
-	return ""
-}
 
 // PriorIndex refers to the zero-based position in the supplied list.
 // An old path or line may have moved, and two defects may share a line.
@@ -65,11 +14,11 @@ type recheckedComment struct {
 	PriorIndex *int `json:"prior_index"`
 }
 
-func mergeRecheck(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput) {
-	mergeRecheckWithFiles(prev, review, rec, nil)
-}
-
-func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) bool {
+// mergeRecheckWithFiles rebuilds prior-finding statuses in input order and
+// merges phase 2's additional comments. Duplicates are exact only — same
+// canonical path, line, and normalized text — everything semantic is the
+// reconcile model's explicit responsibility (it is told what phase 1 found).
+func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) {
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
@@ -82,12 +31,14 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}
 	renames := buildRenameMap(files)
-	freshIDs := make([]DefectIdentity, 0, len(review.Comments))
-	for _, c := range review.Comments {
-		freshIDs = append(freshIDs, defectIDFromComment("", 0, c))
-	}
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
+		// Same lightweight schema check as the fresh pass. An invalid extra
+		// is dropped rather than failing the whole review: phase 1's verified
+		// findings must survive a reconcile-model formatting slip.
+		if findingSemantics(extra.Comment) != "" {
+			continue
+		}
 		if extra.PriorIndex == nil {
 			continue
 		}
@@ -99,27 +50,49 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 		if containsComment(review.Comments, extra.Comment) {
 			continue
 		}
-		// Deduplicate exact or unique strong matches against fresh findings so
-		// reworded or line-shifted equivalents are not reported twice. Ambiguous
-		// matches remain separate.
-		extraID := defectIDFromComment("", 0, extra.Comment)
-		if idx, conf := findBestDefectMatch(extraID, freshIDs, renames); idx >= 0 && (conf == matchExact || conf == matchStrong) &&
-			checkpointSeverityRank(extra.Severity) > 0 && checkpointSeverityRank(extra.Severity) <= checkpointSeverityRank(review.Comments[idx].Severity) {
+		if slices.ContainsFunc(review.Comments, func(c domain.Comment) bool {
+			return canonicalPath(c.Path, renames) == canonicalPath(extra.Path, renames) &&
+				c.Line == extra.Line && normalizeCause(c.Body) == normalizeCause(extra.Body)
+		}) {
 			continue
 		}
 		review.Comments = append(review.Comments, extra.Comment)
-		freshIDs = append(freshIDs, extraID)
 	}
-	for i, status := range review.PriorFindings {
-		if status.Status != "still_present" || used[i] {
-			continue
-		}
-		idx, conf := findBestDefectMatch(defectIDFromPrior("", 0, prev.Findings[i]), freshIDs, renames)
-		if idx < 0 || conf != matchExact && conf != matchStrong {
-			return false
+}
+
+// classifyLifecycle summarizes lifecycle observations strictly post-discovery
+// and detects independently rediscovered dismissed findings using only
+// exact/small-window matching. Observations feed telemetry and a transparency
+// note — fresh evidence is never suppressed.
+func classifyLifecycle(files []*github.FileInfo, fresh []domain.Comment, prev *github.PreviousReview, priorStatuses []domain.PriorFindingStatus) (counts map[string]int, rediscoveredDismissed []int) {
+	counts = make(map[string]int)
+	for _, pf := range priorStatuses {
+		switch pf.Status {
+		case "fixed":
+			counts[lifecycleFixed]++
+		case "still_present":
+			counts[lifecycleStillPresent]++
+		case "dismissed":
+			counts[lifecycleDismissed]++
+		default:
+			counts[lifecycleUnclear]++
 		}
 	}
-	return true
+	counts[lifecycleNewlyReported] += len(fresh)
+	if prev == nil {
+		return counts, nil
+	}
+	renames := buildRenameMap(files)
+	for i, c := range fresh {
+		for _, d := range prev.Dismissed {
+			if rediscovered(c.Path, c.Line, c.RootCause, c.Body, d.Path, d.Line, d.Body, renames) {
+				rediscoveredDismissed = append(rediscoveredDismissed, i)
+				counts[lifecycleDismissed]++
+				break
+			}
+		}
+	}
+	return counts, rediscoveredDismissed
 }
 
 // Publication policy is independent of the model's choice of wording.

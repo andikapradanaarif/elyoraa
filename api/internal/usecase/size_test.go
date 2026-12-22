@@ -314,7 +314,7 @@ func TestReviewOverrideRequiresCompleteManifest(t *testing.T) {
 		if !j.IsReview() {
 			t.Fatalf("expected explicit review for %s", trigger)
 		}
-		body := r.incompleteManifestBody(pr)
+		body := r.incompleteManifestBodyWith(pr, 0)
 		for _, want := range []string{"no verdict", "59 files", "limit is 50", "@reviewbot /split", "parent branch"} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("missing %s in %s", want, body)
@@ -322,11 +322,11 @@ func TestReviewOverrideRequiresCompleteManifest(t *testing.T) {
 		}
 		pr.ChangedFiles = 50
 		pr.ReviewableFiles = 50
-		if got := r.incompleteManifestBody(pr); !strings.Contains(got, "incomplete") || strings.Contains(got, "MAX_CHANGED_FILES") {
+		if got := r.incompleteManifestBodyWith(pr, 0); !strings.Contains(got, "incomplete") || strings.Contains(got, "MAX_CHANGED_FILES") {
 			t.Fatal(got)
 		}
 		pr.FilesTruncated = false
-		if got := r.incompleteManifestBody(pr); got != "" {
+		if got := r.incompleteManifestBodyWith(pr, 0); got != "" {
 			t.Fatal(got)
 		}
 	}

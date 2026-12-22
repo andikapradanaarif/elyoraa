@@ -48,7 +48,7 @@ func TestRecurringFileOnlyInRecheck(t *testing.T) {
 	r := ReviewUsecase{cfg: &config.Config{PromptsDir: "../../prompts"}}
 	j := &domain.Review{HeadSHA: "c"}
 	pr := &github.PRInfo{}
-	fresh, err := r.renderPrompt(j, pr, newReviewProgress(pr))
+	fresh, err := r.renderPrompt(j, pr, "", "")
 	if err != nil || strings.Contains(fresh, "stabilization") {
 		t.Fatalf("fresh prompt: %v", err)
 	}

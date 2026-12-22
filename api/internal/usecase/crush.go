@@ -17,9 +17,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // Crush's permissions are tool-level, not Devin's path/command deny rules.
@@ -55,9 +57,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 	allowed := []string{
 		"mcp__elyoraa__read_file", "mcp__elyoraa__list_files", "mcp__elyoraa__search", "mcp__elyoraa__git",
 	}
-	if repo.progress != nil {
-		allowed = append(allowed, "mcp__elyoraa__checkpoint")
-	} else {
+	if repo.sync != nil {
 		allowed = append(allowed, "mcp__elyoraa__sync")
 	}
 	settings["permissions"] = map[string]any{"allowed_tools": allowed}
@@ -82,18 +82,34 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 // crushRepo implements the small stateless Streamable HTTP MCP subset needed
 // by Crush. The bearer token and listener live only for this run.
 type crushRepo struct {
-	progress         *reviewProgress
 	url, token, root string
 	server           *http.Server
 	rootFS           *os.Root
 	sync             func(context.Context) error
 	syncCalls        atomic.Int64
+
+	// Pinned review mode: when base/head are set, the git tool is restricted
+	// to the PR's exact revisions — diff BASE...HEAD -- path and
+	// show BASE:path / show HEAD:path. No log, blame, or commit metadata:
+	// author and history are bias the review must never see.
+	base, head   string
+	changedPaths map[string]bool
+	diffMu       sync.Mutex
+	diffPath     string
+	diffBody     string
 }
 
 func startCrushRepo(ctx context.Context, worktree string, sync func(context.Context) error) (*crushRepo, error) {
-	return startReviewRepo(ctx, worktree, sync, nil)
+	return newCrushRepo(ctx, worktree, sync, "", "", nil)
 }
-func startReviewRepo(ctx context.Context, worktree string, sync func(context.Context) error, progress *reviewProgress) (*crushRepo, error) {
+
+// startReviewRepo starts the MCP server for a review job: pinned read-only
+// git against base/head, no sync (the worktree is already pinned).
+func startReviewRepo(ctx context.Context, worktree, base, head string, changedPaths map[string]bool) (*crushRepo, error) {
+	return newCrushRepo(ctx, worktree, nil, base, head, changedPaths)
+}
+
+func newCrushRepo(ctx context.Context, worktree string, sync func(context.Context) error, base, head string, changedPaths map[string]bool) (*crushRepo, error) {
 	root, err := os.OpenRoot(worktree)
 	if err != nil {
 		return nil, err
@@ -109,11 +125,13 @@ func startReviewRepo(ctx context.Context, worktree string, sync func(context.Con
 		_ = listener.Close()
 		return nil, err
 	}
-	r := &crushRepo{progress: progress, url: "http://" + listener.Addr().String() + "/mcp", token: hex.EncodeToString(token[:]), root: worktree, rootFS: root, sync: sync}
+	r := &crushRepo{url: "http://" + listener.Addr().String() + "/mcp", token: hex.EncodeToString(token[:]), root: worktree, rootFS: root, sync: sync, base: base, head: head, changedPaths: changedPaths}
 	r.server = &http.Server{Handler: r, ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() { _ = r.server.Serve(listener) }()
 	return r, nil
 }
+
+func (r *crushRepo) pinned() bool { return r.base != "" && r.head != "" }
 
 func (r *crushRepo) Close() { _ = r.server.Close(); _ = r.rootFS.Close() }
 
@@ -140,7 +158,6 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var result any
-	var delivered func()
 	switch call.Method {
 	case "initialize":
 		var params struct {
@@ -157,43 +174,25 @@ func (r *crushRepo) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
-		if r.progress != nil {
-			r.progress.mu.Lock()
-			r.progress.totalCalls++
-			r.progress.mu.Unlock()
-		}
 		var out string
 		err := json.Unmarshal(call.Params, &params)
 		if err == nil {
-			out, err = r.call(context.WithValue(req.Context(), deliveryKey{}, &delivered), params.Name, params.Arguments)
+			out, err = r.call(req.Context(), params.Name, params.Arguments)
 		}
 		if err != nil {
 			out = err.Error()
 		}
-		content := []any{map[string]any{"type": "text", "text": out}}
-		if r.progress != nil && params.Name != "checkpoint" && r.progress.recoveryKind == "" {
-			if reminder := r.progress.reminder(); reminder != "" {
-				content = append(content, map[string]any{"type": "text", "text": reminder})
-			}
-		}
-		result = map[string]any{"content": content, "isError": err != nil}
+		result = map[string]any{"content": []any{map[string]any{"type": "text", "text": out}}, "isError": err != nil}
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result}); err == nil && delivered != nil {
-		if err := http.NewResponseController(w).Flush(); err == nil {
-			delivered()
-		}
-	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
 }
 
 func (r *crushRepo) crushRepoTools() []any {
-	if r.progress != nil && r.progress.recoveryKind == "structured_output" {
-		return []any{}
-	}
 	definitions := []struct {
 		name, description string
 		properties        map[string]any
@@ -206,52 +205,14 @@ func (r *crushRepo) crushRepoTools() []any {
 	}
 	var tools []any
 	for _, d := range definitions {
-		if d.name == "sync" && r.progress != nil {
+		if d.name == "sync" && r.sync == nil {
 			continue
 		}
-		if d.name == "git" && r.progress != nil {
-			d.description = "Only pinned PR content: [diff, BASE...HEAD, --, path] or [show, SHA:path] with the supplied base or head SHA. Optional offset continues a paginated diff."
+		if d.name == "git" && r.pinned() {
+			d.description = "Only pinned PR content: [diff, BASE...HEAD, --, path] or [show, SHA:path] with the supplied base or head SHA. Optional offset continues a long diff."
 			d.properties["offset"] = map[string]string{"type": "integer"}
 		}
 		tools = append(tools, map[string]any{"name": d.name, "description": d.description, "inputSchema": map[string]any{"type": "object", "properties": d.properties, "additionalProperties": false}})
-	}
-	if r.progress != nil && r.progress.recoveryKind != "structured_output" && r.progress.recoveryKind != "location" {
-		comment := map[string]any{
-			"type": "object", "additionalProperties": false,
-			"required": []string{"path", "line", "severity", "body"},
-			"properties": map[string]any{
-				"checkpoint_id":   map[string]string{"type": "string"},
-				"path":            map[string]string{"type": "string"},
-				"line":            map[string]any{"type": "integer", "minimum": 1},
-				"severity":        map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
-				"body":            map[string]string{"type": "string"},
-				"root_cause":      map[string]string{"type": "string"},
-				"baseline":        map[string]string{"type": "string"},
-				"verification":    map[string]string{"type": "string"},
-				"symbol":          map[string]string{"type": "string"},
-				"category":        map[string]string{"type": "string"},
-				"trigger":         map[string]string{"type": "string"},
-				"consequence":     map[string]string{"type": "string"},
-				"family":          map[string]string{"type": "string"},
-				"regression_test": map[string]string{"type": "string"},
-				"side":            map[string]string{"type": "string"},
-				"start_line":      map[string]string{"type": "integer"},
-				"end_line":        map[string]string{"type": "integer"},
-				"code_anchor":     map[string]string{"type": "string"},
-			},
-		}
-		tools = append(tools, map[string]any{
-			"name":        "checkpoint",
-			"description": "Save newly reviewed paths and verified findings for recovery. Returns stable checkpoint_id values; include one to update a finding or retract it.",
-			"inputSchema": map[string]any{
-				"type": "object", "additionalProperties": false,
-				"properties": map[string]any{
-					"files_reviewed": map[string]any{"type": "array", "items": map[string]string{"type": "string"}},
-					"comments":       map[string]any{"type": "array", "items": comment},
-					"retract":        map[string]any{"type": "object", "required": []string{"rationale", "evidence"}, "properties": map[string]any{"checkpoint_id": map[string]string{"type": "string"}, "path": map[string]string{"type": "string"}, "line": map[string]string{"type": "integer"}, "body": map[string]string{"type": "string"}, "rationale": map[string]string{"type": "string"}, "evidence": map[string]string{"type": "string"}}},
-				},
-			},
-		})
 	}
 	return tools
 }
@@ -362,9 +323,6 @@ func binaryFilePrefix(body string) bool {
 }
 
 func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	if r.progress != nil && r.progress.recoveryKind == "structured_output" {
-		return "", errors.New("repository tools are unavailable for formatting repair")
-	}
 	var p struct {
 		Path, Pattern string
 		Offset        int64
@@ -373,20 +331,11 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return "", err
 	}
-	if name == "checkpoint" && r.progress != nil {
-		if r.progress.recoveryKind == "structured_output" || r.progress.recoveryKind == "location" {
-			return "", errors.New("checkpoints are unavailable for this recovery objective")
-		}
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		return r.progress.save(raw)
-	}
 	switch name {
 	case "read_file":
 		return r.read(p.Path, p.Offset)
 	case "sync":
-		if r.progress != nil || r.sync == nil {
+		if r.sync == nil {
 			return "", errors.New("sync unavailable")
 		}
 		if r.syncCalls.Add(1) > 2 {
@@ -397,7 +346,7 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 		}
 		return "Repository refs refreshed.", nil
 	case "git":
-		if r.progress != nil {
+		if r.pinned() {
 			return r.reviewGit(ctx, p.Args, p.Offset)
 		}
 		return r.modelGit(ctx, p.Args)
@@ -611,7 +560,10 @@ func (r *crushRepo) runReadOnlyGit(ctx context.Context, args []string) (string, 
 		// +1 keeps oversize files distinguishable from exact-boundary reads.
 		out.limit = (2 << 20) + 1
 	}
-	if r.progress != nil && args[0] == "diff" && len(args) == 4 {
+	if r.pinned() && args[0] == "diff" && len(args) == 4 {
+		// Pinned review diffs are byte-paged by reviewGit, which needs the
+		// whole patch (or a detectable overflow) rather than a silently
+		// truncated 128 KiB prefix.
 		out.limit = (1 << 20) + 1
 	}
 	cmd.Stdout, cmd.Stderr = out, out
@@ -633,4 +585,76 @@ func (w *crushOutput) Write(p []byte) (int, error) {
 		_, _ = w.Builder.Write(p)
 	}
 	return n, nil
+}
+
+// reviewGit is the pinned read-only policy for review jobs. The model may
+// diff exactly the PR's revisions for one changed path at a time, or read a
+// file at base or head. Nothing else — no log, blame, or arbitrary revisions,
+// so author identity and history cannot bias or be exfiltrated through the
+// review. Diffs are plain byte-paged for convenience; there is no receipt
+// tracking — coverage is the model's responsibility, not a Go gate.
+func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) (string, error) {
+	if !reviewSHA.MatchString(r.base) || !reviewSHA.MatchString(r.head) {
+		return "", errors.New("missing pinned PR revisions")
+	}
+	if len(args) == 2 && args[0] == "show" && offset == 0 {
+		sha, path, ok := strings.Cut(args[1], ":")
+		if ok && (sha == r.base || sha == r.head) && fs.ValidPath(path) && path != "." && !crushSensitivePath(path) {
+			return r.git(ctx, args)
+		}
+		return "", errors.New("fresh review requires diff BASE...HEAD -- path or show SHA:path using the supplied revisions")
+	}
+	if len(args) != 4 || args[0] != "diff" || args[1] != r.base+"..."+r.head || args[2] != "--" {
+		return "", errors.New("fresh review requires diff BASE...HEAD -- path or show SHA:path using the supplied revisions")
+	}
+	path := args[3]
+	if !fs.ValidPath(path) || path == "." || crushSensitivePath(path) {
+		return "", errors.New("invalid diff path")
+	}
+	if len(r.changedPaths) > 0 && !r.changedPaths[path] {
+		return "", errors.New("path is not in the PR manifest")
+	}
+	r.diffMu.Lock()
+	patch := ""
+	if r.diffPath == path {
+		patch = r.diffBody
+	}
+	r.diffMu.Unlock()
+	if patch == "" {
+		var err error
+		patch, err = r.modelGit(ctx, args)
+		if err != nil {
+			return "", err
+		}
+		if len(patch) > 1<<20 || !utf8.ValidString(patch) || !strings.HasPrefix(patch, "diff --git ") {
+			return "", errors.New("missing or truncated git diff")
+		}
+		r.diffMu.Lock()
+		r.diffPath, r.diffBody = path, patch
+		r.diffMu.Unlock()
+	}
+	return diffPage(patch, offset)
+}
+
+const diffPageBytes = 64 << 10
+
+// diffPage serves a plain UTF-8-aligned byte window of a patch with a
+// continuation hint. Deliberately stateless: no receipts, no coverage audit.
+func diffPage(patch string, offset int64) (string, error) {
+	if offset < 0 || offset >= int64(len(patch)) && len(patch) > 0 {
+		return "", errors.New("invalid patch offset")
+	}
+	start := int(offset)
+	if start < len(patch) && !utf8.RuneStart(patch[start]) {
+		return "", errors.New("offset must align to a UTF-8 character boundary")
+	}
+	end := min(len(patch), start+diffPageBytes)
+	for end > start && end < len(patch) && !utf8.RuneStart(patch[end]) {
+		end--
+	}
+	out := patch[start:end]
+	if end < len(patch) {
+		out += fmt.Sprintf("\n[truncated; continue with offset=%d]", end)
+	}
+	return out, nil
 }

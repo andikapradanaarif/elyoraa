@@ -68,21 +68,9 @@ func TestReviewableLimitAndRecovery(t *testing.T) {
 			t.Fatalf("unexpected gate %+v", j)
 		}
 	}
-	p := newReviewProgress(&github.PRInfo{Files: []*github.FileInfo{{Path: "a"}}})
-	p.start(time.Now().Add(time.Minute))
-	if _, err := p.save([]byte(`{"comments":[{"path":"a","line":1,"body":"bad","severity":"high"}]}`)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.save([]byte(`{"retract":{"path":"a","line":1,"body":"bad","rationale":"ok"}}`)); err == nil {
-		t.Fatal("accepted empty disproof")
-	}
-	p.recordWitness("a", "if value == nil { return }")
-	if _, err := p.save([]byte(`{"retract":{"path":"a","line":1,"body":"bad","evidence":"if value == nil { return }","rationale":"The guard rejects nil before this call."}}`)); err != nil || p.snapshot() != nil || p.retractions != 1 {
-		t.Fatal(err)
-	}
 }
 
-func TestLargeGitReceipt(t *testing.T) {
+func TestPinnedReviewGitPolicy(t *testing.T) {
 	dir := t.TempDir()
 	runGit(t, dir, "init")
 	runGit(t, dir, "config", "user.email", "a@b.test")
@@ -102,21 +90,57 @@ func TestLargeGitReceipt(t *testing.T) {
 	}
 	base := commit("start\n")
 	head := commit(strings.Repeat("some data\n", 16000))
-	pr := &github.PRInfo{BaseSHA: base, HeadSHA: head, Files: []*github.FileInfo{{Path: "a.sql", Additions: 16000}}}
-	p := newReviewProgress(pr)
-	repo.progress = p
-	p.requirePatches(pr, []string{"a.sql"})
-	p.start(time.Now().Add(time.Minute))
-	for i := range 3 {
-		if len(p.offsets) != 1 {
-			t.Fatal("early receipt")
-		}
-		if _, err := repo.reviewGit(t.Context(), []string{"diff", base + "..." + head, "--", "a.sql"}, int64(i*diffPageBytes)); err != nil {
+	pinned := crushRepo{root: dir, base: base, head: head, changedPaths: map[string]bool{"a.sql": true}}
+
+	// The pinned diff is served in UTF-8-aligned byte pages with continuation
+	// hints — no receipts, no coverage tracking.
+	first, err := pinned.reviewGit(t.Context(), []string{"diff", base + "..." + head, "--", "a.sql"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(first, "[truncated; continue with offset=") {
+		t.Fatalf("large diff was not paged: %d bytes", len(first))
+	}
+	// Walking the continuation offsets must reassemble the complete diff —
+	// a silently truncated first read would lose the tail additions.
+	var assembled string
+	for offset := int64(0); ; {
+		page, err := pinned.reviewGit(t.Context(), []string{"diff", base + "..." + head, "--", "a.sql"}, offset)
+		if err != nil {
 			t.Fatal(err)
 		}
+		marker := "\n[truncated; continue with offset="
+		idx := strings.LastIndex(page, marker)
+		if idx < 0 {
+			assembled += page
+			break
+		}
+		assembled += page[:idx]
+		if n, err := fmt.Sscanf(page[idx+len(marker):], "%d]", &offset); n != 1 || err != nil {
+			t.Fatalf("bad continuation hint in %q", page[idx:])
+		}
 	}
-	if len(p.offsets) != 0 {
-		t.Fatal("missing final receipt")
+	if lines := strings.Count(assembled, "+some data"); lines != 16000 {
+		t.Fatalf("paged diff incomplete: got %d additions, want 16000", lines)
+	}
+	// History, blame, and arbitrary revisions are unreachable.
+	for _, args := range [][]string{
+		{"log", "--oneline"},
+		{"blame", "a.sql"},
+		{"diff", base + ".." + head, "--", "a.sql"},
+		{"diff", "HEAD~1...HEAD", "--", "a.sql"},
+		{"show", "HEAD~1:a.sql"},
+		{"diff", base + "..." + head, "--", "other.sql"},
+	} {
+		if _, err := pinned.reviewGit(t.Context(), args, 0); err == nil {
+			t.Fatalf("pinned review git allowed %v", args)
+		}
+	}
+	// Pinned show works for both revisions and nothing else.
+	for _, sha := range []string{base, head} {
+		if _, err := pinned.reviewGit(t.Context(), []string{"show", sha + ":a.sql"}, 0); err != nil {
+			t.Fatalf("pinned show %s: %v", sha[:8], err)
+		}
 	}
 }
 

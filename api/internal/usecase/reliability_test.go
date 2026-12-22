@@ -127,11 +127,6 @@ func TestPR303LocationSeparationAndSummaryVerdict(t *testing.T) {
 	if !strings.Contains(rendered, "Additional verified findings") || !strings.Contains(rendered, "payment_usecase.go") || !strings.Contains(rendered, "not inline-anchored") {
 		t.Fatalf("bad summary rendering: %s", rendered)
 	}
-	// Location partial message must NOT suggest /split!
-	locPartial := locationPartialBody(pr, &domain.Output{FilesReviewed: []string{pr.Files[0].Path, pr.Files[1].Path}}, plan.Unresolved, "code_anchor mismatch")
-	if strings.Contains(locPartial, "/split") || !strings.Contains(locPartial, "No approval was submitted") {
-		t.Fatalf("bad location partial: %s", locPartial)
-	}
 }
 
 func TestLocationRecoveryUniqueVsAmbiguousAndContradiction(t *testing.T) {
@@ -420,7 +415,7 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 	inline := []domain.Comment{{Path: "a.go", Line: 5, Severity: "high", RootCause: "bug", Body: "bad"}}
 
 	publish := func(ctx context.Context, job *domain.Review, target *github.PRInfo, summary string, comments []github.FileComment, inline []domain.Comment, event, outcome, marker string) (int64, string, error) {
-		result, err := r.publishReviewWithRecovery(ctx, job, target, summary, comments, inline, event, outcome, marker, "")
+		result, err := r.publishReviewWithRecovery(ctx, job, target, summary, "", "", "", nil, comments, inline, event, outcome, marker, "")
 		return result.id, result.outcome, err
 	}
 	// 1b. A retried/crashed logical delivery reconciles an already committed

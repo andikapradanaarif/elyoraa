@@ -206,7 +206,7 @@ func (r *ReviewUsecase) renderRespondPrompt(j *domain.Review, convo []Conversati
 		"TriggerComment": j.TriggerComment,
 		"Conversation":   convo,
 		"RepoAvailable":  j.RepoAvailable,
-		"SyncCmd":        r.syncCmd(),
+		"SyncCmd":        "mcp__elyoraa__sync",
 		"Size":           r.respondSize(j),
 		"PriorJob":       prior,
 		"MaxIssues":      maxCreatedIssues,

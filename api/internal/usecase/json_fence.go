@@ -62,8 +62,6 @@ func countOpeningFences(text, language string) int {
 	return count
 }
 
-// firstOpeningFenceEnd returns the byte offset immediately after the first
-// complete opening-fence line.
 func firstOpeningFenceEnd(text, language string) (int, bool) {
 	open := "```" + language
 	pos := 0

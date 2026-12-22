@@ -114,34 +114,24 @@ func (r *Review) HasExplicitIntent() bool {
 }
 
 // Comment is a single inline review comment.
-// Optional structured fields support deterministic defect-identity matching,
-// conservative location recovery, and defect-family regression tests while
-// staying 100% backward compatible.
 type Comment struct {
-	// CheckpointID is a server-issued identifier when this comment originated
-	// from (or confirms) one checkpoint. CheckpointIDs represents an explicit,
-	// validated consolidation of several checkpoints into one root-cause finding.
-	// Both are protocol metadata, not evidence: Go validates them against the
-	// current attempt before trusting the reference.
-	CheckpointID   string   `json:"checkpoint_id,omitempty"`
-	CheckpointIDs  []string `json:"checkpoint_ids,omitempty"`
-	RootCause      string   `json:"root_cause,omitempty"`
-	Baseline       string   `json:"baseline,omitempty"`
-	Verification   string   `json:"verification,omitempty"`
-	Symbol         string   `json:"symbol,omitempty"`
-	Category       string   `json:"category,omitempty"`
-	Trigger        string   `json:"trigger,omitempty"`
-	Consequence    string   `json:"consequence,omitempty"`
-	Family         string   `json:"family,omitempty"`
-	RegressionTest string   `json:"regression_test,omitempty"`
-	Side           string   `json:"side,omitempty"`        // "RIGHT" (default) or "LEFT"
-	StartLine      int      `json:"start_line,omitempty"`  // optional multi-line start
-	EndLine        int      `json:"end_line,omitempty"`    // optional multi-line end
-	CodeAnchor     string   `json:"code_anchor,omitempty"` // short source excerpt for deterministic relocation
-	Path           string   `json:"path"`
-	Line           int      `json:"line"`
-	Severity       string   `json:"severity"`
-	Body           string   `json:"body"`
+	RootCause      string `json:"root_cause,omitempty"`
+	Baseline       string `json:"baseline,omitempty"`
+	Verification   string `json:"verification,omitempty"`
+	Symbol         string `json:"symbol,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Trigger        string `json:"trigger,omitempty"`
+	Consequence    string `json:"consequence,omitempty"`
+	Family         string `json:"family,omitempty"`
+	RegressionTest string `json:"regression_test,omitempty"`
+	Side           string `json:"side,omitempty"`        // "RIGHT" (default) or "LEFT"
+	StartLine      int    `json:"start_line,omitempty"`  // optional multi-line start
+	EndLine        int    `json:"end_line,omitempty"`    // optional multi-line end
+	CodeAnchor     string `json:"code_anchor,omitempty"` // short source excerpt for deterministic relocation
+	Path           string `json:"path"`
+	Line           int    `json:"line"`
+	Severity       string `json:"severity"`
+	Body           string `json:"body"`
 }
 
 func (c Comment) Markdown() string {
@@ -185,21 +175,14 @@ type PriorFindingStatus struct {
 	Evidence string `json:"evidence,omitempty"` // concise code evidence supporting the status
 }
 
-// Output is the parsed Crush review output.
+// Output is the parsed Crush review output. The model returns a summary,
+// findings, and optional follow-ups — Go validates severity/body shape and
+// resolves locations; coverage auditing is the prompt's job, not a gate.
 type Output struct {
-	// Named obligations can be discharged by scoped inspection. Other
-	// uncertainties survive continuation until the review can verify them.
-	OutstandingFiles  []string             `json:"-"`
-	OutstandingPasses []string             `json:"-"`
-	UnresolvedWork    bool                 `json:"-"`
-	Partial           bool                 `json:"partial"`
-	Summary           string               `json:"summary"`
-	PassesCompleted   []string             `json:"passes_completed"`
-	FilesReviewed     []string             `json:"files_reviewed"`
-	HighSeveritySweep string               `json:"high_severity_sweep"`
-	Comments          []Comment            `json:"comments"`
-	FollowUps         []FollowUp           `json:"follow_ups"`
-	PriorFindings     []PriorFindingStatus `json:"prior_findings_status"`
+	Summary       string               `json:"summary"`
+	Comments      []Comment            `json:"comments"`
+	FollowUps     []FollowUp           `json:"follow_ups"`
+	PriorFindings []PriorFindingStatus `json:"prior_findings_status"`
 }
 
 // IsIssue reports whether this is an issue analysis job (not a PR review).
