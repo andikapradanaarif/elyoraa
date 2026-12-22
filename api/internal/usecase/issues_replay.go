@@ -90,6 +90,16 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 			issue, err = r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, p.Title, p.Body+"\n\n"+marker, labels)
 			if err == nil {
 				url = issue.URL
+			} else if github.IsConfirmedIssueNotCreated(err) {
+				// A definitive validation/permission rejection cannot have
+				// created the issue. Free the title so a corrected retry is not
+				// deadlocked forever; timeouts and 5xx stay pending for marker
+				// reconciliation because the write may have committed.
+				release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				if releaseErr := journal.Release(release, id); releaseErr != nil {
+					slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
+				}
+				cancel()
 			}
 		} else if err == nil && url == "" {
 			url, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)

@@ -212,3 +212,32 @@ func TestProposalAndInteractiveLanes(t *testing.T) {
 		})
 	}
 }
+
+// A confirmed non-creation (4xx) must free the reserved operation key so a
+// corrected retry is not deadlocked; the reservation alone must not confirm.
+func TestJournalReleaseFreesRejectedReservation(t *testing.T) {
+	for _, journal := range []*Journal{NewJournal(nil)} {
+		ctx := t.Context()
+		if _, won, err := journal.Reserve(ctx, "op", ""); err != nil || !won {
+			t.Fatalf("initial reserve: won=%v err=%v", won, err)
+		}
+		if err := journal.Release(ctx, "op"); err != nil {
+			t.Fatal(err)
+		}
+		if _, won, err := journal.Reserve(ctx, "op", ""); err != nil || !won {
+			t.Fatalf("reserve after release: won=%v err=%v", won, err)
+		}
+		// Confirming after release+reserve still wins exactly once, and a
+		// later release must never clear the confirmed URL.
+		if err := journal.Confirm(ctx, "op", "url"); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Release(ctx, "op"); err != nil {
+			t.Fatal(err)
+		}
+		value, won, err := journal.Reserve(ctx, "op", "")
+		if err != nil || won || value != "url" {
+			t.Fatalf("confirmed operation cleared by release: value=%q won=%v err=%v", value, won, err)
+		}
+	}
+}

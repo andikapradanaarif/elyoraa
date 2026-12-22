@@ -175,7 +175,7 @@ func TestLocationRecoveryUniqueVsAmbiguousAndContradiction(t *testing.T) {
 
 func TestHybridAckAndOperationalFeedback(t *testing.T) {
 	var mu sync.Mutex
-	var reactions, comments, checks int
+	var reactions, comments, checks, reactionDeletes int
 	var lastComment string
 	var reactionFail atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +193,11 @@ func TestHybridAckAndOperationalFeedback(t *testing.T) {
 			checks++
 			mu.Unlock()
 			_, _ = fmt.Fprint(w, `{"id":44,"html_url":"https://github.com/o/r/runs/44"}`)
+		case r.Method == http.MethodDelete && strings.Contains(p, "/reactions/"):
+			mu.Lock()
+			reactionDeletes++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 		case strings.HasSuffix(p, "/reactions"):
 			if reactionFail.Load() {
 				w.WriteHeader(http.StatusForbidden)
@@ -246,6 +251,9 @@ func TestHybridAckAndOperationalFeedback(t *testing.T) {
 	}
 	if reactions != 1 || comments != 0 || checks != 1 {
 		t.Fatalf("expected 1 reaction, 0 comments, 1 check; got reactions=%d comments=%d checks=%d", reactions, comments, checks)
+	}
+	if rec, ok := q.Tracker().Get(t.Context(), job1.JobKey); !ok || rec.Job.AckReactionID != 88 || rec.Job.AckAt.IsZero() || rec.Job.CheckRunID != 44 {
+		t.Fatalf("queued payload missing ack/check fields: %+v", rec.Job)
 	}
 
 	// 2. Duplicate different comment gets concise feedback with short SHA + Check Run link.
@@ -303,8 +311,8 @@ func TestHybridAckAndOperationalFeedback(t *testing.T) {
 	if _, err := u3.Handle(ctx5, b5, sign(b5)); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("expected ErrQueueFull, got %v", err)
 	}
-	if reactions != prevReactions {
-		t.Fatal("queue-full request wrongly received eyes reaction")
+	if reactions != prevReactions+1 || reactionDeletes == 0 {
+		t.Fatalf("queue-full ack was not rolled back: reactions %d->%d deletes=%d", prevReactions, reactions, reactionDeletes)
 	}
 }
 

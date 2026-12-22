@@ -67,14 +67,23 @@ func TestMentionAndRouting(t *testing.T) {
 			t.Fatal(body)
 		}
 	}
-	for _, msg := range []string{"@elyoraa go ahead", "@elyoraa /accept"} {
-		j := autoJob()
-		j.TriggerComment = msg
-		j.TriggerAssociation = "MEMBER"
-		u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, bigPRInfo(), sizeStats{})
-		if j.Type != "split" || j.SplitCreate {
-			t.Fatal(j)
-		}
+	// Natural-language acceptance without a saved proposal falls through to
+	// the normal oversize split-proposal path.
+	j := autoJob()
+	j.TriggerComment = "@elyoraa go ahead"
+	j.TriggerAssociation = "MEMBER"
+	u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, bigPRInfo(), sizeStats{})
+	if j.Type != "split" || j.SplitCreate {
+		t.Fatal(j)
+	}
+	// A rejected exact /accept is terminal intake intent: it must not fall
+	// through into the size gate as an implicit split/review request.
+	j = autoJob()
+	j.TriggerComment = "@elyoraa /accept"
+	j.TriggerAssociation = "MEMBER"
+	u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, bigPRInfo(), sizeStats{})
+	if j.Type == "split" || j.SplitCreate || j.Origin != domain.OriginDispatched {
+		t.Fatal(j)
 	}
 	u.cache = cache.New(t.TempDir(), "", t.TempDir(), "")
 	// A nil GitHub client would panic if the PR lookup ran.

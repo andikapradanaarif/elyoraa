@@ -48,7 +48,7 @@ func (c *Client) IntentContext(ctx context.Context, j *domain.Review, checks boo
 }
 
 func (c *Client) ReplyInline(ctx context.Context, j domain.Review, body string) error {
-	_, _, err := c.installationClient(ctx, j.InstallationID).PullRequests.CreateCommentInReplyTo(ctx, j.Owner, j.Repo, j.PRNumber, redactSecrets(body), j.TriggerCommentID)
+	_, _, err := c.installationClient(ctx, j.InstallationID).PullRequests.CreateCommentInReplyTo(ctx, j.Owner, j.Repo, j.PRNumber, TruncateGitHubBody(redactSecrets(body)), j.TriggerCommentID)
 	return err
 }
 

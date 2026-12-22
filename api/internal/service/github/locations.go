@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -37,13 +38,24 @@ type SideLineKey struct {
 // and LEFT (old/base) sides. Properly handles CRLF, "\ No newline at end of
 // file" markers, zero-length hunks, and multiple hunks.
 func BuildSideLineSet(files []*FileInfo) map[SideLineKey]string {
+	lines, _ := BuildSideLineSetWithHunks(files)
+	return lines
+}
+
+// BuildSideLineSetWithHunks additionally returns the hunk index owning every
+// valid side/line. GitHub rejects multi-line ranges spanning separate hunks,
+// so endpoint validation must compare hunk identity rather than line existence
+// alone.
+func BuildSideLineSetWithHunks(files []*FileInfo) (map[SideLineKey]string, map[SideLineKey]int) {
 	m := make(map[SideLineKey]string)
+	hunks := make(map[SideLineKey]int)
 	for _, f := range files {
 		if f.Patch == "" {
 			continue
 		}
 		oldLine, newLine := 0, 0
 		inHunk := false
+		hunkIndex := -1
 		for raw := range strings.SplitSeq(f.Patch, "\n") {
 			line := strings.TrimSuffix(raw, "\r")
 			if strings.HasPrefix(line, "@@") {
@@ -54,6 +66,7 @@ func BuildSideLineSet(files []*FileInfo) map[SideLineKey]string {
 				}
 				oldLine, newLine = oldStart, newStart
 				inHunk = true
+				hunkIndex++
 				continue
 			}
 			if !inHunk || line == "" {
@@ -66,27 +79,35 @@ func BuildSideLineSet(files []*FileInfo) map[SideLineKey]string {
 			switch line[0] {
 			case '+':
 				if newLine > 0 {
-					m[SideLineKey{Path: f.Path, Side: "RIGHT", Line: newLine}] = line[1:]
+					key := SideLineKey{Path: f.Path, Side: "RIGHT", Line: newLine}
+					m[key] = line[1:]
+					hunks[key] = hunkIndex
 				}
 				newLine++
 			case '-':
 				if oldLine > 0 {
-					m[SideLineKey{Path: f.Path, Side: "LEFT", Line: oldLine}] = line[1:]
+					key := SideLineKey{Path: f.Path, Side: "LEFT", Line: oldLine}
+					m[key] = line[1:]
+					hunks[key] = hunkIndex
 				}
 				oldLine++
 			case ' ':
 				if newLine > 0 {
-					m[SideLineKey{Path: f.Path, Side: "RIGHT", Line: newLine}] = line[1:]
+					key := SideLineKey{Path: f.Path, Side: "RIGHT", Line: newLine}
+					m[key] = line[1:]
+					hunks[key] = hunkIndex
 				}
 				if oldLine > 0 {
-					m[SideLineKey{Path: f.Path, Side: "LEFT", Line: oldLine}] = line[1:]
+					key := SideLineKey{Path: f.Path, Side: "LEFT", Line: oldLine}
+					m[key] = line[1:]
+					hunks[key] = hunkIndex
 				}
 				oldLine++
 				newLine++
 			}
 		}
 	}
-	return m
+	return m, hunks
 }
 
 // ParseHunkHeader extracts oldStart and newStart from "@@ -a[,b] +c[,d] @@".
@@ -120,6 +141,8 @@ func ParseHunkHeader(header string) (oldStart, newStart int, err error) {
 	}
 	return oldStart, newStart, nil
 }
+
+var sideWordRe = regexp.MustCompile(`\bside\b`)
 
 // ClassifyPublicationError distinguishes confirmed uncreated rejections (such
 // as HTTP 422 invalid inline locations) from uncertain outcomes where GitHub
@@ -173,7 +196,7 @@ func ClassifyPublicationError(err error) string {
 		switch {
 		case strings.Contains(body, "commit_id") || strings.Contains(body, "not part of the pull request") || strings.Contains(body, "head sha"):
 			return PubErrStaleRevision
-		case strings.Contains(body, "line") || strings.Contains(body, "position") || strings.Contains(body, "path") || strings.Contains(body, "could not be resolved") || strings.Contains(body, "start_line") || strings.Contains(body, "pull_request_review_thread") || strings.Contains(body, "side"):
+		case strings.Contains(body, "line") || strings.Contains(body, "position") || strings.Contains(body, "path") || strings.Contains(body, "could not be resolved") || strings.Contains(body, "start_line") || strings.Contains(body, "pull_request_review_thread") || sideWordRe.MatchString(body):
 			return PubErrInvalidLocation
 		default:
 			return PubErrMalformed
@@ -204,7 +227,7 @@ func (c *Client) PostReviewWithSides(ctx context.Context, installationID int64, 
 			Path: go_github.Ptr(cm.Path),
 			Line: go_github.Ptr(cm.Line),
 			Side: go_github.Ptr(side),
-			Body: go_github.Ptr(redactSecrets(cm.Body)),
+			Body: go_github.Ptr(TruncateGitHubBody(redactSecrets(cm.Body))),
 		}
 		if cm.StartLine > 0 && cm.StartLine < cm.Line {
 			dc.StartLine = go_github.Ptr(cm.StartLine)
@@ -214,7 +237,7 @@ func (c *Client) PostReviewWithSides(ctx context.Context, installationID int64, 
 	}
 
 	posted, _, err := client.PullRequests.CreateReview(ctx, owner, repo, number, &go_github.PullRequestReviewRequest{
-		Body:     go_github.Ptr(redactSecrets(summary)),
+		Body:     go_github.Ptr(TruncateGitHubBody(redactSecrets(summary))),
 		Event:    go_github.Ptr(state),
 		Comments: draftComments,
 		CommitID: go_github.Ptr(headSHA),

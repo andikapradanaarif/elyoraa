@@ -15,19 +15,20 @@ var (
 	}
 )
 
-// stripNonActionableMarkdown removes fenced code blocks and Markdown blockquote
-// lines so quoted historical mentions or example snippets cannot trigger work.
+// stripNonActionableMarkdown removes Markdown blockquote lines and fenced code
+// blocks so quoted historical mentions or example snippets cannot trigger work.
+// Blockquotes are removed first: a quoted opening fence must not be allowed to
+// swallow a real, unquoted mention later in the comment.
 func stripNonActionableMarkdown(body string) string {
-	cleaned := fencedCodeBlockRe.ReplaceAllString(body, "\n")
 	var out []string
-	for line := range strings.SplitSeq(cleaned, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
 		if strings.HasPrefix(trimmed, ">") {
 			continue
 		}
 		out = append(out, line)
 	}
-	return strings.Join(out, "\n")
+	return fencedCodeBlockRe.ReplaceAllString(strings.Join(out, "\n"), "\n")
 }
 
 // detectMention reports whether body contains an actionable mention of handle.

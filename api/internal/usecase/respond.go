@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"text/template"
@@ -106,11 +105,6 @@ func conversationBytes(entries []ConversationEntry) int {
 	return n
 }
 
-// actionsBlockRegex matches the dedicated protocol fence. Only
-// ```elyoraa-actions blocks are protocol — ordinary ```json blocks in a
-// reply are illustrative text and are never stripped or parsed.
-var actionsBlockRegex = regexp.MustCompile("(?s)```elyoraa-actions\\s*\n(.*?)\\s*```")
-
 // respondAction is one declared action in a respond job's actions block.
 type respondAction struct {
 	Type   string                 `json:"type"`
@@ -130,15 +124,15 @@ type respondActions struct {
 // example payload that happens to contain an "actions" key can never fire.
 func parseRespondActions(out string) (respondActions, string, error) {
 	var acts respondActions
-	matches := actionsBlockRegex.FindAllStringSubmatchIndex(out, -1)
+	matches := findFencedBlocks(out, "elyoraa-actions")
 	if len(matches) == 0 {
 		return acts, out, nil
 	}
 	last := matches[len(matches)-1]
-	if err := json.Unmarshal([]byte(out[last[2]:last[3]]), &acts); err != nil {
+	if err := json.Unmarshal([]byte(last.body), &acts); err != nil {
 		return respondActions{}, out, fmt.Errorf("unparseable actions block: %w", err)
 	}
-	return acts, strings.TrimSpace(out[:last[0]] + out[last[1]:]), nil
+	return acts, strings.TrimSpace(stripFencedBlocks(out, []fencedBlock{last})), nil
 }
 
 // validateRespondOutput rejects runs whose declared action block can't be
@@ -266,7 +260,9 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 	if workdir == "" {
 		tmpDir, err := os.MkdirTemp("", "elyoraa-respond-*")
 		if err != nil {
-			r.postRespondReply(ctx, j, "I couldn't process that — internal error.")
+			if writeErr := r.postRespondReply(ctx, j, "I couldn't process that — internal error."); writeErr != nil {
+				slog.Warn("respond error reply failed", "job", j.JobKey, "error", writeErr)
+			}
 			r.markFailed(ctx, *j, "mkdir temp")
 			return attempts, fmt.Errorf("mkdir temp: %w", err)
 		}
@@ -280,7 +276,9 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 
 	prompt, err := r.renderRespondPrompt(j, convo, prior)
 	if err != nil {
-		r.postRespondReply(ctx, j, "I couldn't process that — internal error.")
+		if writeErr := r.postRespondReply(ctx, j, "I couldn't process that — internal error."); writeErr != nil {
+			slog.Warn("respond error reply failed", "job", j.JobKey, "error", writeErr)
+		}
 		r.markFailed(ctx, *j, "render respond prompt")
 		return attempts, fmt.Errorf("render respond prompt: %w", err)
 	}
@@ -288,11 +286,12 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 	out, attempts, _, err := r.runCrush(ctx, j, workdir, prompt, validateRespondOutput)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			r.updatePending(context.Background(), j, "Mention cancelled.")
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		r.postRespondReply(ctx, j, r.crushFailureStatus(j, "Mention processing", err, attempts))
+		if writeErr := r.postRespondReply(ctx, j, r.crushFailureStatus(j, "Mention processing", err, attempts)); writeErr != nil {
+			slog.Warn("respond failure reply failed", "job", j.JobKey, "error", writeErr)
+		}
 		r.markFailed(ctx, *j, crushFailureMark("run crush respond", err))
 		return attempts, fmt.Errorf("run crush respond: %w", err)
 	}
@@ -300,7 +299,6 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 	// A run superseded after runCrush returned must not post or act — the
 	// newer mention owns the conversation now.
 	if ctx.Err() != nil {
-		r.updatePending(context.Background(), j, "Mention cancelled.")
 		r.markStatus(ctx, *j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
@@ -313,11 +311,13 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 	}
 
 	if j.TriggerCommentID == 0 {
-		r.postRespondReply(ctx, j, reply)
+		if writeErr := r.postRespondReply(ctx, j, reply); writeErr != nil {
+			r.markFailed(ctx, *j, "post respond reply")
+			return attempts, fmt.Errorf("post respond reply: %w", writeErr)
+		}
 	}
 
 	if ctx.Err() != nil {
-		r.updatePending(context.Background(), j, "Mention cancelled.")
 		r.markStatus(ctx, *j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
@@ -332,16 +332,15 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 
 // postRespondReply publishes the final reply — no in-progress marker, so the
 // reply stays visible to later conversation fetches.
-func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, body string) {
+func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, body string) error {
 	if j.TriggerCommentID != 0 {
-		_ = r.publishResult(ctx, *j, body)
-		return
+		return r.publishResult(ctx, *j, body)
 	}
 	if j.PendingCommentID != 0 {
 		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-		_ = r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
+		err := r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
 		cancel()
-		return
+		return err
 	}
 	postCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 	id, err := r.gh.PostPendingComment(postCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, body)
@@ -349,6 +348,7 @@ func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, 
 	if err == nil {
 		j.PendingCommentID = id
 	}
+	return err
 }
 
 // executeRespondActions runs the declared actions against the fixed dispatch
@@ -368,7 +368,8 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 
 	var names, notes []string
 	var proposed []domain.ProposedIssue
-	dispatched := false // request_review/request_split are mutually exclusive
+	dispatched := false        // request_review/request_split are mutually exclusive
+	issueAnalysisSent := false // duplicate analysis actions are idempotent, not parallel jobs
 
 	for _, a := range acts.Actions {
 		if r.metrics != nil {
@@ -407,6 +408,11 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 				notes = append(notes, "\n- `request_issue_analysis` skipped — only repository collaborators or the issue author can request work.")
 				continue
 			}
+			if issueAnalysisSent {
+				slog.Info("respond: dropping duplicate issue analysis action", "job", j.JobKey)
+				continue
+			}
+			issueAnalysisSent = true
 			names = append(names, a.Type)
 			if note := r.dispatchJob(ctx, j, a); note != "" {
 				notes = append(notes, note)
@@ -538,18 +544,20 @@ func (r *ReviewUsecase) dispatchJob(ctx context.Context, parent *domain.Review, 
 		return fmt.Sprintf("\n- a `%s` job is already in flight for this %s.", a.Type, prOrIssue(job.IsPR()))
 	}
 
-	if !queueStatus(ctx2, r.gh, r.cfg, started) && started.PendingCommentID == 0 {
+	hasCheck := queueStatus(ctx2, r.gh, r.cfg, started)
+	if !hasCheck && started.PendingCommentID == 0 {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 		id, err := r.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
-			queuedBody(&job, jobBudget(r.cfg, job)))
+			queuedBody(started, jobBudget(r.cfg, *started)))
 		cancel()
 		if err == nil {
 			started.PendingCommentID = id
 		}
 	}
+	syncJobRuntimeFields(r.d, started)
 
 	if !r.q.Submit(ctx2, *started) {
-		r.gh.UpdateCheck(*started, "cancelled", queueFullBody)
+		rollbackUnqueuedJob(r.gh, r.cfg, started)
 		r.d.Done(*started)
 		return fmt.Sprintf("\n- `%s` couldn't be queued — try again in a bit.", a.Type)
 	}

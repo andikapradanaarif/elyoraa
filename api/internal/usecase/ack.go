@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andikapradanaarif/elyoraa/internal/config"
+	"github.com/andikapradanaarif/elyoraa/internal/dedup"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/metrics"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
@@ -75,11 +77,17 @@ func (u *WebhookUsecase) acknowledgeMention(ctx context.Context, j *domain.Revie
 	if j.DeliveryID != "" {
 		body += "\n<!-- elyoraa-ack:" + fingerprint(j.DeliveryID)[:16] + " -->"
 	}
-	replyTo := j.TriggerThreadRootID
-	if j.TriggerKind != "pr_review_comment" {
-		replyTo = 0
+	if j.TriggerKind == "pr_review_comment" && j.TriggerThreadRootID != 0 {
+		// Inline acknowledgements cannot join the pending-comment lifecycle:
+		// the final respond reply is a new threaded comment, so nothing would
+		// ever edit or delete the acknowledgement. Posting it before durable
+		// queue admission would leave a visible "I'll post the result here"
+		// promise even when admission then fails. Defer it until admission
+		// succeeds; workers never consume the reply's ID.
+		j.AckState = "deferred"
+		return
 	}
-	id, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, replyTo, body)
+	id, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, 0, body)
 	if err != nil {
 		j.AckState = "unavailable"
 		if u.metrics != nil {
@@ -91,12 +99,84 @@ func (u *WebhookUsecase) acknowledgeMention(ctx context.Context, j *domain.Revie
 	}
 	j.AckState = "comment"
 	j.AckAt = time.Now()
-	if replyTo == 0 {
-		j.PendingCommentID = id
-	}
+	j.PendingCommentID = id
 	if u.metrics != nil {
 		u.metrics.IncMentionAck("comment")
 		u.metrics.RecordMentionAckDuration(time.Since(start))
+	}
+}
+
+// postDeferredInlineAck publishes the inline acknowledgement once durable
+// queue admission has succeeded — never on a queue-full drop, where the
+// queue-full feedback is the single source of truth.
+func (u *WebhookUsecase) postDeferredInlineAck(ctx context.Context, j *domain.Review) {
+	if j == nil || j.AckState != "deferred" || u.gh == nil {
+		return
+	}
+	start := time.Now()
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(u.cfg.CommentTimeout, 5*time.Second))
+	defer cancel()
+	body := ackFallbackBody + "\n\n" + inProgressMarker
+	if j.DeliveryID != "" {
+		body += "\n<!-- elyoraa-ack:" + fingerprint(j.DeliveryID)[:16] + " -->"
+	}
+	if _, err := u.gh.PostFeedbackComment(ackCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, j.TriggerThreadRootID, body); err != nil {
+		j.AckState = "unavailable"
+		if u.metrics != nil {
+			u.metrics.IncMentionAck("unavailable")
+			u.metrics.IncMentionAckFailure("comment")
+		}
+		slog.Warn("deferred inline ack failed", "job", j.JobKey, "error", err)
+		return
+	}
+	j.AckState = "comment"
+	j.AckAt = time.Now()
+	if u.metrics != nil {
+		u.metrics.IncMentionAck("comment")
+		u.metrics.RecordMentionAckDuration(time.Since(start))
+	}
+}
+
+// syncJobRuntimeFields copies acknowledgement and status-write identifiers
+// into the dedup claim after the enqueue-time GitHub writes. TryStart returns
+// an independent job copy, so this locked update is what makes the fields
+// visible to supersession and (in Postgres mode) persistent for other replicas.
+func syncJobRuntimeFields(d dedup.Interface, job *domain.Review) {
+	if d == nil || job == nil {
+		return
+	}
+	d.UpdateJob(job.JobKey, func(slot *domain.Review) {
+		if slot.DeliveryID != "" && job.DeliveryID != "" && slot.DeliveryID != job.DeliveryID {
+			return
+		}
+		slot.PendingCommentID = job.PendingCommentID
+		slot.CheckRunID = job.CheckRunID
+		slot.CheckRunURL = job.CheckRunURL
+		slot.AckReactionID = job.AckReactionID
+		slot.AckState = job.AckState
+		slot.AckAt = job.AckAt
+	})
+}
+
+// rollbackUnqueuedJob undoes best-effort enqueue-time visibility writes when
+// durable queue admission fails. It never treats cleanup failures as job
+// failures; the user-facing queue-full state is the important final state.
+func rollbackUnqueuedJob(gh *github.Client, cfg *config.Config, job *domain.Review) {
+	if gh == nil || job == nil {
+		return
+	}
+	gh.UpdateCheck(*job, "cancelled", queueFullBody)
+	if job.AckReactionID > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), min(cfg.CommentTimeout, 5*time.Second))
+		if err := gh.RemoveReaction(ctx, job.InstallationID, job.Owner, job.Repo, job.TriggerKind, job.TriggerID, job.PRNumber, job.AckReactionID); err != nil {
+			slog.Warn("failed to roll back mention ack reaction", "job", job.JobKey, "error", err)
+		}
+		cancel()
+	}
+	if job.PendingCommentID != 0 {
+		editCtx, cancel := context.WithTimeout(context.Background(), cfg.CommentTimeout)
+		_ = gh.EditComment(editCtx, job.InstallationID, job.Owner, job.Repo, job.PendingCommentID, queueFullBody)
+		cancel()
 	}
 }
 
@@ -111,7 +191,7 @@ func (u *WebhookUsecase) emitMentionFeedback(ctx context.Context, j domain.Revie
 		return
 	}
 	// Never post duplicate feedback for the same PR+outcome inside the window.
-	key := fmt.Sprintf("fb:%s/%s#%d:%s:%s", j.Owner, j.Repo, j.PRNumber, outcome, j.HeadSHA)
+	key := fmt.Sprintf("fb:%s/%s#%d:%s:%s:%s", j.Owner, j.Repo, j.PRNumber, outcome, j.HeadSHA, strings.ToLower(j.TriggerAuthor))
 	if !u.feedback.allow(key, time.Now()) {
 		return
 	}
@@ -211,10 +291,13 @@ func (c *checkController) startWithContext(parent context.Context, summary strin
 	}
 	job := c.job
 	c.lastSent = time.Now()
-	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-	defer cancel()
+	// Keep the controller locked across the write itself. Releasing before the
+	// HTTP PATCH would let a terminal update finish first and then be overwritten
+	// by this older in-progress request.
 	err := c.gh.UpdateCheckWithSummary(ctx, job, "", summary)
+	c.mu.Unlock()
+	cancel()
 	if c.metrics != nil {
 		c.metrics.IncCheckUpdate("in_progress")
 		if err != nil {
@@ -238,13 +321,15 @@ func (c *checkController) progress(done, total int, elapsed time.Duration) {
 	job := c.job
 	c.lastSent = now
 	c.lastDone = done
-	c.mu.Unlock()
 
 	summary := fmt.Sprintf("Review in progress.\nEvidence delivered for %d of %d files.\nElapsed time: %d minute(s).",
 		done, total, max(0, int(elapsed.Minutes())))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	// Serialize the PATCH with finish: terminal state is a latch, not merely a
+	// boolean checked before an already in-flight write lands.
 	err := c.gh.UpdateCheckWithSummary(ctx, job, "", summary)
+	c.mu.Unlock()
+	cancel()
 	if c.metrics != nil {
 		c.metrics.IncCheckUpdate("in_progress")
 		if err != nil {
@@ -264,11 +349,11 @@ func (c *checkController) finish(conclusion, summary string) {
 	}
 	job := c.job
 	c.terminal = true
-	c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	err := c.gh.UpdateCheckWithSummary(ctx, job, conclusion, summary)
+	c.mu.Unlock()
+	cancel()
 	if c.metrics != nil {
 		c.metrics.IncCheckUpdate(conclusion)
 		if err != nil {

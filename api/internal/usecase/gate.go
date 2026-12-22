@@ -82,13 +82,13 @@ type gateVerdict struct {
 }
 
 func parseGateVerdict(out string) (gateVerdict, error) {
-	matches := jsonBlockRegex.FindAllStringSubmatchIndex(out, -1)
+	matches := findFencedBlocks(out, "json")
 	if len(matches) == 0 {
 		return gateVerdict{}, errors.New("no verdict block")
 	}
 	last := matches[len(matches)-1]
 	var v gateVerdict
-	if err := json.Unmarshal([]byte(out[last[2]:last[3]]), &v); err != nil {
+	if err := json.Unmarshal([]byte(last.body), &v); err != nil {
 		return gateVerdict{}, fmt.Errorf("unparseable verdict block: %w", err)
 	}
 	switch v.Verdict {

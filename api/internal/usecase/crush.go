@@ -605,6 +605,12 @@ func (r *crushRepo) runReadOnlyGit(ctx context.Context, args []string) (string, 
 	cmd.WaitDelay = time.Second
 	// Bound memory while still draining stdout/stderr so Git cannot block.
 	out := &crushOutput{limit: 128 << 10}
+	if args[0] == "show" {
+		// LEFT-side location verification reads whole base-revision files up
+		// to the same 2 MiB scale as RIGHT-side worktree verification. The
+		// +1 keeps oversize files distinguishable from exact-boundary reads.
+		out.limit = (2 << 20) + 1
+	}
 	if r.progress != nil && args[0] == "diff" && len(args) == 4 {
 		out.limit = (1 << 20) + 1
 	}

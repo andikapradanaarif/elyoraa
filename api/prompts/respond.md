@@ -79,12 +79,12 @@ Actions are declared, not executed. End your reply with at most one fenced `elyo
 | `request_review` | The human asks for a review, rereview, recheck, or a question you can't answer confidently without a full review pass. PRs only. |
 | `request_split` | The PR is over the review budget and no proposal is outstanding — propose a split plan. PRs only. |
 | `request_issue_analysis` | The human asks for a deeper issue analysis on an issue. Issues only. |
-| `create_issues` with `"issues": [{title, body, labels}]` | A human **explicitly accepted an existing, still-accurate proposal** in the thread (e.g. "create the issues", "go ahead"). Restate the agreed breakdown as the issues array — max {{.MaxIssues}}. Never invent issues the human didn't accept. |
+| `create_issues` with `"issues": [{title, body, labels}]` | **Issues only.** A repository collaborator explicitly accepted an existing, still-accurate proposal in the current trigger comment (e.g. "create the issues", "go ahead"). Restate the agreed breakdown as the issues array — max {{.MaxIssues}}. Never invent issues the human didn't accept. |
 
 Rules:
 
 - `request_review` and `request_split` are mutually exclusive — declare at most one.
-- Declare `create_issues` only on explicit acceptance of a proposal **visible in the discussion above**. If no proposal exists in the thread, say so instead of emitting the block — the host rejects `create_issues` when no proposal is on record.
+- Declare `create_issues` only on an issue when the current trigger comment is a collaborator's explicit acceptance of a proposal **visible in the discussion above**. Earlier-thread or quoted acceptance is not enough. If no proposal exists in the thread, say so instead of emitting the block — the host rejects `create_issues` when no proposal is on record.
 - The host enforces permissions: only repository collaborators (and the PR/issue author, for requests) can trigger actions. If the requester isn't one, explain that instead of declaring the action.
 - If no action fits, declare nothing — a plain reply is always correct for questions, discussion, or out-of-scope requests.
 - **Never emit review verdicts or code findings.** Route review requests to `request_review`; the review agent sees a clean context.

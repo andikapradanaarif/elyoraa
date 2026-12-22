@@ -18,9 +18,9 @@ func proposalKey(j *domain.Review) string {
 
 func parseProposal(out string) (queue.Proposal, error) {
 	var p queue.Proposal
-	blocks := jsonBlockRegex.FindAllStringSubmatch(out, -1)
+	blocks := findFencedBlocks(out, "json")
 	bad := errors.New("invalid structured split proposal")
-	if len(blocks) != 1 || json.Unmarshal([]byte(blocks[0][1]), &p) != nil || len(p.Issues) < 1 || len(p.Issues) > maxCreatedIssues {
+	if len(blocks) != 1 || json.Unmarshal([]byte(blocks[0].body), &p) != nil || len(p.Issues) < 1 || len(p.Issues) > maxCreatedIssues {
 		return queue.Proposal{}, bad
 	}
 	p = queue.Proposal{Markdown: github.RedactIssueField(strings.TrimSpace(p.Markdown)), Issues: p.Issues}

@@ -681,7 +681,14 @@ func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body
 	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, r.cfg.CommentTimeout)
+	parent := ctx
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// A model-deadline expiry must not also erase the final user-visible
+		// write. Give only the bounded GitHub publication a fresh timeout; an
+		// actual cancellation (supersession/shutdown) still stops the write.
+		parent = context.WithoutCancel(ctx)
+	}
+	writeCtx, cancel := context.WithTimeout(parent, r.cfg.CommentTimeout)
 	defer cancel()
 	if j.TriggerCommentID != 0 && j.IsRespond() {
 		return r.gh.ReplyInline(writeCtx, j, body)

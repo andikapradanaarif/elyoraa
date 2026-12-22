@@ -329,7 +329,7 @@ var oversizeCreateKeywords = []string{
 // review request wins over acceptance keywords ("don't split it, review
 // anyway" contains both "split it" and "anyway" — the human wants a review).
 func classifyOversize(triggerComment string) oversizeAction {
-	body := strings.ToLower(triggerComment)
+	body := strings.ToLower(stripNonActionableMarkdown(triggerComment))
 	for _, kw := range oversizeReviewKeywords {
 		if strings.Contains(body, kw) {
 			return oversizeReview

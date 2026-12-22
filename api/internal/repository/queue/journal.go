@@ -193,6 +193,35 @@ func (j *Journal) Reserve(ctx context.Context, key, value string) (stored string
 	return
 }
 
+// Release removes a pending empty reservation after GitHub definitively
+// rejects the write. It never clears a confirmed URL or another writer's
+// non-empty value, so uncertain outcomes remain conservatively pending.
+func (j *Journal) Release(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch {
+	case j.pool != nil:
+		_, err := j.pool.Exec(ctx, "DELETE FROM issue_operations WHERE operation_key=$1 AND value=''", key)
+		return err
+	case j.db != nil:
+		return j.db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket(operationsBucket)
+			if string(b.Get([]byte(key))) != "" {
+				return nil
+			}
+			return b.Delete([]byte(key))
+		})
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if j.operations[key] == "" {
+			delete(j.operations, key)
+		}
+		return nil
+	}
+}
+
 func (j *Journal) Confirm(ctx context.Context, key, url string) error {
 	if err := ctx.Err(); err != nil {
 		return err

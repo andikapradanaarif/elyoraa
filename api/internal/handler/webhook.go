@@ -102,9 +102,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = usecase.WithEventType(ctx, eventType)
 
 	review, err := h.uc.Handle(ctx, payload, sig)
+	if errors.Is(err, usecase.ErrNotForUs) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ignored"})
+		return
+	}
 	if err != nil {
 		if !errors.Is(err, usecase.ErrQueueFull) && !errors.Is(err, usecase.ErrDuplicate) &&
-			!errors.Is(err, usecase.ErrRateLimited) && !errors.Is(err, usecase.ErrCapped) {
+			!errors.Is(err, usecase.ErrRateLimited) && !errors.Is(err, usecase.ErrCapped) && !errors.Is(err, usecase.ErrUnauthorized) {
 			slog.Warn("webhook handle", "event", eventType, "delivery", deliveryID, "error", err)
 			http.Error(w, "webhook", http.StatusBadRequest)
 			return

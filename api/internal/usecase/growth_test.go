@@ -75,3 +75,27 @@ func TestLegacyScope(t *testing.T) {
 		}
 	}
 }
+
+// The publication marker is appended after the size footer on every published
+// review. Footer parsing must scan marker lines rather than requiring the
+// footer to be the body's final line.
+func TestSizeFooterParsedBeforePublicationMarker(t *testing.T) {
+	info := &github.PRInfo{BaseRef: "main", HeadSHA: "latest"}
+	prev := &github.PreviousReview{
+		FirstHead: "first",
+		Rounds:    []github.ReviewRound{{Head: "earlier", ChangesRequested: true}},
+	}
+	base := reviewScope{total: 360, outsideTests: 189}
+	current := reviewScope{total: 2958, outsideTests: 1168}
+	// Footer followed by the trailing publication marker — the shape of every
+	// real published review body.
+	prev.FirstBody = "review body" + base.footer(false, "main") + "\n\n<!-- elyoraa-pub:deadbeef -->"
+	info.Files = []*github.FileInfo{
+		{Path: "code.go", Additions: current.outsideTests},
+		{Path: "code_test.go", Additions: current.total - current.outsideTests},
+	}
+	got := scopeSummary(t.Context(), "", prev, info, false, true, nil)
+	if got == "" || !strings.Contains(got, "first review") {
+		t.Fatalf("size footer shadowed by publication marker: %q", got)
+	}
+}
