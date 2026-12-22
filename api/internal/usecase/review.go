@@ -1978,6 +1978,12 @@ func validateReviewOutput(out string) error {
 	if review.Comments == nil {
 		return errors.New("missing comments array")
 	}
+	// Minimal schema validation is part of the malformed-output contract so
+	// a typo'd severity or empty body earns the single repair retry instead
+	// of wasting the whole review on a clean failure.
+	if reason := checkFindingSemantics(review); reason != "" {
+		return errors.New(reason)
+	}
 	return nil
 }
 

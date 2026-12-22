@@ -71,12 +71,13 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 	rec, err := parseReconcileOutput("```json\n" + `{
  "prior_findings_status":[{"path":"a.go","line":1,"status":"still_present"},{"path":"b.go","line":2,"status":"fixed"},{"path":"wrong.go","line":3,"status":"fixed"}],
  "additional_comments":[
- {"prior_index":0,"path":"a.go","line":20,"body":"unrelated old defect on same line"},
- {"prior_index":0,"body":"duplicate"},
- {"prior_index":1,"body":"stale"},
- {"prior_index":2,"body":"wrong location"},
- {"prior_index":99,"body":"unknown"},
- {"body":"missing index"}]
+ {"prior_index":0,"path":"a.go","line":20,"severity":"high","body":"unrelated old defect on same line"},
+ {"prior_index":0,"path":"a.go","line":20,"severity":"high","body":"duplicate"},
+ {"prior_index":1,"path":"b.go","line":2,"severity":"high","body":"stale"},
+ {"prior_index":2,"path":"c.go","line":3,"severity":"high","body":"wrong location"},
+ {"prior_index":99,"path":"a.go","line":1,"severity":"high","body":"unknown"},
+ {"path":"a.go","line":1,"severity":"high","body":"missing index"},
+ {"prior_index":0,"path":"","line":0,"severity":"","body":""}]
  }` + "\n```")
 	if err != nil {
 		t.Fatal(err)

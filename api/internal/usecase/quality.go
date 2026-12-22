@@ -33,6 +33,12 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 	renames := buildRenameMap(files)
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
+		// Same lightweight schema check as the fresh pass. An invalid extra
+		// is dropped rather than failing the whole review: phase 1's verified
+		// findings must survive a reconcile-model formatting slip.
+		if findingSemantics(extra.Comment) != "" {
+			continue
+		}
 		if extra.PriorIndex == nil {
 			continue
 		}
