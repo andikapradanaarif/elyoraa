@@ -97,7 +97,7 @@ func fitReviewBody(prose, prefix, tail string) string {
 	return prefix + prose + tail
 }
 
-func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, tail, marker, skipLabel string) (reviewPublication, error) {
+func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, notes, tail, marker, skipLabel string) (reviewPublication, error) {
 	if validated.output == nil {
 		return reviewPublication{}, errors.New("missing final review validation")
 	}
@@ -106,14 +106,14 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 		target.BaseSHA != j.BaseSHA || target.HeadSHA != j.HeadSHA || target.DeliveryID != j.DeliveryID {
 		return reviewPublication{}, queue.ErrJobCancelled
 	}
+	summaryFindings := append([]domain.Comment(nil), validated.locations.Summary...)
 	inline := validated.locations.Inline
 	comments := r.gh.MapCommentsToPositions(pr.Files, inline)
 	if len(comments) != len(inline) {
 		// A position-mapping failure demotes every inline finding into the
-		// summary — and the body is refit so the appended verified findings
-		// never push prose or evidence past GitHub's size cap.
-		tail += formatSummaryFindings(inline)
+		// same single summary findings section — never a second appended copy.
+		summaryFindings = append(summaryFindings, inline...)
 		comments, inline = nil, nil
 	}
-	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, tail, comments, inline, validated.state, validated.outcome, marker, skipLabel)
+	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, notes, tail, summaryFindings, comments, inline, validated.state, validated.outcome, marker, skipLabel)
 }

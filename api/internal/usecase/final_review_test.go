@@ -84,7 +84,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 
 	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", "", pubMarker, ""); err != nil {
 		t.Fatalf("normal publication failed: %v", err)
 	}
 	mu.Lock()
@@ -112,7 +112,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		Path: "a.go", Line: 1, Severity: "high", RootCause: "bug", Baseline: "new behavior", Verification: "exercise the path",
 		Body: "bad -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial,
 	}}
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", "", pubMarker, ""); err != nil {
 		t.Fatalf("summary fallback publication failed: %v", err)
 	}
 	mu.Lock()
@@ -126,5 +126,113 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 	if strings.Contains(fallback, pemMaterial) {
 		t.Fatalf("private-key material survived summary fallback redaction: %q", fallback)
+	}
+}
+
+func TestFallbackSingleFindingsSection(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case p == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case p == "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprint(w, `{"number":7,"state":"open","base":{"sha":"base","ref":"main"},"head":{"sha":"head"}}`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `[]`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodPost:
+			var req struct {
+				Body     string `json:"body"`
+				Comments []struct {
+					Body string `json:"body"`
+				} `json:"comments"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode review request: %v", err)
+			}
+			mu.Lock()
+			bodies = append(bodies, req.Body)
+			posts := len(bodies)
+			mu.Unlock()
+			if posts == 1 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = fmt.Fprint(w, `{"message":"Line could not be resolved"}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"id":901}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gh := fixtureClient(t, srv.URL)
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "elyoraa", CommentTimeout: 2 * time.Second}, gh: gh}
+	j := &domain.Review{InstallationID: 1, Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "head", BaseSHA: "base"}
+	pr := &github.PRInfo{
+		BaseSHA: "base", BaseRef: "main", HeadSHA: "head",
+		Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}},
+	}
+	pubMarker := "<!-- elyoraa-pub:m1 -->"
+	summaryFinding := domain.Comment{Path: "a.go", Line: 1, Severity: "medium", RootCause: "summary defect", Baseline: "b", Body: "summary-only finding", Verification: "v"}
+	inlineFinding := domain.Comment{Path: "a.go", Line: 1, Severity: "high", RootCause: "inline defect", Baseline: "b", Body: "inline finding", Verification: "v"}
+	validated := validatedReview{
+		output:  &domain.Output{},
+		state:   "REQUEST_CHANGES",
+		outcome: "changes_requested",
+		target:  *j,
+	}
+	validated.locations.Summary = []domain.Comment{summaryFinding}
+	validated.locations.Inline = []domain.Comment{inlineFinding}
+
+	tail := "\n\n### Suggested follow-up issues (out of scope for this PR)\n- **t** — d\n\n<!-- elyoraa-verdict -->\n<!-- elyoraa-size-v1 false 1 1 aaa -->"
+	// The prose deliberately embeds the publication marker: it must be
+	// stripped so the marker survives exactly once at the end.
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose summary "+pubMarker, "", "", tail, pubMarker, ""); err != nil {
+		t.Fatalf("fallback publication failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("posts = %d, want 2", len(bodies))
+	}
+	body := bodies[1]
+
+	const heading = "### Additional verified findings"
+	if n := strings.Count(body, heading); n != 1 {
+		t.Fatalf("findings heading appears %d times, want exactly 1:\n%s", n, body)
+	}
+	// Both the summary-only finding and the demoted inline finding render in
+	// the SAME section.
+	if !strings.Contains(body, "summary-only finding") || !strings.Contains(body, "inline finding") {
+		t.Fatalf("fallback body missing findings:\n%s", body)
+	}
+	findingsAt := strings.Index(body, heading)
+	followupsAt := strings.Index(body, "### Suggested follow-up issues")
+	verdictAt := strings.Index(body, "<!-- elyoraa-verdict -->")
+	sizeAt := strings.Index(body, "<!-- elyoraa-size-v1")
+	pubAt := strings.Index(body, pubMarker)
+	if findingsAt < 0 || followupsAt < 0 || verdictAt < 0 || sizeAt < 0 || pubAt < 0 {
+		t.Fatalf("missing sections:\n%s", body)
+	}
+	if !(findingsAt < followupsAt && followupsAt < verdictAt && verdictAt < sizeAt && sizeAt < pubAt) {
+		t.Fatalf("section order wrong: findings=%d followups=%d verdict=%d size=%d pub=%d\n%s",
+			findingsAt, followupsAt, verdictAt, sizeAt, pubAt, body)
+	}
+	// The demoted inline finding renders inside the findings section, before
+	// the follow-ups — not appended after the markers.
+	inlineAt := strings.Index(body, "inline finding")
+	if inlineAt < findingsAt || inlineAt > followupsAt {
+		t.Fatalf("demoted inline finding outside the findings section: inline=%d findings=%d followups=%d\n%s",
+			inlineAt, findingsAt, followupsAt, body)
+	}
+	// The publication marker appears exactly once, terminating the body.
+	if n := strings.Count(body, pubMarker); n != 1 {
+		t.Fatalf("publication marker appears %d times:\n%s", n, body)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(body), pubMarker) {
+		t.Fatalf("publication marker not at body end:\n%s", body)
 	}
 }
