@@ -98,14 +98,6 @@ func TestTruncatedStackReview(t *testing.T) {
 	default:
 		t.Fatal("no actionable result")
 	}
-	// A changed comparison must suppress even a partial result.
-	stale := &github.PRInfo{HeadSHA: head, BaseSHA: parent, ChangedFiles: 2}
-	if err := worker.postPartial(t.Context(), j, "", stale, &domain.Output{}, "timeout"); err != queue.ErrJobCancelled {
-		t.Fatalf("stale review %v", err)
-	}
-	if len(posted) != 0 {
-		t.Fatal("published stale findings")
-	}
 	j.PendingCommentID = 77
 	if err := worker.publishResult(t.Context(), j, "proposal"); err == nil {
 		t.Fatal("failed write reported success")

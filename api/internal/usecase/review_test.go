@@ -257,14 +257,9 @@ func TestValidateReviewOutput(t *testing.T) {
 		t.Fatal("ambiguous prose plus bare JSON accepted")
 	}
 
-	// An approval with no audit trail is suspicious — reject.
-	if err := validateReviewOutput("```json\n{\"summary\": \"ok\", \"comments\": []}\n```"); err == nil {
-		t.Fatal("approval without audit fields should fail validation")
-	}
-
-	// A real approval with passes/files filled is fine.
-	good := "```json\n{\"summary\": \"clean\", \"comments\": [], \"passes_completed\": [\"correctness\"], \"files_reviewed\": [\"a.go\"]}\n```"
-	if err := validateReviewOutput(good); err != nil {
+	// A clean approval needs no audit trail — the audit-field gate is gone;
+	// schema validity plus the fail-closed verdict are the whole contract.
+	if err := validateReviewOutput("```json\n{\"summary\": \"ok\", \"comments\": []}\n```"); err != nil {
 		t.Fatalf("valid approval rejected: %v", err)
 	}
 

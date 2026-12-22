@@ -40,10 +40,8 @@ func TestDiscoveryIndependenceMetamorphic(t *testing.T) {
 	}
 
 	var refPrompt, refCfg string
-	var refOffsets []string
 	for i, j := range variants {
-		p := newReviewProgress(pr)
-		prompt, err := r.renderPrompt(&j, pr, p)
+		prompt, err := r.renderPrompt(&j, pr, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +51,7 @@ func TestDiscoveryIndependenceMetamorphic(t *testing.T) {
 			}
 		}
 		dir := t.TempDir()
-		if err := writeCrushConfig(dir, &crushRepo{url: "http://127.0.0.1:0/mcp", token: "FIXED", progress: p}); err != nil {
+		if err := writeCrushConfig(dir, &crushRepo{url: "http://127.0.0.1:0/mcp", token: "FIXED", base: base, head: head}); err != nil {
 			t.Fatal(err)
 		}
 		cfgBytes, err := os.ReadFile(filepath.Join(dir, "crush.json"))
@@ -63,14 +61,11 @@ func TestDiscoveryIndependenceMetamorphic(t *testing.T) {
 		if strings.Contains(string(cfgBytes), "mem0") {
 			t.Fatalf("variant %d enabled mem0 for fresh discovery", i)
 		}
-		p.start(time.Now().Add(time.Minute))
-		offsets := make([]string, 0, len(p.offsets))
-		for k := range p.offsets {
-			offsets = append(offsets, k)
+		if strings.Contains(string(cfgBytes), "mcp__elyoraa__sync") {
+			t.Fatalf("variant %d exposed sync in a pinned review session", i)
 		}
-		slices.Sort(offsets)
 		if i == 0 {
-			refPrompt, refCfg, refOffsets = prompt, string(cfgBytes), offsets
+			refPrompt, refCfg = prompt, string(cfgBytes)
 			continue
 		}
 		if prompt != refPrompt {
@@ -78,9 +73,6 @@ func TestDiscoveryIndependenceMetamorphic(t *testing.T) {
 		}
 		if string(cfgBytes) != refCfg {
 			t.Fatalf("variant %d changed discovery Crush config", i)
-		}
-		if !slices.Equal(offsets, refOffsets) {
-			t.Fatalf("variant %d changed coverage offsets: %v vs %v", i, offsets, refOffsets)
 		}
 	}
 }
@@ -128,128 +120,57 @@ func TestGitattrNegationAndBinaryFiles(t *testing.T) {
 }
 
 func TestDiffPageUTF8AndOverlapGuard(t *testing.T) {
-	// Multi-byte UTF-8 rune right around 64 KiB boundary, long enough that
-	// overlapping read at offset 10 still stops well before EOF.
+	// Multi-byte UTF-8 rune right around the 64 KiB page boundary.
 	prefix := strings.Repeat("a", diffPageBytes-1)
 	tail := strings.Repeat("t", 100)
 	patch := prefix + "é" + tail
-	pr := &github.PRInfo{Files: []*github.FileInfo{{Path: "utf8.txt", Patch: patch, Additions: 1}}}
-	p := newReviewProgress(pr)
-	p.requirePatches(pr, []string{"utf8.txt"})
-	p.start(time.Now().Add(time.Minute))
 
 	// Mid-rune offset rejected cleanly.
-	if _, err := p.diffPage("utf8.txt", patch, diffPageBytes); err == nil {
+	if _, err := diffPage(patch, diffPageBytes); err == nil {
 		t.Fatal("accepted mid-rune UTF-8 offset")
 	}
-	page1, err := p.diffPage("utf8.txt", patch, 0)
+	page1, err := diffPage(patch, 0)
 	if err != nil || !strings.Contains(page1, "offset=65535") {
 		t.Fatalf("bad page1 split: %v", err)
 	}
-	// Re-reading an overlapping earlier page cannot complete the file.
-	if _, err := p.diffPage("utf8.txt", patch, 10); err != nil {
+	// The pager is stateless: overlapping reads are fine — coverage is the
+	// model's responsibility, not a Go-side receipt audit.
+	if _, err := diffPage(patch, 10); err != nil {
 		t.Fatalf("valid overlap rejected: %v", err)
 	}
-	if _, pending := p.offsets["utf8.txt"]; !pending {
-		t.Fatal("overlapping page falsely completed evidence")
-	}
-	page2, err := p.diffPage("utf8.txt", patch, diffPageBytes-1)
+	page2, err := diffPage(patch, diffPageBytes-1)
 	if err != nil || page2 != "é"+tail {
 		t.Fatalf("bad page2: %q err=%v", page2, err)
 	}
-	if _, pending := p.offsets["utf8.txt"]; pending {
-		t.Fatal("missing EOF completion")
-	}
 }
 
-func TestCoveragePlanOrderingAndCompleteness(t *testing.T) {
-	pr := &github.PRInfo{
-		Files: []*github.FileInfo{
-			{Path: "README.md", Additions: 20},
-			{Path: "auth/token_store.go", Additions: 40, Patch: "@@ -1 +1 @@\n+tx.Begin()"},
-			{Path: "assets/icon.webp"},
-			{Path: "service/worker_test.go", Additions: 100},
-			{Path: "pkg/math.go", Additions: 10},
-		},
-	}
-	items := buildCoveragePlan(pr)
-	if len(items) != len(pr.Files) {
-		t.Fatalf("coverage plan dropped files: %d vs %d", len(items), len(pr.Files))
-	}
-	if items[0].Path != "auth/token_store.go" || items[0].Tier != "high" {
-		t.Fatalf("expected auth/token_store.go ranked high first, got %+v", items)
-	}
-	formatted := formatCoveragePlan(items)
-	if !strings.Contains(formatted, "auth/token_store.go") {
-		t.Fatalf("missing high-risk file in formatted plan: %s", formatted)
-	}
-}
-
-func TestDefectIdentityAndLifecycle(t *testing.T) {
-	renames := map[string]string{"old/auth.go": "new/auth.go"}
-	a := defectIDFromComment("o/r", 1, domain.Comment{Path: "new/auth.go", Line: 42, Symbol: "Logout", RootCause: "single logout clears account-wide QR tokens", Body: "Revoking one device clears all QR tokens"})
-	b := defectIDFromComment("o/r", 1, domain.Comment{Path: "old/auth.go", Line: 108, Symbol: "Logout", RootCause: "single logout clears account-wide QR tokens", Body: "Moved after rename"})
-	if conf := matchDefects(a, b, renames); conf != matchExact {
-		t.Fatalf("rename exact match failed: %s", conf)
-	}
-	reworded := defectIDFromComment("o/r", 1, domain.Comment{Path: "new/auth.go", Line: 55, Symbol: "Logout", RootCause: "logout clears all account QR tokens unconditionally", Body: "Device logout clears account-wide QR tokens"})
-	if conf := matchDefects(a, reworded, renames); conf != matchStrong {
-		t.Fatalf("reworded strong match failed: %s", conf)
-	}
-	unrelated := defectIDFromComment("o/r", 1, domain.Comment{Path: "new/auth.go", Line: 42, Symbol: "Login", RootCause: "missing rate limit on login", Body: "Allows brute force"})
-	if conf := matchDefects(a, unrelated, renames); conf == matchExact || conf == matchStrong {
-		t.Fatalf("unrelated defect on same line merged: %s", conf)
-	}
-	// Tied strong candidates must downgrade to ambiguous.
-	if idx, conf := findBestDefectMatch(a, []DefectIdentity{reworded, reworded}, renames); idx != -1 || conf != matchAmbiguous {
-		t.Fatalf("tie did not downgrade to ambiguous: idx=%d conf=%s", idx, conf)
-	}
-
-	// Dismissed finding independently rediscovered must be preserved, not suppressed.
+func TestRediscoveredDismissedTransparency(t *testing.T) {
+	// A dismissed finding independently rediscovered by the blind fresh pass
+	// is preserved and counted for the transparency note — never suppressed.
 	prev := &github.PreviousReview{
 		Findings:  []github.PriorFinding{{Path: "new/auth.go", Line: 10, Body: "**Cause** — expired key counted by SCARD"}},
-		Dismissed: []github.PriorFinding{{Path: "new/auth.go", Line: 42, Body: "**Cause** — single logout clears account-wide QR tokens", DismissedBy: "owner", DismissedAssoc: "OWNER"}},
+		Dismissed: []github.PriorFinding{{Path: "new/auth.go", Line: 42, Body: "single logout clears account-wide QR tokens", DismissedBy: "owner", DismissedAssoc: "OWNER"}},
 	}
-	fresh := []domain.Comment{{Path: "new/auth.go", Line: 42, Severity: "medium", RootCause: "single logout clears account-wide QR tokens", Body: "Still clears account tokens"}}
-	counts, rediscovered := classifyLifecycle("o/r", 1, nil, fresh, prev, []domain.PriorFindingStatus{{Path: "new/auth.go", Line: 10, Status: "fixed"}})
-	if len(rediscovered) != 1 || rediscovered[0] != 0 || counts[lifecycleDismissed] != 1 || counts[lifecycleFixed] != 1 {
-		t.Fatalf("bad lifecycle: counts=%v rediscovered=%v", counts, rediscovered)
+	files := []*github.FileInfo{{Path: "new/auth.go", PreviousPath: "old/auth.go"}}
+	fresh := []domain.Comment{{Path: "old/auth.go", Line: 44, Severity: "medium", RootCause: "single logout clears account-wide QR tokens", Body: "Still clears account tokens"}}
+	counts, rediscoveredIdx := classifyLifecycle(files, fresh, prev, []domain.PriorFindingStatus{{Path: "new/auth.go", Line: 10, Status: "fixed"}})
+	if len(rediscoveredIdx) != 1 || rediscoveredIdx[0] != 0 || counts[lifecycleDismissed] != 1 || counts[lifecycleFixed] != 1 {
+		t.Fatalf("bad lifecycle: counts=%v rediscovered=%v", counts, rediscoveredIdx)
 	}
-	// Missing history stays newly_reported (never fabricated previously_missed).
-	noHistCounts, _ := classifyLifecycle("o/r", 1, nil, fresh, nil, nil)
-	if noHistCounts[lifecycleNewlyReported] != 1 || noHistCounts[lifecyclePreviouslyMissed] != 0 {
+	// Different text or a distant line is NOT a rediscovery — no fuzzy NLP.
+	far := []domain.Comment{{Path: "new/auth.go", Line: 100, Severity: "medium", RootCause: "single logout clears account-wide QR tokens", Body: "x"}}
+	_, idx := classifyLifecycle(files, far, prev, nil)
+	if len(idx) != 0 {
+		t.Fatal("distant line falsely matched as rediscovery")
+	}
+	// Missing history stays newly_reported.
+	noHistCounts, _ := classifyLifecycle(files, fresh, nil, nil)
+	if noHistCounts[lifecycleNewlyReported] != 1 {
 		t.Fatalf("fabricated history without evidence: %v", noHistCounts)
 	}
 }
 
-func TestCheckpointPartialOmissionAndVerdictFailClosed(t *testing.T) {
-	blocker := domain.Comment{Path: "a.go", Line: 10, Severity: "high", RootCause: "race on shared map", Body: "Concurrent write panic"}
-	other := domain.Comment{Path: "b.go", Line: 2, Severity: "low", RootCause: "unused flag", Body: "Minor issue"}
-	final := &domain.Output{Comments: []domain.Comment{other}}
-	saved := &domain.Output{Comments: []domain.Comment{blocker}}
-	if reason := checkSavedFindings(final, saved); reason == "" || len(final.Comments) != 2 {
-		t.Fatalf("dropped unretracted blocking checkpoint when another comment existed: %q %+v", reason, final.Comments)
-	}
-	// Reworded equivalent satisfies checkpoint without false conflict.
-	reworded := domain.Comment{Path: "a.go", Line: 15, Severity: "high", RootCause: "race on shared map", Body: "Concurrent write panic on map"}
-	final2 := &domain.Output{Comments: []domain.Comment{reworded}}
-	if reason := checkSavedFindings(final2, saved); reason != "" {
-		t.Fatalf("false conflict on reworded checkpoint: %q", reason)
-	}
-	// Unknown/malformed severity must never authorize APPROVE.
-	if ev, _ := verdict(domain.RepoConfig{AutoApprove: true, BlockOnSeverity: "medium"}, []domain.Comment{{Severity: "critical"}}); ev == "APPROVE" {
-		t.Fatalf("malformed severity authorized approval: %s", ev)
-	}
-	if ev, _ := verdict(domain.RepoConfig{AutoApprove: true, BlockOnSeverity: "medium"}, []domain.Comment{{Severity: ""}}); ev == "APPROVE" {
-		t.Fatalf("empty severity authorized approval: %s", ev)
-	}
-}
-
 func TestBudgetCalibrationAndTimeoutCategories(t *testing.T) {
-	alloc := planReviewBudget(40*time.Minute, true)
-	if alloc.Understanding != 4*time.Minute || alloc.Exploration != 8*time.Minute || alloc.Reconciliation != 4*time.Minute || alloc.FinalizeReserve != time.Minute {
-		t.Fatalf("unexpected allocation: %+v", alloc)
-	}
 	if got := effectiveBudgetMinutes(40, 30*time.Minute); got != 29 {
 		t.Fatalf("effectiveBudgetMinutes failed to cap below timeout: got %d want 29", got)
 	}

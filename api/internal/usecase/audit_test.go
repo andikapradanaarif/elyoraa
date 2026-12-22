@@ -44,12 +44,6 @@ func TestPolicyAndEvidenceAgree(t *testing.T) {
 		if patch != "[1]\nsafe patch\n" || strings.Join(missing, ",") != "missing" {
 			t.Fatalf("patch %q missing %v", patch, missing)
 		}
-		p := newReviewProgress(pr)
-		p.requirePatches(pr, append(missing, "schema"))
-		p.start(time.Now())
-		if len(p.offsets) != 1 {
-			t.Fatal(p.offsets)
-		}
 	}
 }
 

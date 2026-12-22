@@ -15,7 +15,6 @@ import (
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
-	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
 func (r *ReviewUsecase) recordAttempt(a queue.ReviewAttempt, err error) {
@@ -31,9 +30,6 @@ func (r *ReviewUsecase) recordAttempt(a queue.ReviewAttempt, err error) {
 		r.metrics.IncReviewOutcome(a.Outcome)
 		if a.TimeoutCategory != "" && a.TimeoutCategory != timeoutNone {
 			r.metrics.IncTimeoutCategory(a.TimeoutCategory)
-		}
-		for range a.Retractions {
-			r.metrics.IncCheckpointRetraction()
 		}
 		for range a.Fixed {
 			r.metrics.IncRecheckStatus(lifecycleFixed)
@@ -61,16 +57,6 @@ func (r *ReviewUsecase) recordAttempt(a queue.ReviewAttempt, err error) {
 	if err := r.q.Journal().Record(ctx, a); err != nil {
 		slog.Warn("review attempt history unavailable", "delivery", a.Delivery, "error", err)
 	}
-}
-
-func countReviewed(pr *github.PRInfo, out *domain.Output) int {
-	n := 0
-	for _, f := range pr.Files {
-		if slices.Contains(out.FilesReviewed, f.Path) {
-			n++
-		}
-	}
-	return n
 }
 
 func reviewEvidence(a *queue.ReviewAttempt, out *domain.Output, freshCount int) {

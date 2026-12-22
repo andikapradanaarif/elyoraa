@@ -84,7 +84,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 
 	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", pubMarker, ""); err != nil {
 		t.Fatalf("normal publication failed: %v", err)
 	}
 	mu.Lock()
@@ -112,7 +112,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		Path: "a.go", Line: 1, Severity: "high", RootCause: "bug", Baseline: "new behavior", Verification: "exercise the path",
 		Body: "bad -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial,
 	}}
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", pubMarker, ""); err != nil {
 		t.Fatalf("summary fallback publication failed: %v", err)
 	}
 	mu.Lock()

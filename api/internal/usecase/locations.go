@@ -321,12 +321,11 @@ func formatSummaryFindings(summaryOnly []domain.Comment) string {
 	return b.String()
 }
 
-// checkFindingSemantics validates semantic completeness independently of
-// inline diff-line availability.
+// checkFindingSemantics validates the minimal finding schema independently of
+// inline diff-line availability: valid severity, anchored path/line, and a
+// non-empty explanation. Richer fields (root cause, verification) sharpen the
+// published review but never gate it.
 func checkFindingSemantics(review *domain.Output) string {
-	if strings.TrimSpace(review.HighSeveritySweep) == "" || strings.TrimSpace(review.Summary) == "" {
-		return "The assessment or high-impact check was missing."
-	}
 	for _, c := range review.Comments {
 		if reason := findingSemantics(c); reason != "" {
 			return reason
@@ -336,11 +335,8 @@ func checkFindingSemantics(review *domain.Output) string {
 }
 
 func findingSemantics(c domain.Comment) string {
-	if !slices.Contains([]string{"high", "medium", "low"}, c.Severity) || strings.TrimSpace(c.Path) == "" || c.Line <= 0 || strings.TrimSpace(c.Body) == "" || strings.TrimSpace(c.Verification) == "" {
-		return "A finding lacked a valid location, severity, explanation or regression check."
-	}
-	if strings.TrimSpace(c.RootCause) == "" || strings.TrimSpace(c.Baseline) == "" {
-		return "A finding lacked a root cause or comparison with the base revision."
+	if !slices.Contains([]string{"high", "medium", "low"}, c.Severity) || strings.TrimSpace(c.Path) == "" || c.Line <= 0 || strings.TrimSpace(c.Body) == "" {
+		return "A finding lacked a valid location, severity, or explanation."
 	}
 	return ""
 }

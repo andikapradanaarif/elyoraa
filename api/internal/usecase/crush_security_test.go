@@ -203,11 +203,7 @@ func TestCrushSyncVisibilityAndCallCap(t *testing.T) {
 		t.Fatalf("sync function invoked %d times, want 2", calls)
 	}
 
-	pinnedCalls := 0
-	pinned, err := startReviewRepo(context.Background(), dir, func(context.Context) error {
-		pinnedCalls++
-		return nil
-	}, &reviewProgress{})
+	pinned, err := startReviewRepo(context.Background(), dir, "0123456789abcdef0123456789abcdef01234567", "1123456789abcdef0123456789abcdef01234567", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,9 +213,6 @@ func TestCrushSyncVisibilityAndCallCap(t *testing.T) {
 	}
 	if _, err := pinned.call(context.Background(), "sync", json.RawMessage(`{}`)); err == nil {
 		t.Fatal("pinned review sync call succeeded")
-	}
-	if pinnedCalls != 0 {
-		t.Fatal("pinned review invoked repository sync")
 	}
 
 	type crushPolicy struct {

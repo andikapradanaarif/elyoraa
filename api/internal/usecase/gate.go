@@ -125,7 +125,7 @@ func (r *ReviewUsecase) renderGatePrompt(j *domain.Review, prInfo *github.PRInfo
 		"BudgetMinutes": jobBudget(r.cfg, *j),
 		"Files":         prInfo.Files,
 		"Truncated":     prInfo.FilesTruncated,
-		"SyncCmd":       r.syncCmd(),
+		"SyncCmd":       "mcp__elyoraa__sync",
 	}
 
 	var buf bytes.Buffer

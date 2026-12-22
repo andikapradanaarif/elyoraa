@@ -20,47 +20,47 @@ func TestFindingQuality(t *testing.T) {
 		valid  bool
 	}{
 		{"added", func(c *domain.Comment) {}, true},
-		{"later hunk", func(c *domain.Comment) { c.Line = 50 }, true},
-		{"context near deletion", func(c *domain.Comment) { c.Line = 8 }, true},
-		{"omitted patch", func(c *domain.Comment) { c.Path = "large.go" }, true},
-		{"outside hunks", func(c *domain.Comment) { c.Line = 10 }, false},
-		{"unknown path", func(c *domain.Comment) { c.Path = "other.go" }, false},
-		{"missing baseline", func(c *domain.Comment) { c.Baseline = " " }, false},
-		{"missing cause", func(c *domain.Comment) { c.RootCause = "" }, false},
-		{"missing regression check", func(c *domain.Comment) { c.Verification = " " }, false},
 		{"invalid severity", func(c *domain.Comment) { c.Severity = "maybe" }, false},
 		{"empty explanation", func(c *domain.Comment) { c.Body = "" }, false},
+		{"missing path", func(c *domain.Comment) { c.Path = "" }, false},
+		{"zero line", func(c *domain.Comment) { c.Line = 0 }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := good
 			tc.change(&c)
-			out := &domain.Output{Summary: "Failed transaction", HighSeveritySweep: "Checked transaction rollback", Comments: []domain.Comment{c, c}}
-			reason := checkFindings(pr, out)
+			out := &domain.Output{Summary: "Failed transaction", Comments: []domain.Comment{c, c}}
+			reason := checkFindingSemantics(out)
 			if (reason == "") != tc.valid {
 				t.Fatalf("valid=%t reason=%q", tc.valid, reason)
 			}
-			if tc.valid && len(out.Comments) != 1 {
-				t.Fatal("duplicate finding")
-			}
 		})
+	}
+	// Exact duplicates collapse; location resolution is separate from semantics.
+	out := &domain.Output{Comments: []domain.Comment{good, good}}
+	out.Comments = dedupeExactFindings(out.Comments)
+	if len(out.Comments) != 1 {
+		t.Fatal("duplicate finding")
 	}
 	mapped := new(github.Client).MapCommentsToPositions(pr.Files, []domain.Comment{good})
 	if len(mapped) != 1 || !strings.Contains(mapped[0].Body, good.Verification) {
 		t.Fatalf("missing verification: %+v", mapped)
 	}
-	if checkFindings(pr, &domain.Output{Summary: "Clean"}) == "" {
-		t.Fatal("missing sweep passed")
+	// Exact inline lines resolve; lines outside the diff hunks do not.
+	plan := resolveReviewLocations(t.Context(), pr, t.TempDir(), []domain.Comment{good})
+	if len(plan.Inline) != 1 {
+		t.Fatalf("exact inline not resolved: %+v", plan)
 	}
-}
-
-func TestCheckpointConflictsWithApproval(t *testing.T) {
-	final := &domain.Output{Summary: "Clean"}
-	saved := &domain.Output{Comments: []domain.Comment{{Body: "lost update"}}}
-	if checkSavedFindings(final, saved) == "" || len(final.Comments) != 1 {
-		t.Fatal("checkpoint was silently dropped")
+	outside := good
+	outside.Line = 10
+	plan = resolveReviewLocations(t.Context(), pr, t.TempDir(), []domain.Comment{outside})
+	if len(plan.Inline) != 0 {
+		t.Fatal("out-of-hunk line resolved inline")
 	}
-	if checkSavedFindings(final, nil) != "" {
-		t.Fatal("missing checkpoint should not block review")
+	unknown := good
+	unknown.Path = "other.go"
+	plan = resolveReviewLocations(t.Context(), pr, t.TempDir(), []domain.Comment{unknown})
+	if len(plan.Unresolved) != 1 {
+		t.Fatalf("unknown path not unresolved: %+v", plan)
 	}
 }
 
@@ -81,7 +81,7 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mergeRecheck(prev, review, rec)
+	mergeRecheckWithFiles(prev, review, rec, nil)
 	if len(review.Comments) != 2 || !sameComment(review.Comments[0], fresh) || review.Comments[1].Body != "unrelated old defect on same line" {
 		t.Fatalf("bad merge %+v", review.Comments)
 	}
@@ -95,23 +95,22 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 	}
 }
 
-func TestRecheckVerdict(t *testing.T) {
-	blocker := domain.Comment{RootCause: "stale update", Baseline: "Previously serialized.", Path: "a.go", Line: 1, Severity: "high", Body: "Lost update", Verification: "Retry the same update twice and check the balance."}
-	out := &domain.Output{Summary: "Clean", HighSeveritySweep: "Checked writes", PriorFindings: []domain.PriorFindingStatus{{Status: "still_present"}}}
-	if finishRecheck(out, 0) == "" {
-		t.Fatal("approved an unresolved blocker")
+func TestVerdictFailsClosed(t *testing.T) {
+	rc := domain.RepoConfig{AutoApprove: true}
+	// Unknown severity never approves — the verdict is fail-closed.
+	for _, severity := range []string{"", "maybe", "HIGH", "critical"} {
+		state, _ := verdict(rc, []domain.Comment{{Path: "a", Line: 1, Severity: severity, Body: "x"}})
+		if state == "APPROVE" {
+			t.Fatalf("approved unknown severity %q", severity)
+		}
 	}
-	out.Comments = []domain.Comment{blocker}
-	if reason := finishRecheck(out, 0); reason != "" || strings.Contains(out.Summary, "Clean") {
-		t.Fatalf("contradictory summary %q, reason %q", out.Summary, reason)
+	if state, outcome := verdict(rc, []domain.Comment{{Path: "a", Line: 1, Severity: "high", Body: "x"}}); state != "REQUEST_CHANGES" || outcome != "changes_requested" {
+		t.Fatal("high severity did not block")
 	}
-	out.Comments = append(out.Comments, domain.Comment{Path: "unknown"})
-	if reason := finishRecheck(out, 1); reason == "" || len(out.Comments) != 2 || !sameComment(out.Comments[0], blocker) {
-		t.Fatalf("lost fresh finding: %+v, %s", out, reason)
+	if state, _ := verdict(rc, nil); state != "APPROVE" {
+		t.Fatal("clean review did not approve under auto_approve")
 	}
-
-	out.Comments = []domain.Comment{{Path: "unknown"}, blocker}
-	if reason := finishRecheck(out, 0); reason == "" || len(out.Comments) != 2 || !sameComment(out.Comments[1], blocker) {
-		t.Fatalf("lost valid recheck: %+v %s", out, reason)
+	if state, _ := verdict(domain.RepoConfig{}, nil); state != "COMMENT" {
+		t.Fatal("clean review without auto_approve did not comment")
 	}
 }

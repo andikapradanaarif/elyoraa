@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
@@ -25,60 +24,34 @@ type validatedReview struct {
 	target         domain.Review
 }
 
-func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, progress *reviewProgress, review *domain.Output, fresh []domain.Comment, policy domain.RepoConfig, locations locationPlan) (validatedReview, error) {
+func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, review *domain.Output, policy domain.RepoConfig, locations locationPlan) (validatedReview, error) {
 	if ctx.Err() != nil || pr.Owner != j.Owner || pr.Repo != j.Repo || pr.Number != j.PRNumber ||
-		pr.HeadSHA != j.HeadSHA || pr.BaseSHA != j.BaseSHA || !sameReviewTarget(pr, pr) ||
-		progress.head != j.HeadSHA || progress.base != j.BaseSHA {
+		pr.HeadSHA != j.HeadSHA || pr.BaseSHA != j.BaseSHA {
 		return validatedReview{}, queue.ErrJobCancelled
 	}
 	out := cloneOutput(review)
-	if !progress.sameManifest(pr) || out.Comments == nil || progress.unseen(out) != 0 || !fullCoverage(pr, out) {
-		return validatedReview{}, errors.New("final review has incomplete manifest, evidence or coverage")
+	if out.Comments == nil {
+		return validatedReview{}, errors.New("final review is missing its comments array")
 	}
-	if reason := checkFindingSemantics(out); reason != "" {
-		return validatedReview{}, errors.New(reason)
-	}
-	ledger := progress.checkpointLedger()
-	if _, reason := applyCheckpointReconciliation(cloneOutput(out), ledger, pr.Files); reason != "" {
-		return validatedReview{}, errors.New(reason)
-	}
-	// Checkpoint reconciliation may enrich a copy; if the actual payload lost
-	// severity after adjudication, fail instead of applying a late mutation.
-	for _, rec := range ledger {
-		if !rec.active() {
-			continue
+	// Every finding must carry a valid severity and a non-empty body, and must
+	// have resolved to either an inline or a verified summary-only location.
+	for i, c := range out.Comments {
+		if severityRank(c.Severity) == 0 {
+			return validatedReview{}, fmt.Errorf("finding %d has invalid severity %q", i+1, c.Severity)
 		}
-		if !slices.ContainsFunc(out.Comments, func(c domain.Comment) bool {
-			return slices.Contains(checkpointRefs(c), rec.ID) && checkpointSeverityRank(c.Severity) >= checkpointSeverityRank(rec.Comment.Severity)
-		}) {
-			return validatedReview{}, errors.New("final finding lost a checkpoint disposition or severity")
-		}
-	}
-	renames := buildRenameMap(pr.Files)
-	used := make([]bool, len(out.Comments))
-	for _, finding := range fresh {
-		matched := false
-		for i, c := range out.Comments {
-			a, b := finding, c
-			a.Path, b.Path = canonicalPath(a.Path, renames), canonicalPath(b.Path, renames)
-			if !used[i] && sameFindingContent(a, b) {
-				used[i], matched = true, true
-				break
-			}
-		}
-		if !matched {
-			return validatedReview{}, errors.New("a fresh finding changed after adjudication")
+		if strings.TrimSpace(c.Body) == "" {
+			return validatedReview{}, fmt.Errorf("finding %d has an empty body", i+1)
 		}
 	}
 	if len(locations.Unresolved) != 0 || len(locations.All) != len(out.Comments) {
 		return validatedReview{}, errors.New("final review has unresolved finding locations")
 	}
+	renames := buildRenameMap(pr.Files)
 	verified := locationPlan{}
 	for i, item := range locations.All {
 		original := item.Original
 		original.Path = canonicalPath(original.Path, renames)
-		if !sameComment(item.Original, out.Comments[i]) || !sameFindingContent(original, item.Resolved) ||
-			!slices.Equal(checkpointRefs(item.Original), checkpointRefs(item.Resolved)) {
+		if !sameComment(item.Original, out.Comments[i]) || !sameFindingContent(original, item.Resolved) {
 			return validatedReview{}, fmt.Errorf("location record changed finding %d", i+1)
 		}
 		switch item.Result {
@@ -90,8 +63,6 @@ func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInf
 			return validatedReview{}, fmt.Errorf("location validation incomplete for finding %d", i+1)
 		}
 	}
-	verified.Inline = cloneComments(verified.Inline)
-	verified.Summary = cloneComments(verified.Summary)
 	out.Comments = verified.verifiedFindings()
 	state, outcome := verdict(policy, out.Comments)
 	return validatedReview{output: out, locations: verified, state: state, outcome: outcome, target: *j}, nil
@@ -126,7 +97,7 @@ func fitReviewBody(prose, prefix, tail string) string {
 	return prefix + prose + tail
 }
 
-func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, summary, marker, skipLabel string) (reviewPublication, error) {
+func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, tail, marker, skipLabel string) (reviewPublication, error) {
 	if validated.output == nil {
 		return reviewPublication{}, errors.New("missing final review validation")
 	}
@@ -138,9 +109,11 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 	inline := validated.locations.Inline
 	comments := r.gh.MapCommentsToPositions(pr.Files, inline)
 	if len(comments) != len(inline) {
-		// Keep the entire verified set if an inline transformation failed.
-		summary += formatSummaryFindings(inline)
+		// A position-mapping failure demotes every inline finding into the
+		// summary — and the body is refit so the appended verified findings
+		// never push prose or evidence past GitHub's size cap.
+		tail += formatSummaryFindings(inline)
 		comments, inline = nil, nil
 	}
-	return r.publishReviewWithRecovery(ctx, j, pr, strings.ReplaceAll(summary, marker, "")+"\n\n"+marker, comments, inline, validated.state, validated.outcome, marker, skipLabel)
+	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, tail, comments, inline, validated.state, validated.outcome, marker, skipLabel)
 }
