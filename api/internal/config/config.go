@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -131,6 +133,15 @@ func Load() (*Config, error) {
 		adminPort = "8081"
 	}
 
+	var env envParser
+
+	// os.LookupEnv (not getEnv): an explicitly empty PR_SKIP_LABEL disables
+	// the opt-out label, as documented.
+	prSkipLabel := "elyoraa:skip"
+	if v, ok := os.LookupEnv("PR_SKIP_LABEL"); ok {
+		prSkipLabel = v
+	}
+
 	cfg := &Config{
 		Port:                   getEnv("PORT", "8080"),
 		DatabaseURL:            os.Getenv("DATABASE_URL"),
@@ -142,58 +153,63 @@ func Load() (*Config, error) {
 		BotHandle:              getEnv("BOT_HANDLE", "elyoraa"),
 		TokenDir:               getEnv("ELYORAA_TOKEN_DIR", "/var/lib/elyoraa/tokens"),
 		WorkspaceBase:          getEnv("WORKSPACE_BASE", "/var/lib/elyoraa/workspace"),
-		CheckRuns:              getBool("GITHUB_CHECK_RUNS", false),
-		ReviewThreadAck:        getBool("REVIEW_THREAD_ACK", true),
+		CheckRuns:              env.getBool("GITHUB_CHECK_RUNS", false),
+		ReviewThreadAck:        env.getBool("REVIEW_THREAD_ACK", true),
 		MasterAdminEmail:       os.Getenv("MASTER_ADMIN_EMAIL"),
 		AdminPort:              adminPort,
 		AdminProxySecret:       os.Getenv("ADMIN_PROXY_SECRET"),
 		AdminBootstrapToken:    os.Getenv("ADMIN_BOOTSTRAP_TOKEN"),
 		MentionAckMode:         strings.ToLower(getEnv("MENTION_ACK_MODE", "reaction")),
-		MentionBareCommands:    getBool("MENTION_BARE_COMMANDS", false),
-		CheckProgressInterval:  getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
-		MaxConcurrentResponds:  getInt("MAX_CONCURRENT_RESPONDS", 1),
+		MentionBareCommands:    env.getBool("MENTION_BARE_COMMANDS", false),
+		CheckProgressInterval:  env.getDuration("CHECK_PROGRESS_INTERVAL", 2*time.Minute),
+		MaxConcurrentResponds:  env.getInt("MAX_CONCURRENT_RESPONDS", 1),
 		RegisteredRepos:        os.Getenv("REGISTERED_REPOS"),
-		MaxConcurrentReviews:   getInt("MAX_CONCURRENT_REVIEWS", 2),
-		WorktreeTTLHours:       time.Duration(getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
-		WorkspaceDiskBudgetGB:  getInt("WORKSPACE_DISK_BUDGET_GB", 0),
+		MaxConcurrentReviews:   env.getInt("MAX_CONCURRENT_REVIEWS", 2),
+		WorktreeTTLHours:       time.Duration(env.getInt("WORKTREE_TTL_HOURS", 24)) * time.Hour,
+		WorkspaceDiskBudgetGB:  env.getInt("WORKSPACE_DISK_BUDGET_GB", 0),
 		QueueBackend:           getEnv("QUEUE_BACKEND", "memory"),
-		QueueFilePath:          getEnv("QUEUE_FILE_PATH", "/var/lib/elyoraa/queue.db"),
-		QueueJobLease:          getDuration("QUEUE_JOB_LEASE", 0),
-		MaxPatchBytes:          getInt("MAX_PATCH_BYTES", 100_000),
-		MaxChangedFiles:        getInt("MAX_CHANGED_FILES", 50),
-		PRSizeGate:             getBool("PR_SIZE_GATE", true),
-		PRReviewBudgetMinutes:  getInt("PR_REVIEW_BUDGET_MINUTES", 15),
-		PRLinesPerMinute:       getInt("PR_LINES_PER_MINUTE", 100),
+		QueueFilePath:          queueFilePath(),
+		QueueJobLease:          env.getDuration("QUEUE_JOB_LEASE", 0),
+		MaxPatchBytes:          env.getInt("MAX_PATCH_BYTES", 100_000),
+		MaxChangedFiles:        env.getInt("MAX_CHANGED_FILES", 50),
+		PRSizeGate:             env.getBool("PR_SIZE_GATE", true),
+		PRReviewBudgetMinutes:  env.getInt("PR_REVIEW_BUDGET_MINUTES", 15),
+		PRLinesPerMinute:       env.getInt("PR_LINES_PER_MINUTE", 100),
 		LogLevel:               getEnv("LOG_LEVEL", "info"),
 		MetricsPath:            getEnv("METRICS_PATH", "/metrics"),
-		ReviewTimeout:          getDuration("REVIEW_TIMEOUT", 30*time.Minute),
-		CommentTimeout:         getDuration("COMMENT_TIMEOUT", time.Minute),
-		HTTPReadTimeout:        getDuration("HTTP_READ_TIMEOUT", 10*time.Second),
-		HTTPWriteTimeout:       getDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
-		CrushMaxRetries:        getInt("CRUSH_MAX_RETRIES", 3),
-		CrushRetryBackoffs:     getDurationList("CRUSH_RETRY_BACKOFFS", []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}),
-		CrushAttemptTimeout:    getDuration("CRUSH_ATTEMPT_TIMEOUT", 0),
-		CrushPreflightCheck:    getBool("CRUSH_PREFLIGHT_CHECK", true),
-		ReviewRecoveryAttempts: getInt("REVIEW_RECOVERY_ATTEMPTS", 2),
-		ReviewRecoveryTimeout:  getDuration("REVIEW_RECOVERY_TIMEOUT", 4*time.Minute),
+		ReviewTimeout:          env.getDuration("REVIEW_TIMEOUT", 30*time.Minute),
+		CommentTimeout:         env.getDuration("COMMENT_TIMEOUT", time.Minute),
+		HTTPReadTimeout:        env.getDuration("HTTP_READ_TIMEOUT", 10*time.Second),
+		HTTPWriteTimeout:       env.getDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
+		CrushMaxRetries:        env.getInt("CRUSH_MAX_RETRIES", 3),
+		CrushRetryBackoffs:     env.getDurationList("CRUSH_RETRY_BACKOFFS", []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}),
+		CrushAttemptTimeout:    env.getDuration("CRUSH_ATTEMPT_TIMEOUT", 0),
+		CrushPreflightCheck:    env.getBool("CRUSH_PREFLIGHT_CHECK", true),
+		ReviewRecoveryAttempts: env.getInt("REVIEW_RECOVERY_ATTEMPTS", 2),
+		ReviewRecoveryTimeout:  env.getDuration("REVIEW_RECOVERY_TIMEOUT", 4*time.Minute),
 		MentionRouter:          getEnv("MENTION_ROUTER", "keywords"),
 		SizeGateMode:           getEnv("SIZE_GATE_MODE", "deterministic"),
 		RespondModel:           getEnv("RESPOND_MODEL", ""),
-		RespondTimeout:         getDuration("RESPOND_TIMEOUT", 0),
-		RespondMaxActions:      getInt("RESPOND_MAX_ACTIONS", 4),
+		RespondTimeout:         env.getDuration("RESPOND_TIMEOUT", 0),
+		RespondMaxActions:      env.getInt("RESPOND_MAX_ACTIONS", 4),
 		GateModel:              getEnv("GATE_MODEL", ""),
-		GateTimeout:            getDuration("GATE_TIMEOUT", 5*time.Minute),
+		GateTimeout:            env.getDuration("GATE_TIMEOUT", 5*time.Minute),
 		AdminToken:             os.Getenv("ADMIN_TOKEN"),
-		MentionRateLimit:       getInt("MENTION_RATE_LIMIT", 20),
-		MentionRateWindow:      getDuration("MENTION_RATE_WINDOW", time.Hour),
-		ShutdownDrainTimeout:   getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
-		WebhookMaxBytes:        int64(getInt("WEBHOOK_MAX_BYTES", 5<<20)),
-		AuditRetentionDays:     getInt("AUDIT_RETENTION_DAYS", 30),
-		DailyJobCapPerRepo:     getInt("DAILY_JOB_CAP_PER_REPO", 0),
-		Paused:                 getBool("ELYORAA_PAUSED", false),
-		PRSkipLabel:            getEnv("PR_SKIP_LABEL", "elyoraa:skip"),
+		MentionRateLimit:       env.getInt("MENTION_RATE_LIMIT", 20),
+		MentionRateWindow:      env.getDuration("MENTION_RATE_WINDOW", time.Hour),
+		ShutdownDrainTimeout:   env.getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
+		WebhookMaxBytes:        int64(env.getInt("WEBHOOK_MAX_BYTES", 5<<20)),
+		AuditRetentionDays:     env.getInt("AUDIT_RETENTION_DAYS", 30),
+		DailyJobCapPerRepo:     env.getInt("DAILY_JOB_CAP_PER_REPO", 0),
+		Paused:                 env.getBool("ELYORAA_PAUSED", false),
+
 		GitBaseURL:             getEnv("GIT_BASE_URL", ""),
 		GitAskpassPath:         getEnv("GIT_ASKPASS_PATH", "/app/git-askpass.sh"),
+	}
+	cfg.PRSkipLabel = prSkipLabel
+
+	if len(env.errs) > 0 {
+		return nil, fmt.Errorf("invalid environment configuration: %w", errors.Join(env.errs...))
 	}
 
 	if cfg.RespondTimeout <= 0 {
@@ -236,6 +252,33 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("REVIEW_RECOVERY_TIMEOUT must be > 0, got %s", cfg.ReviewRecoveryTimeout)
 	}
 
+	if cfg.MaxConcurrentReviews < 1 {
+		return nil, fmt.Errorf("MAX_CONCURRENT_REVIEWS must be >= 1, got %d", cfg.MaxConcurrentReviews)
+	}
+	if cfg.MaxConcurrentResponds < 0 {
+		return nil, fmt.Errorf("MAX_CONCURRENT_RESPONDS must be >= 0, got %d", cfg.MaxConcurrentResponds)
+	}
+	if cfg.ReviewTimeout <= 0 {
+		return nil, fmt.Errorf("REVIEW_TIMEOUT must be > 0, got %s", cfg.ReviewTimeout)
+	}
+	if cfg.CommentTimeout <= 0 {
+		return nil, fmt.Errorf("COMMENT_TIMEOUT must be > 0, got %s", cfg.CommentTimeout)
+	}
+	if cfg.GateTimeout <= 0 {
+		return nil, fmt.Errorf("GATE_TIMEOUT must be > 0, got %s", cfg.GateTimeout)
+	}
+	if cfg.WorktreeTTLHours <= 0 {
+		return nil, fmt.Errorf("WORKTREE_TTL_HOURS must be > 0, got %s", cfg.WorktreeTTLHours)
+	}
+	if !strings.HasPrefix(cfg.MetricsPath, "/") {
+		return nil, fmt.Errorf("METRICS_PATH must start with /, got %q", cfg.MetricsPath)
+	}
+	if cfg.QueueJobLease > 0 {
+		if longest := max(cfg.ReviewTimeout, cfg.RespondTimeout); cfg.QueueJobLease < longest {
+			return nil, fmt.Errorf("QUEUE_JOB_LEASE (%s) must be >= max(REVIEW_TIMEOUT, RESPOND_TIMEOUT) (%s) — a shorter lease re-queues live jobs", cfg.QueueJobLease, longest)
+		}
+	}
+
 	switch cfg.MentionRouter {
 	case "agent", "keywords":
 	default:
@@ -274,6 +317,38 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+// queueFilePath resolves the BoltDB queue location. The compose-aligned
+// default moved from /var/lib/elyoraa/queue.db into a queue/ subdirectory —
+// an upgraded deployment that never set QUEUE_FILE_PATH would otherwise open
+// a fresh empty database and strand every queued job and outcome record in
+// the legacy file. When the variable is unset and only the legacy file
+// exists, keep using it; when both exist, prefer the new default but warn —
+// never silently pick between two populated databases.
+func queueFilePath() string {
+	if v, ok := os.LookupEnv("QUEUE_FILE_PATH"); ok && v != "" {
+		return v
+	}
+	return resolveQueuePath("/var/lib/elyoraa/queue/queue.db", "/var/lib/elyoraa/queue.db",
+		func(p string) bool { _, err := os.Stat(p); return err == nil },
+		func(msg string, kv ...any) { slog.Warn(msg, kv...) })
+}
+
+// resolveQueuePath picks between the current and legacy default locations:
+// legacy wins only when it exists alone (an upgrade with a populated queue),
+// and a both-exist collision warns rather than silently choosing. Split out
+// for testing.
+func resolveQueuePath(current, legacy string, exists func(string) bool, warn func(string, ...any)) string {
+	cur, leg := exists(current), exists(legacy)
+	switch {
+	case !cur && leg:
+		warn("QUEUE_FILE_PATH unset: using legacy queue file — set QUEUE_FILE_PATH explicitly or move it into the new location", "path", legacy)
+		return legacy
+	case cur && leg:
+		warn("both legacy and current queue files exist; using the current one — migrate or remove the legacy file", "current", current, "legacy", legacy)
+	}
+	return current
+}
+
 func getEnv(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -281,13 +356,24 @@ func getEnv(key, def string) string {
 	return def
 }
 
-func getInt(key string, def int) int {
+// envParser collects parse errors rather than silently falling back to
+// defaults — a mistyped operator value (REVIEW_TIMEOUT=30minutes,
+// ELYORAA_PAUSED=yes) must fail fast at startup, not boot with surprising
+// behavior.
+type envParser struct{ errs []error }
+
+func (p *envParser) fail(key, value string, err error) {
+	p.errs = append(p.errs, fmt.Errorf("%s=%q: %w", key, value, err))
+}
+
+func (p *envParser) getInt(key string, def int) int {
 	v := os.Getenv(key)
 	if v == "" {
 		return def
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
+		p.fail(key, v, err)
 		return def
 	}
 	return n
@@ -305,45 +391,49 @@ func getInt64(key string) (int64, error) {
 	return n, nil
 }
 
-func getDuration(key string, def time.Duration) time.Duration {
+func (p *envParser) getDuration(key string, def time.Duration) time.Duration {
 	v := os.Getenv(key)
 	if v == "" {
 		return def
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
+		p.fail(key, v, err)
 		return def
 	}
 	return d
 }
 
-func getDurationList(key string, def []time.Duration) []time.Duration {
+func (p *envParser) getDurationList(key string, def []time.Duration) []time.Duration {
 	v := os.Getenv(key)
 	if v == "" {
 		return def
 	}
 	parts := strings.Split(v, ",")
 	out := make([]time.Duration, 0, len(parts))
-	for _, p := range parts {
-		d, err := time.ParseDuration(strings.TrimSpace(p))
+	for _, part := range parts {
+		d, err := time.ParseDuration(strings.TrimSpace(part))
 		if err != nil {
+			p.fail(key, v, err)
 			return def
 		}
 		out = append(out, d)
 	}
 	if len(out) == 0 {
+		p.fail(key, v, fmt.Errorf("empty list"))
 		return def
 	}
 	return out
 }
 
-func getBool(key string, def bool) bool {
+func (p *envParser) getBool(key string, def bool) bool {
 	v := os.Getenv(key)
 	if v == "" {
 		return def
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
+		p.fail(key, v, err)
 		return def
 	}
 	return b

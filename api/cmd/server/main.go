@@ -190,7 +190,14 @@ func main() {
 	// process serving health checks without review capacity.
 	reviewUC.ReconcileStuckJobs(ctx)
 
-	go q.Start(ctx)
+	// startDone lets shutdown wait for the workers' final bookkeeping and the
+	// backend close — after cancel(), Start unwinds the worker pool and only
+	// then releases shared resources (Bolt above all).
+	startDone := make(chan struct{})
+	go func() {
+		q.Start(ctx)
+		close(startDone)
+	}()
 	go runSweeper(ctx, c, cfg.WorktreeTTLHours)
 	// The evictor deletes registered clones — an operator-managed registry
 	// must not shrink itself, so it only runs when explicitly enabled.
@@ -226,10 +233,12 @@ func main() {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	serverFailed := false
 	select {
 	case <-sig:
 	case err := <-serverErr:
 		slog.Error("http server failed; shutting down", "error", err)
+		serverFailed = true
 	}
 
 	// Stop accepting HTTP first, then drain workers: in-flight jobs keep
@@ -248,6 +257,16 @@ func main() {
 	drainCancel()
 
 	cancel()
+	// Wait for the worker pool to unwind and the backend to close cleanly —
+	// exiting here instead would drop terminal status writes still in flight
+	// and (for Bolt) truncate the database file lock handoff.
+	<-startDone
+
+	// A server failure is not a clean shutdown: report it so supervisors
+	// (compose restart policy, systemd) treat it as a crash, not a stop.
+	if serverFailed {
+		os.Exit(1)
+	}
 }
 
 // listenServers reserves every required HTTP listener synchronously. Binding

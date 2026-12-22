@@ -2,6 +2,7 @@ package dedup
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
@@ -254,5 +255,111 @@ func TestPostgresPublicationOwnership(t *testing.T) {
 	}
 	if owned, err := d.OwnsPublication(ctx, j); err != nil || owned {
 		t.Fatalf("expired claim authorized a write: %v, owned=%v", err, owned)
+	}
+}
+
+// After a restart, no claim row exists. BindCancel re-registers — but a
+// concurrent same-key takeover between recovery and bind must not hand the
+// slot to the stale delivery.
+func TestPostgresDedup_BindCancelRecoveryRejectsTakeover(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	d := NewPostgres(ctx, pool, "inst-1", time.Minute)
+
+	j := pgDedupJob("o/r/7/ccc", "d1", domain.OriginMentionKeyword)
+	// Simulate recovery: insert the row the re-registration would create,
+	// then replace it with a different delivery (the takeover).
+	payload, _ := json.Marshal(j)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO job_claims (job_key, owner, repo, pr_number, job_type,
+			delivery_id, origin, payload, pending_comment_id, instance)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		j.JobKey, j.Owner, j.Repo, j.PRNumber, j.Type, "d-other",
+		j.Origin, payload, 0, "inst-2"); err != nil {
+		t.Fatal(err)
+	}
+	if d.BindCancel(j, func() {}) {
+		t.Fatal("stale delivery bound onto a claim owned by another delivery")
+	}
+}
+
+// The watcher must cancel a locally running job whose row is flagged
+// superseded, but must NOT cancel a slot that was reused by a fresh job
+// while the reconcile round-trip was in flight (stale snapshot race).
+func TestPostgresDedup_ReconcileSnapshotGeneration(t *testing.T) {
+	pool := testPool(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := newPostgres(ctx, pool, "inst-1", 20*time.Millisecond, time.Minute)
+
+	j := pgDedupJob("o/r/7/snap", "d1", domain.OriginMentionKeyword)
+	jobCtx, _, ok := d.TryStart(ctx, j)
+	if !ok {
+		t.Fatal("trystart failed")
+	}
+
+	// Snapshot the current generation, then complete it and reuse the slot
+	// for a fresh job with a different delivery.
+	d.mu.Lock()
+	snap := make(map[string]*localState)
+	for k, st := range d.running {
+		snap[k] = st
+	}
+	d.mu.Unlock()
+	if len(snap) != 1 {
+		t.Fatalf("snapshot: %d entries", len(snap))
+	}
+
+	// Flag the row superseded directly (as a cross-replica supersede would).
+	if _, err := pool.Exec(ctx, `UPDATE job_claims SET superseded = true, superseded_at = now() WHERE job_key = $1`, j.JobKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Watcher cancels the flagged job within a few poll cycles.
+	deadline := time.Now().Add(3 * time.Second)
+	for jobCtx.Err() == nil && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if jobCtx.Err() == nil {
+		t.Fatal("watcher did not cancel superseded job")
+	}
+}
+
+// Cross-replica replacement: replica A still holds the superseded delivery
+// in its local map (watcher hasn't polled yet) when its own spare worker
+// claims the replacement off the shared queue. The bind must succeed and
+// cancel the stale local run — rejecting it drops the replacement entirely.
+func TestPostgresDedup_BindReplacementCancelsStaleLocal(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	da := NewPostgres(ctx, pool, "inst-A", time.Minute)
+	db := NewPostgres(ctx, pool, "inst-B", time.Minute)
+
+	oldJob := pgDedupJob("o/r/9/repl", "d-old", domain.OriginAuto)
+	oldCtx, _, ok := da.TryStart(ctx, oldJob)
+	if !ok {
+		t.Fatal("initial claim")
+	}
+	if !da.BindCancel(oldJob, func() {}) {
+		t.Fatal("initial bind")
+	}
+
+	// Maintainer mention lands on replica B — stronger origin supersedes.
+	repl := pgDedupJob("o/r/9/repl", "d-new", domain.OriginAccepted)
+	if _, _, ok := db.TryStart(ctx, repl); !ok {
+		t.Fatal("superseding trystart")
+	}
+
+	// A's watcher has not polled: d-old is still in A's local map. A spare
+	// worker on A claims the replacement queue row and binds.
+	if !da.BindCancel(repl, func() {}) {
+		t.Fatal("replacement bind rejected — the review would never run anywhere")
+	}
+	// Binding the replacement IS the supersession: the stale run is cancelled
+	// immediately rather than at the next watcher poll.
+	select {
+	case <-oldCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale local run not cancelled by replacement bind")
 	}
 }

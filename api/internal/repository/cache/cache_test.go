@@ -665,3 +665,172 @@ func TestRemoveCloneSerializesWithFetchLock(t *testing.T) {
 		t.Fatal("RemoveClone did not finish after fetch lock release")
 	}
 }
+
+// A worktree registered in git but created by a process that died must not
+// survive Sweep forever — git's registry cannot tell it apart from a live
+// one, so the in-process active set is authoritative.
+func TestSweepRemovesCrashOrphanedRegisteredWorktree(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	bare := c.barePath("o", "r")
+
+	// Simulate another (now-dead) process's worktree: registered with git,
+	// unknown to this process.
+	orphan := filepath.Join(c.worktreeBase("o", "r"), "wt-5-deadbeef00-dead")
+	if err := os.MkdirAll(filepath.Dir(orphan), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, bare, "worktree", "add", "--detach", orphan, sha)
+	// Registrations alone are no longer the liveness signal — an unlocked
+	// orphan must NOT count as active even before the sweep.
+	if c.hasActiveWorktrees(bare) {
+		t.Fatal("unlocked orphan counts as active before sweep")
+	}
+
+	// Age it past the TTL.
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Sweep(t.Context(), time.Hour); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("crash-orphaned worktree survived sweep")
+	}
+	// The git registration must be pruned too, or RemoveClone stays locked out.
+	if c.hasActiveWorktrees(bare) {
+		t.Fatal("dead registration still blocks clone removal after sweep")
+	}
+}
+
+// A worktree owned by a live in-process job must survive the same sweep.
+func TestSweepKeepsInProcessWorktree(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+
+	wt, done, err := c.AddWorktree(t.Context(), "o", "r", 5, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	// Even aged past the TTL, in-process use wins.
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(wt, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Sweep(t.Context(), time.Hour); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if _, err := os.Stat(wt); err != nil {
+		t.Fatal("active in-process worktree deleted by sweep")
+	}
+}
+
+// RemoveClone must succeed once the dead worktree is gone — the prune inside
+// hasActiveWorktrees drops the stale registration.
+func TestRemoveCloneAfterPruningDeadWorktree(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	bare := c.barePath("o", "r")
+
+	orphan := filepath.Join(c.worktreeBase("o", "r"), "wt-9-deadbeef01-dead")
+	if err := os.MkdirAll(filepath.Dir(orphan), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, bare, "worktree", "add", "--detach", orphan, sha)
+
+	// The dead process's directory disappears (crash cleanup, sweep, or
+	// manual removal) but the git registration remains.
+	if err := os.RemoveAll(orphan); err != nil {
+		t.Fatal(err)
+	}
+	// Prune inside hasActiveWorktrees must clear the stale registration so
+	// the removal is not locked out forever.
+	if err := c.RemoveClone(t.Context(), "o", "r"); err != nil {
+		t.Fatalf("RemoveClone after prune: %v", err)
+	}
+	if c.IsCloned("o", "r") {
+		t.Fatal("clone still present after removal")
+	}
+}
+
+// A peer replica's live checkout must survive our sweep: replicas share
+// WORKSPACE_BASE with the Postgres queue, and the flock is the only
+// cross-process liveness signal. Two Cache instances over one workspace
+// stand in for two replica processes — flock open-file-description
+// semantics make separate opens conflict even in-process.
+func TestSweepPreservesPeerLockedWorktree(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	cacheA := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, cacheA, seed, "o", "r")
+	// Both caches share one workspace, standing in for two replicas.
+	cacheB := New(cacheA.base, "", t.TempDir(), "file://"+seed)
+	ctx := context.Background()
+
+	wtPath, cleanup, err := cacheA.AddWorktree(ctx, "o", "r", 1, sha)
+	if err != nil {
+		t.Fatalf("add worktree: %v", err)
+	}
+	defer cleanup()
+
+	// Age the worktree past the TTL so only liveness protects it.
+	aged := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(wtPath, aged, aged); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cacheB.Sweep(ctx, time.Hour); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if _, err := os.Stat(wtPath); err != nil {
+		t.Fatal("peer-locked worktree was swept out from under its live user")
+	}
+
+	// After the peer finishes, the lock releases and the aged orphan goes.
+	cleanup()
+	done := false
+	for i := 0; i < 50 && !done; i++ {
+		if err := cacheB.Sweep(ctx, time.Hour); err != nil {
+			t.Fatalf("sweep: %v", err)
+		}
+		_, err := os.Stat(wtPath)
+		done = os.IsNotExist(err)
+		if !done {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if !done {
+		t.Fatal("worktree survived the sweep after its lock was released")
+	}
+}
+
+// An orphaned lock file leftover from a crash must not count as liveness.
+func TestWorktreeHeldElsewhereCrashOrphan(t *testing.T) {
+	dir := t.TempDir()
+	if worktreeHeldElsewhere(dir) {
+		t.Fatal("no lock file — nothing can be held")
+	}
+	f, err := lockWorktreeFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !worktreeHeldElsewhere(dir) {
+		t.Fatal("held lock not detected")
+	}
+	unlockWorktreeFile(f, dir)
+	if worktreeHeldElsewhere(dir) {
+		t.Fatal("released lock still counts as held")
+	}
+	// Simulate the crash leftover: lock file exists but nobody holds it.
+	if err := os.WriteFile(dir+".elyoraa-active", []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if worktreeHeldElsewhere(dir) {
+		t.Fatal("crash-orphaned lock file counts as held")
+	}
+}

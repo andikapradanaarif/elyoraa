@@ -56,6 +56,36 @@ type jobRecordWire struct {
 	Job domain.Review `json:"job"`
 }
 
+// JobFilter narrows job listing. Zero fields match everything. Repo is the
+// combined "owner/repo" form the console uses.
+type JobFilter struct {
+	Status string
+	Type   string
+	Repo   string
+	PR     int
+}
+
+// empty reports whether the filter matches everything.
+func (f JobFilter) empty() bool { return f.Status == "" && f.Type == "" && f.Repo == "" && f.PR == 0 }
+
+// matches applies the filter Go-side — memory and Bolt trackers use it
+// directly; the Postgres tracker pushes the same clauses into SQL.
+func (f JobFilter) matches(r JobRecord) bool {
+	if f.Status != "" && r.Status != f.Status {
+		return false
+	}
+	if f.Type != "" && r.Type != f.Type {
+		return false
+	}
+	if f.Repo != "" && r.Owner+"/"+r.Repo != f.Repo {
+		return false
+	}
+	if f.PR != 0 && r.PRNumber != f.PR {
+		return false
+	}
+	return true
+}
+
 // JobTracker records job lifecycle events so outcomes can be inspected and
 // failed jobs retried later.
 type JobTracker interface {
@@ -75,6 +105,10 @@ type JobTracker interface {
 	Annotate(ctx context.Context, key string, a JobAnnotation)
 	// List returns all recorded jobs, most recently updated first.
 	List(ctx context.Context) []JobRecord
+	// ListFiltered returns records matching the filter. Backends with SQL
+	// access push the filter down so a row cap cannot silently hide older
+	// matches; the rest filter in memory.
+	ListFiltered(ctx context.Context, f JobFilter) []JobRecord
 	// Get returns a single job record by key.
 	Get(ctx context.Context, key string) (JobRecord, bool)
 	// StuckProcessing returns records of jobs believed dead — safe to mark
@@ -142,6 +176,22 @@ func (r JobRecord) matches(id string) bool {
 	return id == "" || r.DeliveryID == "" || r.DeliveryID == id
 }
 
+// enqueueRegression reports whether resetting this record to "queued" would
+// regress state written for the same delivery — the Submit/fast-worker race:
+// Put lands in the backend before tracker.Enqueued runs, so a fast worker can
+// move the record to processing/terminal first and the late Enqueued must not
+// drag it back. A genuinely new enqueue (manual retry, redelivery) carries a
+// strictly newer EnqueuedAt and always passes.
+func enqueueRegression(rec *JobRecord, j domain.Review) bool {
+	if rec.Status == "" || rec.Status == JobStatusQueued {
+		return false
+	}
+	if !rec.matches(j.DeliveryID) {
+		return false // a different delivery is a new lifecycle entirely
+	}
+	return !j.EnqueuedAt.After(rec.EnqueuedAt)
+}
+
 func (m *MemoryJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*JobRecord)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -158,6 +208,9 @@ func (m *MemoryJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*Jo
 		}
 	}
 	if !enqueue && !rec.matches(j.DeliveryID) {
+		return
+	}
+	if enqueue && enqueueRegression(rec, j) {
 		return
 	}
 	mutate(rec)
@@ -243,6 +296,19 @@ func (m *MemoryJobTracker) List(_ context.Context) []JobRecord {
 	return out
 }
 
+func (m *MemoryJobTracker) ListFiltered(ctx context.Context, f JobFilter) []JobRecord {
+	if f.empty() {
+		return m.List(ctx)
+	}
+	var out []JobRecord
+	for _, r := range m.List(ctx) {
+		if f.matches(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (m *MemoryJobTracker) Get(_ context.Context, key string) (JobRecord, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -296,6 +362,9 @@ func (t *BoltJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*JobR
 			}
 		}
 		if !enqueue && !rec.matches(j.DeliveryID) {
+			return nil
+		}
+		if enqueue && enqueueRegression(&rec, j) {
 			return nil
 		}
 		mutate(&rec)
@@ -402,6 +471,19 @@ func (t *BoltJobTracker) List(_ context.Context) []JobRecord {
 		})
 	})
 	sortRecords(out)
+	return out
+}
+
+func (t *BoltJobTracker) ListFiltered(ctx context.Context, f JobFilter) []JobRecord {
+	if f.empty() {
+		return t.List(ctx)
+	}
+	var out []JobRecord
+	for _, r := range t.List(ctx) {
+		if f.matches(r) {
+			out = append(out, r)
+		}
+	}
 	return out
 }
 

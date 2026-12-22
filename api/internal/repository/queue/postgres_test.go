@@ -46,7 +46,7 @@ func pgJob(key string) domain.Review {
 func TestPostgresBackend_PutNextDone(t *testing.T) {
 	pool := testPool(t)
 	b := NewPostgresBackend(pool, "inst-1", time.Minute)
-	defer b.Close()
+	defer func() { _ = b.Close() }()
 	ctx := context.Background()
 
 	if !b.Put(ctx, pgJob("o/r/1/abc")) {
@@ -71,7 +71,7 @@ func TestPostgresBackend_SkipLocked(t *testing.T) {
 	b1 := NewPostgresBackend(pool, "inst-1", time.Minute)
 	b2 := NewPostgresBackend(pool, "inst-2", time.Minute)
 	defer b1.Close()
-	defer b2.Close()
+	defer func() { _ = b2.Close() }()
 	ctx := context.Background()
 
 	b1.Put(ctx, pgJob("o/r/1/x"))
@@ -167,7 +167,7 @@ func TestPostgresBackend_StaleMarkDone(t *testing.T) {
 func TestPostgresBackend_SignalStop(t *testing.T) {
 	pool := testPool(t)
 	b := NewPostgresBackend(pool, "inst-1", time.Minute)
-	defer b.Close()
+	defer func() { _ = b.Close() }()
 
 	b.SignalStop()
 	if b.Put(context.Background(), pgJob("o/r/1/s")) {
@@ -223,7 +223,7 @@ func TestPostgresJobTracker_StuckProcessing(t *testing.T) {
 	pool := testPool(t)
 	tr := NewPostgresJobTracker(pool, "inst-1")
 	b := NewPostgresBackend(pool, "inst-1", time.Minute)
-	defer b.Close()
+	defer func() { _ = b.Close() }()
 	ctx := context.Background()
 
 	// Job A: processing + queue row still claimed → owned by a replica.
@@ -244,5 +244,127 @@ func TestPostgresJobTracker_StuckProcessing(t *testing.T) {
 	stuck := tr.StuckProcessing(ctx)
 	if len(stuck) != 1 || stuck[0].JobKey != "o/r/1/orphan" {
 		t.Fatalf("StuckProcessing = %+v", stuck)
+	}
+}
+
+// The tracker regression guard: a fast worker's terminal write must not be
+// dragged back to queued by the late Submit-side Enqueued.
+func TestPostgresJobTracker_EnqueueRegressionGuard(t *testing.T) {
+	pool := testPool(t)
+	tr := NewPostgresJobTracker(pool, "inst-1")
+	ctx := context.Background()
+
+	j := pgJob("o/r/1/regress")
+	j.EnqueuedAt = time.Now().Add(-time.Minute)
+	// Fast worker writes first.
+	tr.Started(ctx, j)
+	tr.Completed(ctx, j, 1)
+	// Late Enqueued must be a no-op for the same delivery + timestamp.
+	tr.Enqueued(ctx, j)
+
+	rec, ok := tr.Get(ctx, j.JobKey)
+	if !ok {
+		t.Fatal("record missing")
+	}
+	if rec.Status != JobStatusCompleted {
+		t.Fatalf("late Enqueued regressed record to %q", rec.Status)
+	}
+
+	// A retry with a refreshed EnqueuedAt must reset the record.
+	j.EnqueuedAt = time.Now()
+	tr.Enqueued(ctx, j)
+	rec, _ = tr.Get(ctx, j.JobKey)
+	if rec.Status != JobStatusQueued {
+		t.Fatalf("retry did not reset record: %q", rec.Status)
+	}
+}
+
+// Started as the very first write for a key must produce a processing
+// record, not a queued skeleton — the old upsert dropped the mutation on
+// the insert path.
+func TestPostgresJobTracker_StartedFirstWriteIsProcessing(t *testing.T) {
+	pool := testPool(t)
+	tr := NewPostgresJobTracker(pool, "inst-1")
+	j := pgJob("o/r/1/fresh")
+	tr.Started(context.Background(), j)
+	rec, ok := tr.Get(context.Background(), j.JobKey)
+	if !ok {
+		t.Fatal("record missing")
+	}
+	if rec.Status != JobStatusProcessing {
+		t.Fatalf("first-write Started left status %q", rec.Status)
+	}
+}
+
+// Poison rows are deleted rather than looping forever at head of queue.
+func TestPostgresBackend_PoisonRowDeleted(t *testing.T) {
+	pool := testPool(t)
+	b := NewPostgresBackend(pool, "inst-1", time.Minute)
+	defer func() { _ = b.Close() }()
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx,
+		// payload is JSONB, so truly invalid JSON can't be inserted — the
+		// realistic poison is valid JSON that fails domain unmarshal.
+		`INSERT INTO job_queue (job_key, payload, status, enqueued_at) VALUES ('o/r/1/poison', '{"JobKey": 42}', 'queued', now())`); err != nil {
+		t.Fatal(err)
+	}
+	if !b.Put(ctx, pgJob("o/r/1/good")) {
+		t.Fatal("put failed")
+	}
+
+	nctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	j, ok := b.Next(nctx)
+	if !ok {
+		t.Fatal("worker never got past the poison row")
+	}
+	if j.JobKey != "o/r/1/good" {
+		t.Fatalf("got %q, want the valid job", j.JobKey)
+	}
+	var remains bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM job_queue WHERE job_key = 'o/r/1/poison')`).Scan(&remains); err != nil {
+		t.Fatal(err)
+	}
+	if remains {
+		t.Fatal("poison row still in queue")
+	}
+}
+
+// ListFiltered pushes filters into SQL so the row cap cannot hide matches.
+func TestPostgresJobTracker_ListFilteredPushdown(t *testing.T) {
+	pool := testPool(t)
+	tr := NewPostgresJobTracker(pool, "inst-1")
+	ctx := context.Background()
+
+	mk := func(key string, pr int, status string) {
+		j := pgJob(key)
+		j.PRNumber = pr
+		j.EnqueuedAt = time.Now()
+		tr.Enqueued(ctx, j)
+		if status == JobStatusFailed {
+			tr.Started(ctx, j)
+			tr.Failed(ctx, j, 1, context.DeadlineExceeded)
+		}
+	}
+	mk("o/r/1/a", 1, JobStatusQueued)
+	mk("o/r/2/b", 2, JobStatusFailed)
+	mk("o/r/2/c", 2, JobStatusQueued)
+
+	failed := tr.ListFiltered(ctx, JobFilter{Status: JobStatusFailed})
+	if len(failed) != 1 || failed[0].JobKey != "o/r/2/b" {
+		t.Fatalf("status filter: %+v", failed)
+	}
+	pr2 := tr.ListFiltered(ctx, JobFilter{PR: 2})
+	if len(pr2) != 2 {
+		t.Fatalf("pr filter: got %d, want 2", len(pr2))
+	}
+	repo := tr.ListFiltered(ctx, JobFilter{Repo: "o/r"})
+	if len(repo) != 3 {
+		t.Fatalf("repo filter: got %d, want 3", len(repo))
+	}
+	combo := tr.ListFiltered(ctx, JobFilter{Status: JobStatusQueued, PR: 2})
+	if len(combo) != 1 || combo[0].JobKey != "o/r/2/c" {
+		t.Fatalf("combined filter: %+v", combo)
 	}
 }

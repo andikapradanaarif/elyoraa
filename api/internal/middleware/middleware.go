@@ -12,7 +12,9 @@ import (
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
-		if id == "" {
+		if !validRequestID(id) {
+			// Absent OR hostile: an unbounded client-controlled header lands in
+			// every log line (injection) and is echoed back — bound it tightly.
 			id = generateID()
 		}
 		w.Header().Set("X-Request-ID", id)
@@ -45,6 +47,28 @@ func (w *responseWriter) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
+
+// validRequestID bounds incoming request IDs to a small safe alphabet so a
+// client can't smuggle control characters or megabyte-long values into logs
+// and response headers.
+func validRequestID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Unwrap exposes the underlying ResponseWriter so middleware further down the
+// chain (and http.ResponseController) can reach http.Flusher/Hijacker/etc.
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func generateID() string {
 	b := make([]byte, 8)
