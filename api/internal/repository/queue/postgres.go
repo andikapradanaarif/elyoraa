@@ -116,6 +116,7 @@ func (b *PostgresBackend) next(ctx context.Context, respond bool) (domain.Review
 }
 
 func (b *PostgresBackend) claim(ctx context.Context, respond bool) (domain.Review, bool) {
+	var jobKey string
 	var payload []byte
 	err := b.pool.QueryRow(ctx, `
 		UPDATE job_queue
@@ -128,7 +129,7 @@ func (b *PostgresBackend) claim(ctx context.Context, respond bool) (domain.Revie
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		)
-		RETURNING payload`, b.instance, b.lease.Seconds(), b.lanes, respond).Scan(&payload)
+		RETURNING job_key, payload`, b.instance, b.lease.Seconds(), b.lanes, respond).Scan(&jobKey, &payload)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Error("queue claim", "error", err)
@@ -137,7 +138,17 @@ func (b *PostgresBackend) claim(ctx context.Context, respond bool) (domain.Revie
 	}
 	var j domain.Review
 	if err := json.Unmarshal(payload, &j); err != nil {
-		slog.Error("queue claim: unmarshal", "error", err)
+		// A corrupt row at head-of-queue must not spin forever: the lease
+		// would expire, the row requeue, and every worker loop on it
+		// indefinitely. Delete it — the payload is unrecoverable anyway.
+		slog.Error("queue claim: dropping poison row", "job_key", jobKey, "error", err)
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, derr := b.pool.Exec(dctx,
+			`DELETE FROM job_queue WHERE job_key = $1 AND locked_by = $2`, jobKey, b.instance)
+		dcancel()
+		if derr != nil {
+			slog.Error("queue claim: poison row delete", "job_key", jobKey, "error", derr)
+		}
 		return domain.Review{}, false
 	}
 	return j, true
@@ -265,38 +276,89 @@ func marshalJob(j domain.Review) []byte {
 
 // upsert inserts a skeleton record when one doesn't exist (a queue row can
 // outlive its record if a replica died between Put and Enqueued), then
-// applies the lifecycle mutation.
+// applies the lifecycle mutation as a separate guarded UPDATE in the same
+// transaction. The mutation must apply to fresh rows too — a fast worker's
+// Started can be the very first write for a key, and the old upsert's
+// ON CONFLICT DO UPDATE never fired on the insert path, silently dropping
+// the transition. Mutation args are numbered from $4 on the enqueue path
+// ($3 is the incoming EnqueuedAt used by the regression guard) and from $3
+// on all other paths ($1 key, $2 delivery).
 func (t *PostgresJobTracker) upsert(ctx context.Context, j domain.Review, enqueue bool, set string, args ...any) {
-	query := `
+	payload := marshalJob(j)
+	tx, err := t.pool.Begin(ctx)
+	if err != nil {
+		slog.Error("job tracker upsert: begin", "job", j.JobKey, "error", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	enqueuedAt := j.EnqueuedAt
+	if enqueuedAt.IsZero() {
+		enqueuedAt = time.Now()
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO job_records (job_key, delivery_id, job_type, owner, repo, pr_number,
 			status, job, enqueued_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, now(), now())
-		ON CONFLICT (job_key) DO UPDATE SET ` + set
-	if !enqueue {
-		query += ` WHERE EXCLUDED.delivery_id = '' OR COALESCE(job_records.delivery_id, '') IN ('', EXCLUDED.delivery_id)`
+		VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, now())
+		ON CONFLICT (job_key) DO NOTHING`,
+		j.JobKey, j.DeliveryID, j.Type, j.Owner, j.Repo, j.PRNumber, payload, enqueuedAt); err != nil {
+		slog.Error("job tracker upsert: skeleton insert", "job", j.JobKey, "error", err)
+		return
 	}
-	_, _ = t.pool.Exec(ctx, query,
-		append([]any{j.JobKey, j.DeliveryID, j.Type, j.Owner, j.Repo, j.PRNumber, marshalJob(j)}, args...)...)
+
+	q := `UPDATE job_records SET ` + set + ` WHERE job_key = $1`
+	var full []any
+	if enqueue {
+		// Enqueue regression guard — the Submit/fast-worker race: Put lands
+		// before tracker.Enqueued runs, so a fast worker can move the record
+		// to processing/terminal first, and this late Enqueued must not drag
+		// it back to queued. A genuine re-enqueue (manual retry, new webhook)
+		// carries a strictly newer EnqueuedAt and always passes.
+		q += ` AND NOT (
+			status <> 'queued'
+			AND ($2::text = '' OR COALESCE(delivery_id, '') IN ('', $2))
+			AND $3::timestamptz <= COALESCE(NULLIF(job->>'EnqueuedAt', '')::timestamptz, '-infinity'::timestamptz)
+		)`
+		full = append([]any{j.JobKey, j.DeliveryID, j.EnqueuedAt}, args...)
+	} else {
+		q += ` AND ($2::text = '' OR COALESCE(delivery_id, '') IN ('', $2))`
+		full = append([]any{j.JobKey, j.DeliveryID}, args...)
+	}
+	if _, err := tx.Exec(ctx, q, full...); err != nil {
+		slog.Error("job tracker upsert: update", "job", j.JobKey, "error", err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		slog.Error("job tracker upsert: commit", "job", j.JobKey, "error", err)
+	}
 }
 
 func (t *PostgresJobTracker) Enqueued(ctx context.Context, j domain.Review) {
-	t.upsert(ctx, j, true, `delivery_id = EXCLUDED.delivery_id, job_type = EXCLUDED.job_type,
-		status = 'queued', error = NULL, attempts = 0, job = EXCLUDED.job,
+	enqueuedAt := j.EnqueuedAt
+	if enqueuedAt.IsZero() {
+		enqueuedAt = time.Now()
+	}
+	// Propagate into the marshalled payload — job->>'EnqueuedAt' feeds the
+	// regression guard's comparison and must match the column value.
+	j.EnqueuedAt = enqueuedAt
+	t.upsert(ctx, j, true, `delivery_id = $4, job_type = $5,
+		status = 'queued', error = NULL, attempts = 0, job = $6,
         refined_lines = NULL, attempt_seconds = NULL, actions = NULL,
-		enqueued_at = now(), started_at = NULL, finished_at = NULL, updated_at = now()`)
+		enqueued_at = $7, started_at = NULL, finished_at = NULL, updated_at = now()`,
+		j.DeliveryID, j.Type, marshalJob(j), enqueuedAt)
 }
 
 func (t *PostgresJobTracker) Started(ctx context.Context, j domain.Review) {
-	t.upsert(ctx, j, false, `status = '`+JobStatusProcessing+`', started_at = now(), instance = $8, updated_at = now()`, t.instance)
+	t.upsert(ctx, j, false, `status = '`+JobStatusProcessing+`', started_at = now(), instance = $3, updated_at = now()`, t.instance)
 }
 
 func (t *PostgresJobTracker) Completed(ctx context.Context, j domain.Review, attempts int) {
-	t.upsert(ctx, j, false, `status = '`+JobStatusCompleted+`', error = NULL, attempts = $8,
+	t.upsert(ctx, j, false, `status = '`+JobStatusCompleted+`', error = NULL, attempts = $3,
 		finished_at = now(), updated_at = now()`, attempts)
 }
 
 func (t *PostgresJobTracker) Cancelled(ctx context.Context, j domain.Review, attempts int) {
-	t.upsert(ctx, j, false, `status = '`+JobStatusCancelled+`', attempts = $8,
+	t.upsert(ctx, j, false, `status = '`+JobStatusCancelled+`', attempts = $3,
 		finished_at = now(), updated_at = now()`, attempts)
 }
 
@@ -305,7 +367,7 @@ func (t *PostgresJobTracker) Failed(ctx context.Context, j domain.Review, attemp
 	if err != nil {
 		msg = err.Error()
 	}
-	t.upsert(ctx, j, false, `status = '`+JobStatusFailed+`', error = $8, attempts = $9,
+	t.upsert(ctx, j, false, `status = '`+JobStatusFailed+`', error = $3, attempts = $4,
 		finished_at = now(), updated_at = now()`, msg, attempts)
 }
 
@@ -315,13 +377,15 @@ func (t *PostgresJobTracker) Annotate(ctx context.Context, key string, a JobAnno
 	if len(a.Actions) > 0 {
 		actions, _ = json.Marshal(a.Actions)
 	}
-	_, _ = t.pool.Exec(ctx, `UPDATE job_records SET
+	if _, err := t.pool.Exec(ctx, `UPDATE job_records SET
         actions = COALESCE($3::jsonb,actions),
         job_type=COALESCE(NULLIF($4::text,''),job_type),
         job=job || jsonb_strip_nulls(jsonb_build_object('Type',NULLIF($4::text,''))),
         updated_at = now()
         WHERE job_key = $1 AND ($2::text = '' OR COALESCE(delivery_id,'') IN ('',$2))`,
-		key, a.DeliveryID, actions, a.Type)
+		key, a.DeliveryID, actions, a.Type); err != nil {
+		slog.Error("job tracker annotate", "job", key, "error", err)
+	}
 }
 
 type scanRow interface{ Scan(dest ...any) error }
@@ -368,9 +432,21 @@ const recordCols = `job_key, delivery_id, job_type, owner, repo, pr_number,
 	job, instance, enqueued_at, started_at, finished_at, updated_at`
 
 func (t *PostgresJobTracker) List(ctx context.Context) []JobRecord {
+	return t.ListFiltered(ctx, JobFilter{})
+}
+
+// ListFiltered pushes the filter into SQL — filtering in Go after LIMIT 500
+// silently dropped older matching records once the table grew past the cap.
+func (t *PostgresJobTracker) ListFiltered(ctx context.Context, f JobFilter) []JobRecord {
 	rows, err := t.pool.Query(ctx, `
-		SELECT `+recordCols+` FROM job_records ORDER BY updated_at DESC LIMIT 500`)
+		SELECT `+recordCols+` FROM job_records
+		WHERE ($1::text = '' OR status = $1)
+		  AND ($2::text = '' OR job_type = $2)
+		  AND ($3::text = '' OR owner || '/' || repo = $3)
+		  AND ($4::int = 0 OR pr_number = $4)
+		ORDER BY updated_at DESC LIMIT 500`, f.Status, f.Type, f.Repo, f.PR)
 	if err != nil {
+		slog.Error("job tracker list", "error", err)
 		return nil
 	}
 	defer rows.Close()

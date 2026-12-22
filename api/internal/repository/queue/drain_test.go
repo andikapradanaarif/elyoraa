@@ -128,7 +128,7 @@ func TestBoltStopPersistsInflightOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	defer b2.Close()
+	defer func() { _ = b2.Close() }()
 	rec, ok := NewJobTracker(b2).Get(ctx, "o/r/1/abc")
 	if !ok {
 		t.Fatal("job record missing after reopen")
@@ -156,9 +156,168 @@ func TestBoltStopLeavesQueuedJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	defer b2.Close()
+	defer func() { _ = b2.Close() }()
 	j, ok := b2.Next(context.Background())
 	if !ok || j.JobKey != "o/r/2/def" {
 		t.Fatalf("queued job not persisted across stop: ok=%v job=%+v", ok, j)
 	}
+}
+
+// After a drain timeout with a worker still running, Stop must NOT close the
+// Bolt backend — the worker's terminal writes still need it. Start owns the
+// final close once the root context cancellation unwinds the pool.
+func TestBoltDrainTimeoutKeepsBackendOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	b, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("OpenBoltDB: %v", err)
+	}
+
+	jobStarted := make(chan struct{})
+	release := make(chan struct{})
+	q := NewWithBackend(1, ProcessorFunc(func(ctx context.Context, j domain.Review) (int, error) {
+		close(jobStarted)
+		select {
+		case <-release:
+			return 1, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}), nil, b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startDone := make(chan struct{})
+	go func() { q.Start(ctx); close(startDone) }()
+
+	if !q.Submit(ctx, domain.Review{JobKey: "o/r/1/abc", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "abc"}) {
+		t.Fatal("submit failed")
+	}
+	<-jobStarted
+
+	// Drain with a short timeout — the job is still blocked.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	q.Stop(drainCtx)
+	drainCancel()
+
+	// The backend must still be open: the worker hasn't finished.
+	b.mu.Lock()
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		t.Fatal("backend closed while a worker was still running")
+	}
+
+	// Cancelling the root context unwinds the worker; Start closes the
+	// backend only after the pool exits.
+	cancel()
+	close(release)
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not finish after cancellation")
+	}
+	b.mu.Lock()
+	closed = b.closed
+	b.mu.Unlock()
+	if !closed {
+		t.Fatal("backend not closed after workers exited")
+	}
+}
+
+// Terminal outcome writes use a cancellation-proof bounded context: a job
+// ending BECAUSE shutdown cancelled it must still record its outcome.
+func TestTerminalWriteSurvivesRootCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	b, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("OpenBoltDB: %v", err)
+	}
+
+	jobStarted := make(chan struct{})
+	q := NewWithBackend(1, ProcessorFunc(func(ctx context.Context, j domain.Review) (int, error) {
+		close(jobStarted)
+		<-ctx.Done() // killed by shutdown
+		return 0, ctx.Err()
+	}), nil, b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan struct{})
+	go func() { q.Start(ctx); close(startDone) }()
+
+	if !q.Submit(ctx, domain.Review{JobKey: "o/r/1/abc", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "abc"}) {
+		t.Fatal("submit failed")
+	}
+	<-jobStarted
+
+	// Kill the root context mid-job: Process returns its cancellation error,
+	// and the terminal tracker write must land even though ctx is dead.
+	cancel()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not finish")
+	}
+
+	// Reopen the file — the outcome must have been persisted.
+	b2, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = b2.Close() }()
+	rec, ok := NewJobTracker(b2).Get(context.Background(), "o/r/1/abc")
+	if !ok {
+		t.Fatal("job record missing after reopen — terminal write was lost")
+	}
+	if rec.Status == JobStatusProcessing || rec.Status == JobStatusQueued {
+		t.Fatalf("terminal status not recorded: %q", rec.Status)
+	}
+}
+
+// Regression: the terminal-write budget must start at write time, not when
+// the job starts — a job outliving the budget used to lose its outcome
+// record and its MarkDone, so Postgres re-queued it after lease expiry.
+func TestTerminalWritesSurviveJobOutlivingBudget(t *testing.T) {
+	old := terminalWriteTimeout
+	terminalWriteTimeout = 50 * time.Millisecond
+	defer func() { terminalWriteTimeout = old }()
+
+	dbPath := filepath.Join(t.TempDir(), "q.db")
+	backend, err := OpenBoltDB(dbPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backend.Close() }()
+	q := NewWithBackend(1, ProcessorFunc(func(ctx context.Context, j domain.Review) (int, error) {
+		time.Sleep(150 * time.Millisecond) // outlives the write budget
+		return 1, nil
+	}), nil, backend)
+	tr := q.Tracker()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { q.Start(ctx); close(done) }()
+
+	j := domain.Review{
+		JobKey:   "o/r/1/longjob",
+		Owner:    "o", Repo: "r", PRNumber: 1,
+		Type:     "review",
+		HeadSHA:  "abc",
+		EnqueuedAt: time.Now(),
+	}
+	if !q.Submit(ctx, j) {
+		t.Fatal("submit failed")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, ok := tr.Get(ctx, j.JobKey); ok && rec.Status == JobStatusCompleted {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	rec, ok := tr.Get(ctx, j.JobKey)
+	if !ok || rec.Status != JobStatusCompleted {
+		t.Fatalf("terminal write lost for job outliving the budget: %+v", rec)
+	}
+	cancel()
+	<-done
 }

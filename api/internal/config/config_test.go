@@ -107,3 +107,129 @@ func TestCrushConfigurationDefaultsAndOverrides(t *testing.T) {
 		t.Fatal("zero recovery timeout accepted")
 	}
 }
+
+// baseEnv establishes the minimal valid environment Load requires.
+func baseEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), "missing.env"))
+	t.Setenv("GITHUB_APP_ID", "1")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY", "/test/key.pem")
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "test")
+}
+
+func TestLoadFailsFastOnInvalidValues(t *testing.T) {
+	baseEnv(t)
+	cases := []struct{ key, value string }{
+		{"ELYORAA_PAUSED", "yes"},               // strconv.ParseBool rejects
+		{"REVIEW_TIMEOUT", "30minutes"},         // not Go duration syntax
+		{"MAX_CONCURRENT_REVIEWS", "two"},       // not an int
+		{"CRUSH_RETRY_BACKOFFS", "30s,soon,5m"}, // one bad list element poisons all
+		{"MENTION_RATE_WINDOW", "an hour"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			baseEnv(t)
+			t.Setenv(tc.key, tc.value)
+			cfg, err := Load()
+			if err == nil {
+				t.Fatalf("%s=%q accepted silently (cfg loaded with fallback)", tc.key, tc.value)
+			}
+			if cfg != nil {
+				t.Fatal("config returned alongside parse error")
+			}
+		})
+	}
+}
+
+func TestLoadValidationBounds(t *testing.T) {
+	cases := []struct {
+		name    string
+		key     string
+		value   string
+		wantErr string
+	}{
+		{"zero review workers", "MAX_CONCURRENT_REVIEWS", "0", "MAX_CONCURRENT_REVIEWS"},
+		{"negative respond workers", "MAX_CONCURRENT_RESPONDS", "-1", "MAX_CONCURRENT_RESPONDS"},
+		{"zero review timeout", "REVIEW_TIMEOUT", "0s", "REVIEW_TIMEOUT"},
+		{"zero comment timeout", "COMMENT_TIMEOUT", "0s", "COMMENT_TIMEOUT"},
+		{"zero gate timeout", "GATE_TIMEOUT", "0s", "GATE_TIMEOUT"},
+		{"zero worktree ttl", "WORKTREE_TTL_HOURS", "0", "WORKTREE_TTL_HOURS"},
+		{"relative metrics path", "METRICS_PATH", "metrics", "METRICS_PATH"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseEnv(t)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("%s=%q accepted", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestQueueJobLeaseMustCoverJobRuntime(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("REVIEW_TIMEOUT", "30m")
+	t.Setenv("QUEUE_JOB_LEASE", "20m")
+	if _, err := Load(); err == nil {
+		t.Fatal("lease shorter than review timeout accepted")
+	}
+	t.Setenv("QUEUE_JOB_LEASE", "35m")
+	if _, err := Load(); err != nil {
+		t.Fatalf("valid lease rejected: %v", err)
+	}
+	// A longer RESPOND_TIMEOUT widens the required lease.
+	t.Setenv("RESPOND_TIMEOUT", "40m")
+	if _, err := Load(); err == nil {
+		t.Fatal("lease shorter than respond timeout accepted")
+	}
+}
+
+func TestPRSkipLabelExplicitEmptyDisables(t *testing.T) {
+	baseEnv(t)
+	// Default present.
+	if cfg, err := Load(); err != nil || cfg.PRSkipLabel != "elyoraa:skip" {
+		t.Fatalf("default skip label: %q err=%v", cfg.PRSkipLabel, err)
+	}
+	// Explicitly empty disables — LookupEnv distinguishes unset from empty.
+	t.Setenv("PR_SKIP_LABEL", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PRSkipLabel != "" {
+		t.Fatalf("explicit empty PR_SKIP_LABEL = %q, want disabled", cfg.PRSkipLabel)
+	}
+}
+
+func TestQueueFilePathDefaultAlignedWithCompose(t *testing.T) {
+	baseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.QueueFilePath != "/var/lib/elyoraa/queue/queue.db" {
+		t.Fatalf("queue file default = %q", cfg.QueueFilePath)
+	}
+}
+
+func TestResolveQueuePath(t *testing.T) {
+	existsBoth := func(string) bool { return true }
+	existsNone := func(string) bool { return false }
+	existsLegacyOnly := func(p string) bool { return p == "/legacy" }
+	var warnings int
+	warn := func(string, ...any) { warnings++ }
+
+	if got := resolveQueuePath("/current", "/legacy", existsNone, warn); got != "/current" {
+		t.Fatalf("fresh install: got %q", got)
+	}
+	if got := resolveQueuePath("/current", "/legacy", existsLegacyOnly, warn); got != "/legacy" {
+		t.Fatalf("upgrade with legacy queue: got %q — would strand pending jobs", got)
+	}
+	if got := resolveQueuePath("/current", "/legacy", existsBoth, warn); got != "/current" {
+		t.Fatalf("collision: got %q", got)
+	}
+	if warnings < 2 {
+		t.Fatalf("legacy fallback and collision must warn, got %d warnings", warnings)
+	}
+}

@@ -31,6 +31,11 @@ type Dedup struct {
 	mu       sync.Mutex
 	running  map[string]*state
 	replaced map[string]struct{} // tombstones for superseded keys
+	// replacedOrder is FIFO eviction bookkeeping so the tombstone map stays
+	// bounded — tombstones are now cleared only by TryStart, never by Done,
+	// because one superseded instance finishing must not expose another
+	// queued instance of the same superseded key.
+	replacedOrder []string
 }
 
 type state struct {
@@ -39,8 +44,30 @@ type state struct {
 }
 
 // New creates a new dedup tracker.
+// maxTombstones bounds superseded-key memory; entries are FIFO-evicted far
+// past any realistic window in which a superseded instance could still be
+// queued waiting to bind.
+const maxTombstones = 1024
+
 func New() *Dedup {
 	return &Dedup{running: make(map[string]*state), replaced: make(map[string]struct{})}
+}
+
+// tombstone marks a key superseded until a fresh TryStart for that exact key
+// clears it. Done must not clear it: two instances of one superseded key can
+// be in flight at once (one running, one queued), and the first to finish
+// would otherwise un-tombstone the key and let the second bind.
+func (d *Dedup) tombstone(key string) {
+	if _, ok := d.replaced[key]; ok {
+		return
+	}
+	d.replaced[key] = struct{}{}
+	d.replacedOrder = append(d.replacedOrder, key)
+	for len(d.replacedOrder) > maxTombstones {
+		oldest := d.replacedOrder[0]
+		d.replacedOrder = d.replacedOrder[1:]
+		delete(d.replaced, oldest)
+	}
 }
 
 // TryStart registers a job. It returns the job to run, a context, and true if the job should proceed.
@@ -70,7 +97,15 @@ func (d *Dedup) TryStart(parent context.Context, j domain.Review) (context.Conte
 		delete(d.running, j.JobKey)
 	}
 	// Clear any tombstone for this exact key so a manual retry can bind again.
-	delete(d.replaced, j.JobKey)
+	if _, ok := d.replaced[j.JobKey]; ok {
+		delete(d.replaced, j.JobKey)
+		for i, k := range d.replacedOrder {
+			if k == j.JobKey {
+				d.replacedOrder = append(d.replacedOrder[:i], d.replacedOrder[i+1:]...)
+				break
+			}
+		}
+	}
 
 	// Replace any running job for the same PR. Respond jobs skip this loop:
 	// they live outside the review keyspace and must never cancel a running
@@ -85,7 +120,7 @@ func (d *Dedup) TryStart(parent context.Context, j domain.Review) (context.Conte
 					c()
 				}
 				delete(d.running, key)
-				d.replaced[key] = struct{}{}
+				d.tombstone(key)
 			}
 		}
 	}
@@ -117,7 +152,12 @@ func (d *Dedup) BindCancel(j domain.Review, cancel context.CancelFunc) bool {
 		return false
 	}
 	if !ok {
-		st = &state{}
+		// Recovered from a durable queue after restart: nothing is tracked,
+		// but the job must still be supersedeable, updateable via UpdateJob,
+		// and able to hand off its PendingCommentID — all of which read
+		// st.job. Leaving it nil silently broke every one of those.
+		stored := j
+		st = &state{job: &stored}
 		d.running[j.JobKey] = st
 	}
 	st.cancels = append(st.cancels, cancel)
@@ -139,7 +179,9 @@ func (d *Dedup) Done(j domain.Review) {
 		}
 		delete(d.running, j.JobKey)
 	}
-	delete(d.replaced, j.JobKey)
+	// Tombstones are deliberately NOT cleared here — see tombstone(). A
+	// superseded instance finishing proves nothing about other queued
+	// instances of the same key; only a fresh TryStart may lift the ban.
 }
 
 // Active returns the number of in-flight jobs.

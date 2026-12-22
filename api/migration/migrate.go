@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,13 +26,60 @@ func New(pool *pgxpool.Pool) *Migrator {
 	return &Migrator{pool: pool}
 }
 
+// migrationLockKey serializes migrations across replicas: concurrent
+// multi-replica startups otherwise race on schema_migrations and DDL.
+const migrationLockKey = 0x656c796f72616121 // "elyoraa!" truncated to int64 bits
+
+// acquireLock takes a session-level advisory lock on one pinned connection.
+// Session (not transaction) scope is required because each migration runs in
+// its own transaction — the lock must outlive them all.
+func (m *Migrator) acquireLock(ctx context.Context) (*pgxpool.Conn, error) {
+	conn, err := m.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockKey); err != nil {
+		conn.Release()
+		return nil, fmt.Errorf("advisory lock: %w", err)
+	}
+	return conn, nil
+}
+
+func releaseLock(conn *pgxpool.Conn) {
+	// Unlock before releasing so a lock leak can't outlive the migration —
+	// the connection returns to the pool and would otherwise hold it forever.
+	// Bounded: a hung server must not stall shutdown, and if the unlock can't
+	// be confirmed the connection is destroyed instead — a session-level lock
+	// dies with its session, which is the only safe way to return it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, migrationLockKey)
+	cancel()
+	if err != nil {
+		// Unlock unconfirmed — hijack and close the connection instead of
+		// releasing it into the pool. The session-level lock dies with the
+		// session.
+		_ = conn.Hijack().Close(context.Background())
+		return
+	}
+	conn.Release()
+}
+
 // Up applies all unapplied up migrations in order.
 func (m *Migrator) Up(ctx context.Context) error {
 	if m.pool == nil {
 		return nil
 	}
 
-	if err := m.ensureSchemaMigrations(ctx); err != nil {
+	lockConn, err := m.acquireLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseLock(lockConn)
+
+	// Everything runs on the pinned lock connection: the pool may have a
+	// single connection, and going back to the pool while holding it would
+	// deadlock startup.
+	if err := ensureSchemaMigrations(ctx, lockConn); err != nil {
 		return fmt.Errorf("schema migrations table: %w", err)
 	}
 
@@ -46,7 +94,7 @@ func (m *Migrator) Up(ctx context.Context) error {
 			return err
 		}
 
-		applied, err := m.isApplied(ctx, version)
+		applied, err := isApplied(ctx, lockConn, version)
 		if err != nil {
 			return err
 		}
@@ -59,7 +107,7 @@ func (m *Migrator) Up(ctx context.Context) error {
 			return fmt.Errorf("read migration %s: %w", f, err)
 		}
 
-		if err := m.apply(ctx, version, string(sql)); err != nil {
+		if err := apply(ctx, lockConn, version, string(sql)); err != nil {
 			return fmt.Errorf("apply migration %s: %w", f, err)
 		}
 	}
@@ -73,8 +121,14 @@ func (m *Migrator) Down(ctx context.Context) error {
 		return nil
 	}
 
+	lockConn, err := m.acquireLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseLock(lockConn)
+
 	var version int
-	err := m.pool.QueryRow(ctx, `
+	err = lockConn.QueryRow(ctx, `
 		SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1
 	`).Scan(&version)
 	if err != nil {
@@ -87,7 +141,7 @@ func (m *Migrator) Down(ctx context.Context) error {
 		return fmt.Errorf("read down migration %s: %w", downFile, err)
 	}
 
-	tx, err := m.pool.Begin(ctx)
+	tx, err := lockConn.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -103,24 +157,28 @@ func (m *Migrator) Down(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 
-func (m *Migrator) ensureSchemaMigrations(ctx context.Context) error {
-	_, err := m.pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+// execer is the pinned lock connection — every schema query and migration
+// transaction must run on it, both because the advisory lock is
+// session-scoped to that connection and because the pool may not have a
+// second connection to spare.
+func ensureSchemaMigrations(ctx context.Context, conn *pgxpool.Conn) error {
+	_, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INT PRIMARY KEY,
 		applied_at TIMESTAMPTZ DEFAULT NOW()
 	)`)
 	return err
 }
 
-func (m *Migrator) isApplied(ctx context.Context, version int) (bool, error) {
+func isApplied(ctx context.Context, conn *pgxpool.Conn, version int) (bool, error) {
 	var exists bool
-	err := m.pool.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, `
 		SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)
 	`, version).Scan(&exists)
 	return exists, err
 }
 
-func (m *Migrator) apply(ctx context.Context, version int, sql string) error {
-	tx, err := m.pool.Begin(ctx)
+func apply(ctx context.Context, conn *pgxpool.Conn, version int, sql string) error {
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
 	}

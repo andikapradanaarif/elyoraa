@@ -64,3 +64,45 @@ func TestLabeledCounters(t *testing.T) {
 		t.Errorf("unquoted label value in:\n%s", body)
 	}
 }
+
+func TestUnlabeledCountersRenderValidPrometheus(t *testing.T) {
+	r := New()
+	r.IncCheckpointRetraction()
+	r.IncGrowthAdvisory()
+	r.IncSummaryFinding()
+	rec := httptest.NewRecorder()
+	r.Handler(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, name := range []string{
+		"elyoraa_checkpoint_retractions_total",
+		"elyoraa_growth_advisories_total",
+		"elyoraa_review_summary_findings_total",
+	} {
+		if !strings.Contains(body, name+" 1\n") {
+			t.Fatalf("unlabeled counter %s not rendered bare; body:\n%s", name, body)
+		}
+	}
+	if strings.Contains(body, "{}") {
+		t.Fatalf("invalid empty label set rendered:\n%s", body)
+	}
+}
+
+func TestQueueDepthFuncOverridesCounter(t *testing.T) {
+	r := New()
+	// Process-local counter drifted negative across a restart (jobs persisted
+	// in the backend while the counter reset to zero then decremented).
+	r.DecQueueDepth()
+	depth := 7
+	r.SetQueueDepthFunc(func() int { return depth })
+	rec := httptest.NewRecorder()
+	r.Handler(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), "elyoraa_queue_depth 7\n") {
+		t.Fatalf("live depth not reported:\n%s", rec.Body.String())
+	}
+	depth = 3
+	rec = httptest.NewRecorder()
+	r.Handler(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), "elyoraa_queue_depth 3\n") {
+		t.Fatal("live depth did not track the backend")
+	}
+}

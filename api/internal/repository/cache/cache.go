@@ -76,6 +76,15 @@ type Cache struct {
 	mu          sync.Mutex
 	fetchMu     sync.Mutex
 	fetchLocks  map[string]*sync.Mutex
+	// activeWts tracks worktree paths created by this process, each mapped
+	// to the open file holding its flock. The lock file is the cross-process
+	// "in use" signal for sweeping: replicas share WORKSPACE_BASE when using
+	// the Postgres queue, and neither git's worktree registry (which keeps
+	// crash-orphaned entries forever) nor an in-process set can tell a peer
+	// replica's live checkout from a dead one's leftover. A crashed process
+	// releases its flock at the OS level, so an acquirable lock means the
+	// worktree is orphaned no matter what the registry says.
+	activeWts map[string]*os.File
 }
 
 // GitHost extracts the hostname from a git base URL — the only host the
@@ -104,6 +113,7 @@ func New(base, askpassPath, tokenDir, gitBaseURL string) *Cache {
 		askpassPath: askpassPath,
 		tokenDir:    tokenDir,
 		gitHost:     GitHost(gitBaseURL),
+		activeWts:   make(map[string]*os.File),
 	}
 }
 
@@ -260,6 +270,16 @@ func (c *Cache) AddWorktree(ctx context.Context, owner, repo string, prNumber in
 		return "", nil, fmt.Errorf("git worktree add: %w\n%s", err, out)
 	}
 
+	lockFile, err := lockWorktreeFile(worktreePath)
+	if err != nil {
+		_ = c.gitCommand(context.Background(), "", "-C", bare, "worktree", "remove", "--force", worktreePath).Run()
+		return "", nil, fmt.Errorf("worktree liveness lock: %w", err)
+	}
+
+	c.mu.Lock()
+	c.activeWts[worktreePath] = lockFile
+	c.mu.Unlock()
+
 	done := false
 	cleanup := func() {
 		if done {
@@ -299,7 +319,15 @@ func (c *Cache) Sweep(ctx context.Context, ttl time.Duration) error {
 			return filepath.SkipDir
 		}
 		if depth == 2 {
-			if strings.HasPrefix(info.Name(), "wt-") && time.Since(info.ModTime()) >= ttl {
+			if strings.HasPrefix(info.Name(), "wt-") && time.Since(info.ModTime()) >= ttl && !c.isInProcessWorktree(path) && !worktreeHeldElsewhere(path) {
+				// git worktree list cannot tell a crash-orphaned registration
+				// from a live one — checking it here used to mean orphaned
+				// wt-* dirs were "active" forever, leaking disk and blocking
+				// clone removal permanently. The flock probe is the only
+				// trustworthy cross-process signal: a live replica holds its
+				// checkout's lock for the whole review, while a dead one's
+				// lock is released by the OS — so anything lockable older
+				// than the TTL truly belongs to no one.
 				bare := filepath.Dir(path) + ".git"
 				unlock := c.lockFetch(bare)
 				defer unlock()
@@ -308,9 +336,7 @@ func (c *Cache) Sweep(ctx context.Context, ttl time.Duration) error {
 					return err
 				}
 				defer release()
-				if !c.isActiveWorktree(bare, path) {
-					c.removeWorktree(path, bare)
-				}
+				c.removeWorktree(path, bare)
 			}
 			return filepath.SkipDir
 		}
@@ -479,6 +505,10 @@ func (c *Cache) ReadRepoFile(ctx context.Context, owner, repo, name string) ([]b
 }
 
 func (c *Cache) removeWorktree(worktreePath, bare string) {
+	c.mu.Lock()
+	lockFile := c.activeWts[worktreePath]
+	delete(c.activeWts, worktreePath)
+	c.mu.Unlock()
 	_ = c.killProcessGroup(worktreePath)
 
 	cmd := c.gitCommand(context.Background(), "", "-C", bare, "worktree", "remove", "--force", worktreePath)
@@ -488,6 +518,17 @@ func (c *Cache) removeWorktree(worktreePath, bare string) {
 		// Also remove worktree record from bare repo if it exists.
 		_ = c.gitCommand(context.Background(), "", "-C", bare, "worktree", "prune").Run()
 		_ = fmt.Errorf("worktree remove %s: %w\n%s", worktreePath, err, out)
+	}
+	// The flock stays held until the directory is actually gone: releasing it
+	// mid-removal would let a concurrent RemoveClone/EvictLRU probe see no
+	// active worktrees and delete the clone out from under the removal. And
+	// the sibling lock file always goes — crash-orphaned worktrees swept by
+	// Sweep have no in-process lockFile, but their leftover .elyoraa-active
+	// file must not leak or owner/repo never empties for RemoveClone.
+	if lockFile != nil {
+		unlockWorktreeFile(lockFile, worktreePath)
+	} else {
+		_ = os.Remove(worktreeLockPath(worktreePath))
 	}
 }
 
@@ -529,21 +570,92 @@ func killableProcessGroup(pid, pgid int) bool {
 	return pid != os.Getpid() && pgid > 1 && pgid != syscall.Getpgrp()
 }
 
-// Unknown registrations must never authorize deletion. Compare canonical
-// paths because Git resolves symlinks in the workspace prefix.
-func (c *Cache) isActiveWorktree(bare, path string) bool {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return true
-	}
-	abs, err := filepath.Abs(real)
-	if err != nil {
-		return true
-	}
-	return c.linkedWorktree(bare, abs)
+func (c *Cache) isInProcessWorktree(path string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.activeWts[path]
+	return ok
 }
 
-func (c *Cache) hasActiveWorktrees(bare string) bool { return c.linkedWorktree(bare, "") }
+// worktreeLockName is the sibling file each live worktree user holds an
+// flock on for the checkout's whole lifetime. It lives outside the worktree
+// so git operations inside the checkout never interact with it.
+const worktreeLockName = ".elyoraa-active"
+
+func worktreeLockPath(worktreePath string) string {
+	return worktreePath + worktreeLockName
+}
+
+// lockWorktreeFile creates the lock file and takes an exclusive flock. The
+// returned file must stay open for as long as the worktree is in use —
+// closing it (or the process dying) releases the lock.
+func lockWorktreeFile(worktreePath string) (*os.File, error) {
+	f, err := os.OpenFile(worktreeLockPath(worktreePath), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlockWorktreeFile(f *os.File, worktreePath string) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+	_ = os.Remove(worktreeLockPath(worktreePath))
+}
+
+// worktreeHeldElsewhere probes whether ANY process holds the worktree's
+// flock — a peer replica mid-review or this process on another fd. A
+// missing or acquirable lock file means no live user exists: flock locks
+// die with their holder, so a crashed process can never hold one. The probe
+// never creates the file, so sweeping doesn't litter.
+func worktreeHeldElsewhere(worktreePath string) bool {
+	f, err := os.OpenFile(worktreeLockPath(worktreePath), os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+// pruneDeadWorktrees drops git worktree registrations whose directories no
+// longer exist. Without this a crash-orphaned registration satisfies
+// hasActiveWorktrees forever, permanently locking out RemoveClone/EvictLRU.
+func (c *Cache) pruneDeadWorktrees(bare string) {
+	_ = c.gitCommand(context.Background(), "", "-C", bare, "worktree", "prune").Run()
+}
+
+func (c *Cache) hasActiveWorktrees(bare string) bool {
+	// The flock probe is the whole truth: a live user's checkout — this
+	// process's or a peer replica's — holds its lock file for the review's
+	// entire lifetime, while git's registry can't tell corpses from the
+	// living. An unlocked wt-* dir is orphaned garbage and must not block
+	// clone removal. Prune still runs so dead registrations don't pile up
+	// in the bare repo's metadata.
+	c.pruneDeadWorktrees(bare)
+	worktreeBase := strings.TrimSuffix(bare, ".git")
+	entries, err := os.ReadDir(worktreeBase)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "wt-") {
+			continue
+		}
+		path := filepath.Join(worktreeBase, e.Name())
+		if c.isInProcessWorktree(path) || worktreeHeldElsewhere(path) {
+			return true
+		}
+	}
+	return false
+}
 
 func (c *Cache) linkedWorktree(bare, want string) bool {
 	out, err := c.gitCommand(context.Background(), "", "-C", bare, "worktree", "list", "--porcelain", "-z").Output()

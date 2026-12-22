@@ -424,3 +424,97 @@ func TestTryStartReturnedCopyIsIndependent(t *testing.T) {
 	<-done
 	d.Done(j)
 }
+
+// A job recovered from a durable queue after a restart binds into an empty
+// tracker. It must still be fully tracked: supersedeable, cancellable, and
+// able to hand off its pending comment — all of which read st.job, which
+// used to stay nil.
+func TestBindCancelRecoveredJobIsTracked(t *testing.T) {
+	d := New()
+	key := JobKey("o", "r", 1, "abc")
+	recovered := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "abc", JobKey: key,
+		Type: "review", Origin: domain.OriginDispatched, DeliveryID: "d1", PendingCommentID: 42}
+
+	// Simulate a restart: nothing in the tracker, worker picks the job from
+	// the durable queue and binds.
+	cancelled := false
+	if !d.BindCancel(recovered, func() { cancelled = true }) {
+		t.Fatal("recovered job should bind")
+	}
+
+	// UpdateJob must mutate the recovered record (nil job used to skip it).
+	d.UpdateJob(key, func(j *domain.Review) { j.Type = "split" })
+
+	// A fresh mention for a newer head supersedes same-PR work: the
+	// recovered job's cancel fires and its PendingCommentID hands off.
+	next := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "def", JobKey: JobKey("o", "r", 1, "def"),
+		Type: "review", Origin: domain.OriginDispatched, DeliveryID: "d2"}
+	_, got, ok := d.TryStart(context.Background(), next)
+	if !ok {
+		t.Fatal("superseding job should start")
+	}
+	if got.PendingCommentID != 42 {
+		t.Fatalf("pending comment handoff lost: got %d, want 42", got.PendingCommentID)
+	}
+	if !cancelled {
+		t.Fatal("recovered job was not cancelled by supersession")
+	}
+}
+
+// A superseded key's tombstone must survive the first instance's Done while
+// another instance of the same key is still queued — otherwise the queued
+// duplicate binds and runs work the supersede already killed.
+func TestTombstoneSurvivesFirstInstanceDone(t *testing.T) {
+	d := New()
+	keyA := JobKey("o", "r", 1, "aaa")
+	a1 := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "aaa", JobKey: keyA,
+		Type: "review", Origin: domain.OriginMentionKeyword, DeliveryID: "d1"}
+	if _, _, ok := d.TryStart(context.Background(), a1); !ok {
+		t.Fatal("first instance should start")
+	}
+
+	// A stronger-intent job for a newer head supersedes everything on the PR.
+	b := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "bbb", JobKey: JobKey("o", "r", 1, "bbb"),
+		Type: "review", Origin: domain.OriginAccepted, DeliveryID: "d2"}
+	if _, _, ok := d.TryStart(context.Background(), b); !ok {
+		t.Fatal("superseding job should start")
+	}
+
+	// The running superseded instance finishes. A second copy of keyA —
+	// still sitting in the durable queue — must remain unbindable.
+	d.Done(a1)
+	a2 := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "aaa", JobKey: keyA,
+		Type: "review", Origin: domain.OriginMentionKeyword, DeliveryID: "d3"}
+	if d.BindCancel(a2, func() {}) {
+		t.Fatal("queued duplicate of superseded key must not bind")
+	}
+
+	// Only a fresh TryStart for that exact key lifts the tombstone.
+	if _, _, ok := d.TryStart(context.Background(), a2); !ok {
+		t.Fatal("fresh TryStart should reclaim the key")
+	}
+}
+
+func TestTombstonesAreBounded(t *testing.T) {
+	d := New()
+	for i := 0; i < maxTombstones+50; i++ {
+		key := JobKey("o", "r", 1+i, "sha")
+		j := domain.Review{Owner: "o", Repo: "r", PRNumber: 1 + i, HeadSHA: "sha", JobKey: key,
+			Type: "review", Origin: domain.OriginMentionKeyword, DeliveryID: "d"}
+		if _, _, ok := d.TryStart(context.Background(), j); !ok {
+			t.Fatal("job should start")
+		}
+		// Supersede each with stronger intent on a newer head.
+		n := domain.Review{Owner: "o", Repo: "r", PRNumber: 1 + i, HeadSHA: "sha2", JobKey: JobKey("o", "r", 1+i, "sha2"),
+			Type: "review", Origin: domain.OriginAccepted, DeliveryID: "d2"}
+		if _, _, ok := d.TryStart(context.Background(), n); !ok {
+			t.Fatal("supersede should start")
+		}
+	}
+	d.mu.Lock()
+	n := len(d.replaced)
+	d.mu.Unlock()
+	if n > maxTombstones {
+		t.Fatalf("tombstones unbounded: %d > %d", n, maxTombstones)
+	}
+}

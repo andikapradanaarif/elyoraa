@@ -14,6 +14,7 @@ import (
 type Registry struct {
 	mu               sync.RWMutex
 	queueDepth       int64
+	queueDepthFunc   atomic.Pointer[func() int]
 	activeReviews    int64
 	reviewsTotal     uint64
 	reviewErrors     uint64
@@ -30,6 +31,14 @@ type Registry struct {
 
 func New() *Registry {
 	return &Registry{}
+}
+
+// SetQueueDepthFunc wires live backend depth reporting. Once set, the gauge
+// reads the backend directly instead of the process-local inc/dec counter,
+// which drifts negative across restarts (jobs persisted in Bolt/Postgres are
+// invisible to a fresh counter) and means nothing with multiple replicas.
+func (r *Registry) SetQueueDepthFunc(f func() int) {
+	r.queueDepthFunc.Store(&f)
 }
 
 func (r *Registry) IncQueueDepth() {
@@ -122,6 +131,9 @@ func (r *Registry) incLabeled(name string, kv ...string) {
 
 func (r *Registry) Handler(w http.ResponseWriter, _ *http.Request) {
 	qd := atomic.LoadInt64(&r.queueDepth)
+	if f := r.queueDepthFunc.Load(); f != nil {
+		qd = int64((*f)())
+	}
 	ar := atomic.LoadInt64(&r.activeReviews)
 	rt := atomic.LoadUint64(&r.reviewsTotal)
 	err := atomic.LoadUint64(&r.reviewErrors)
@@ -188,6 +200,10 @@ func (r *Registry) Handler(w http.ResponseWriter, _ *http.Request) {
 		sort.Strings(keys)
 		fmt.Fprintf(w, "# TYPE %s counter\n", name)
 		for _, k := range keys {
+			if k == "" {
+				_, _ = fmt.Fprintf(w, "%s %d\n", name, set[k])
+				continue
+			}
 			fmt.Fprintf(w, "%s{%s} %d\n", name, k, set[k])
 		}
 	}

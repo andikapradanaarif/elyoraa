@@ -1496,11 +1496,17 @@ var ErrJobNotFound = errors.New("job not found")
 
 // ListJobs returns all tracked job outcomes, most recently updated first.
 func (u *WebhookUsecase) ListJobs(ctx context.Context) []queue.JobRecord {
+	return u.ListJobsFiltered(ctx, queue.JobFilter{})
+}
+
+// ListJobsFiltered returns tracked outcomes matching the filter. Postgres
+// trackers push the filter into SQL so the row cap can't hide older matches.
+func (u *WebhookUsecase) ListJobsFiltered(ctx context.Context, f queue.JobFilter) []queue.JobRecord {
 	t := u.q.Tracker()
 	if t == nil {
 		return nil
 	}
-	return t.List(ctx)
+	return t.ListFiltered(ctx, f)
 }
 
 // GetJob returns a single tracked job record by key.

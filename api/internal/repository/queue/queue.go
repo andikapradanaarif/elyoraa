@@ -50,6 +50,12 @@ func New(workers int, p Processor, m *metrics.Registry, capacity int) *Queue {
 
 // NewWithBackend creates a queue with the supplied backend.
 func NewWithBackend(workers int, p Processor, m *metrics.Registry, b Backend) *Queue {
+	if m != nil {
+		// Report live backend depth: the inc/dec counter drifts negative
+		// across restarts (persisted jobs are invisible to a fresh counter)
+		// and means nothing with multiple replicas.
+		m.SetQueueDepthFunc(b.Len)
+	}
 	return &Queue{
 		backend:   b,
 		workers:   workers,
@@ -73,6 +79,13 @@ func (q *Queue) Submit(ctx context.Context, j domain.Review) bool {
 			q.metrics.IncDroppedJobs()
 		}
 		return false
+	}
+	// Stamp the enqueue time once, before Put: the queue payload a fast
+	// worker reads back, the tracker's regression guard, and the record's
+	// enqueued_at column must all agree on the same non-zero timestamp —
+	// a worker's Started upsert re-marshals whatever the payload carried.
+	if j.EnqueuedAt.IsZero() {
+		j.EnqueuedAt = time.Now()
 	}
 	if !q.backend.Put(ctx, j) {
 		if q.metrics != nil {
@@ -149,7 +162,13 @@ func (q *Queue) Stop(ctx context.Context) {
 	}()
 	select {
 	case <-ctx.Done():
+		// Workers are still running — closing the backend here (BoltDB
+		// above all) would yank the shared handle out from under their
+		// terminal writes. Start owns the final Close: after the caller
+		// cancels the root context the workers unwind, wg.Wait in Start
+		// completes, and only then does the backend close.
 		slog.Warn("queue drain timed out; in-flight jobs will be cancelled")
+		return
 	case <-done:
 		slog.Info("queue drained")
 	}
@@ -191,10 +210,24 @@ func (q *Queue) worker(ctx context.Context, id int) {
 		}
 
 		func() {
+			// Terminal bookkeeping must outlive the job context: shutdown
+			// cancels the root context while workers unwind, and a Postgres
+			// or Bolt write armed with that cancelled context would silently
+			// drop the outcome — the exact records ReconcileStuckJobs and
+			// operators depend on. The budget is created fresh at each write:
+			// a 5s deadline armed before Process runs would expire during any
+			// real job. Bounded so a hung database can't pin the worker forever.
+			terminal := func(fn func(context.Context)) {
+				tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), terminalWriteTimeout)
+				defer tcancel()
+				fn(tctx)
+			}
 			defer func() {
 				if r := recover(); r != nil {
 					if q.tracker != nil {
-						q.tracker.Failed(ctx, j, 0, fmt.Errorf("panic: %v", r))
+						terminal(func(tctx context.Context) {
+							q.tracker.Failed(tctx, j, 0, fmt.Errorf("panic: %v", r))
+						})
 					}
 					log.Error("worker panic recovered", "panic", fmt.Sprintf("%v", r))
 					if q.metrics != nil {
@@ -205,14 +238,14 @@ func (q *Queue) worker(ctx context.Context, id int) {
 				if q.metrics != nil {
 					q.metrics.DecActiveReviews()
 				}
-				q.backend.MarkDone(ctx, j)
+				terminal(func(tctx context.Context) { q.backend.MarkDone(tctx, j) })
 			}()
 
 			attempts, err := q.processor.Process(ctx, j)
 			switch {
 			case err == nil:
 				if q.tracker != nil {
-					q.tracker.Completed(ctx, j, attempts)
+					terminal(func(tctx context.Context) { q.tracker.Completed(tctx, j, attempts) })
 				}
 				if q.metrics != nil {
 					q.metrics.IncJobOutcome(jobType, "completed")
@@ -220,7 +253,7 @@ func (q *Queue) worker(ctx context.Context, id int) {
 				log.Info("job completed", "attempts", attempts)
 			case errors.Is(err, ErrJobCancelled):
 				if q.tracker != nil {
-					q.tracker.Cancelled(ctx, j, attempts)
+					terminal(func(tctx context.Context) { q.tracker.Cancelled(tctx, j, attempts) })
 				}
 				if q.metrics != nil {
 					q.metrics.IncJobOutcome(jobType, "cancelled")
@@ -228,7 +261,7 @@ func (q *Queue) worker(ctx context.Context, id int) {
 				log.Info("job cancelled", "attempts", attempts)
 			default:
 				if q.tracker != nil {
-					q.tracker.Failed(ctx, j, attempts, err)
+					terminal(func(tctx context.Context) { q.tracker.Failed(tctx, j, attempts, err) })
 				}
 				if q.metrics != nil {
 					q.metrics.IncJobOutcome(jobType, "failed")
@@ -241,6 +274,12 @@ func (q *Queue) worker(ctx context.Context, id int) {
 		}()
 	}
 }
+
+// terminalWriteTimeout bounds each terminal bookkeeping write. It is a var
+// so tests can shrink it — the regression it guards against (the budget
+// being armed before the job runs rather than at write time) only shows
+// when jobs outlive it.
+var terminalWriteTimeout = 5 * time.Second
 
 // MentionLimiter is available when replicas share a queue.
 type MentionLimiter interface {
