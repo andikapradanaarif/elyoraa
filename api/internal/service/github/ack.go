@@ -103,7 +103,7 @@ func (c *Client) RemoveReaction(ctx context.Context, installationID int64, owner
 // through redactSecrets.
 func (c *Client) PostFeedbackComment(ctx context.Context, installationID int64, owner, repo string, number int, replyToID int64, body string) (int64, error) {
 	client := c.installationClient(ctx, installationID)
-	safe := redactSecrets(body)
+	safe := redactSecrets(TruncateGitHubBody(body))
 	if replyToID > 0 {
 		cm, _, err := client.PullRequests.CreateCommentInReplyTo(ctx, owner, repo, number, safe, replyToID)
 		if err != nil {

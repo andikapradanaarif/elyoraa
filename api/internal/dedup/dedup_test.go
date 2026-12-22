@@ -377,3 +377,50 @@ func TestDedupSplitDoesNotSupersedeReview(t *testing.T) {
 		t.Fatal("split must not supersede a running review")
 	}
 }
+
+// TryStart must hand out an independent copy: enqueue-time mutations of the
+// returned job (ack fields, pending comment, check run) race with locked
+// UpdateJob/reads of the stored claim unless the two objects are distinct.
+func TestTryStartReturnedCopyIsIndependent(t *testing.T) {
+	d := New()
+	j := domain.Review{JobKey: "o/r/1/abc", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "abc"}
+	_, got, ok := d.TryStart(t.Context(), j)
+	if !ok {
+		t.Fatal("TryStart rejected fresh job")
+	}
+	got.PendingCommentID = 42
+	got.AckReactionID = 7
+
+	var seen int64
+	d.UpdateJob(j.JobKey, func(stored *domain.Review) {
+		seen = stored.PendingCommentID
+		stored.PendingCommentID = 42
+		stored.AckReactionID = 7
+	})
+	if seen != 0 {
+		t.Fatalf("returned job aliases stored claim: stored pending comment %d", seen)
+	}
+	d.UpdateJob(j.JobKey, func(stored *domain.Review) {
+		if stored.PendingCommentID != 42 || stored.AckReactionID != 7 {
+			t.Errorf("UpdateJob mutation lost: %+v", stored)
+		}
+	})
+
+	// Concurrent mutation of the returned copy and locked updates must not
+	// race; run under -race to catch aliasing regressions.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 200 {
+			got.CheckRunID = int64(i)
+			got.AckReactionID = int64(i)
+		}
+	}()
+	for range 200 {
+		d.UpdateJob(j.JobKey, func(stored *domain.Review) {
+			stored.CheckRunID++
+		})
+	}
+	<-done
+	d.Done(j)
+}

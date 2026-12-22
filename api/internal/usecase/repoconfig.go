@@ -200,18 +200,59 @@ func reviewGuidelines(ctx context.Context, c *cache.Cache, j *domain.Review, rc 
 	return strings.ToValidUTF8(text[:min(8192, len(text))], "")
 }
 
+type remotePolicyCacheEntry struct {
+	rc      domain.RepoConfig
+	expires time.Time
+}
+
+// remotePolicyWithTTL reads .elyoraa.yml from GitHub's default branch with a
+// short negative/positive cache. It exists specifically to break the stale
+// disabled-clone deadlock: when a push flips enabled:false to enabled:true,
+// the next webhook can observe that before the local bare clone is fetched,
+// while a deliberately disabled repo costs at most one API read per minute.
+func (u *WebhookUsecase) remotePolicyWithTTL(ctx context.Context, id int64, owner, repo string) (domain.RepoConfig, error) {
+	key := strings.ToLower(owner + "/" + repo)
+	now := time.Now()
+	u.policyMu.Lock()
+	if u.policyTTL == nil {
+		u.policyTTL = map[string]remotePolicyCacheEntry{}
+	}
+	if hit, ok := u.policyTTL[key]; ok && now.Before(hit.expires) {
+		u.policyMu.Unlock()
+		return hit.rc, nil
+	}
+	u.policyMu.Unlock()
+
+	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	raw, err := u.gh.DefaultPolicy(bounded, id, owner, repo)
+	cancel()
+	if err != nil {
+		return domain.RepoConfig{}, err
+	}
+	rc := parseRepoConfig(raw, key)
+	u.policyMu.Lock()
+	u.policyTTL[key] = remotePolicyCacheEntry{rc: rc, expires: now.Add(time.Minute)}
+	u.policyMu.Unlock()
+	return rc, nil
+}
+
 func (u *WebhookUsecase) intakePolicy(ctx context.Context, id int64, owner, repo string) (domain.RepoConfig, error) {
 	if u.cache == nil || !u.cache.Registered(owner, repo) {
 		return domain.RepoConfig{}, nil
 	}
 	if u.cfg.RegisteredRepos == "" {
-		return loadRepoConfig(ctx, u.cache, owner, repo), nil
+		local := loadRepoConfig(ctx, u.cache, owner, repo)
+		if repoEnabled(local) {
+			return local, nil
+		}
+		// The local bare clone is only fetched after a job is accepted. If it
+		// still contains enabled:false, consult the live default branch once
+		// (TTL-bounded); otherwise pushing enabled:true could never wake the
+		// repository up. On API failure keep the fail-closed local state.
+		if remote, err := u.remotePolicyWithTTL(ctx, id, owner, repo); err == nil {
+			return remote, nil
+		}
+		return local, nil
 	}
-	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	raw, err := u.gh.DefaultPolicy(bounded, id, owner, repo)
-	if err != nil {
-		return domain.RepoConfig{}, err
-	}
-	return parseRepoConfig(raw, owner+"/"+repo), nil
+	return u.remotePolicyWithTTL(ctx, id, owner, repo)
 }

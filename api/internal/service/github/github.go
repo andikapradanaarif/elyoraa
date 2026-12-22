@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -307,12 +308,12 @@ func (c *Client) PostReview(ctx context.Context, installationID int64, owner, re
 			Path: go_github.Ptr(cm.Path),
 			Line: go_github.Ptr(cm.Line),
 			Side: go_github.Ptr("RIGHT"),
-			Body: go_github.Ptr(redactSecrets(cm.Body)),
+			Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(cm.Body))),
 		})
 	}
 
 	posted, _, err := client.PullRequests.CreateReview(ctx, owner, repo, number, &go_github.PullRequestReviewRequest{
-		Body:     go_github.Ptr(redactSecrets(summary)),
+		Body:     go_github.Ptr(redactSecrets(TruncateGitHubBody(summary))),
 		Event:    go_github.Ptr(state),
 		Comments: draftComments,
 		CommitID: go_github.Ptr(headSHA),
@@ -354,18 +355,46 @@ type ReviewSummary struct {
 	SubmittedAt time.Time
 }
 
-// ListReviewSummaries returns submitted PR reviews, oldest first, capped.
+// ListReviewSummaries returns submitted PR reviews, oldest first, capped at
+// the newest 200 entries. GitHub paginates reviews oldest-first, so inspect the
+// first response's LastPage and then walk backward; otherwise long-lived PRs
+// silently lose the reviews and triggers that matter most.
 func (c *Client) ListReviewSummaries(ctx context.Context, installationID int64, owner, repo string, number int) ([]ReviewSummary, error) {
 	client := c.installationClient(ctx, installationID)
 
-	var out []ReviewSummary
-	page := 1
-	for {
-		reviews, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &go_github.ListOptions{Page: page, PerPage: 100})
-		if err != nil {
-			return nil, fmt.Errorf("list reviews: %w", err)
+	first, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, &go_github.ListOptions{Page: 1, PerPage: 100})
+	if err != nil {
+		return nil, fmt.Errorf("list reviews: %w", err)
+	}
+	lastPage := resp.LastPage
+	if lastPage == 0 {
+		lastPage = 1
+	}
+	pages := make([][]*go_github.PullRequestReview, 0, lastPage)
+	for page := lastPage; page >= 1; page-- {
+		var reviews []*go_github.PullRequestReview
+		if page == 1 {
+			reviews = first
+		} else {
+			var pageResp *go_github.Response
+			reviews, pageResp, err = client.PullRequests.ListReviews(ctx, owner, repo, number, &go_github.ListOptions{Page: page, PerPage: 100})
+			if err != nil {
+				return nil, fmt.Errorf("list reviews page %d: %w", page, err)
+			}
+			_ = pageResp
 		}
-		for _, rv := range reviews {
+		pages = append(pages, reviews)
+		count := 0
+		for _, pg := range pages {
+			count += len(pg)
+		}
+		if count >= 200 {
+			break
+		}
+	}
+	var out []ReviewSummary
+	for i := len(pages) - 1; i >= 0; i-- {
+		for _, rv := range pages[i] {
 			author := rv.GetUser().GetLogin()
 			out = append(out, ReviewSummary{
 				ID:     rv.GetID(),
@@ -376,11 +405,11 @@ func (c *Client) ListReviewSummaries(ctx context.Context, installationID int64, 
 				SubmittedAt: rv.GetSubmittedAt().Time,
 			})
 		}
-		if resp.NextPage == 0 || len(out) >= 200 {
-			return out, nil
-		}
-		page = resp.NextPage
 	}
+	if len(out) > 200 {
+		out = out[len(out)-200:]
+	}
+	return out, nil
 }
 
 // PullReviewComment is an inline comment left on a PR diff.
@@ -397,20 +426,46 @@ type PullReviewComment struct {
 }
 
 // ListPullReviewComments returns inline PR review comments, oldest first,
-// capped.
+// capped at the newest 300 entries. Pages are collected backward from LastPage
+// for the same reason as review summaries.
 func (c *Client) ListPullReviewComments(ctx context.Context, installationID int64, owner, repo string, number int) ([]PullReviewComment, error) {
 	client := c.installationClient(ctx, installationID)
 
-	var out []PullReviewComment
-	page := 1
-	for {
-		comments, resp, err := client.PullRequests.ListComments(ctx, owner, repo, number, &go_github.PullRequestListCommentsOptions{
-			ListOptions: go_github.ListOptions{Page: page, PerPage: 100},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("list review comments: %w", err)
+	first, resp, err := client.PullRequests.ListComments(ctx, owner, repo, number, &go_github.PullRequestListCommentsOptions{
+		ListOptions: go_github.ListOptions{Page: 1, PerPage: 100},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list review comments: %w", err)
+	}
+	lastPage := resp.LastPage
+	if lastPage == 0 {
+		lastPage = 1
+	}
+	pages := make([][]*go_github.PullRequestComment, 0, lastPage)
+	for page := lastPage; page >= 1; page-- {
+		var comments []*go_github.PullRequestComment
+		if page == 1 {
+			comments = first
+		} else {
+			comments, _, err = client.PullRequests.ListComments(ctx, owner, repo, number, &go_github.PullRequestListCommentsOptions{
+				ListOptions: go_github.ListOptions{Page: page, PerPage: 100},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("list review comments page %d: %w", page, err)
+			}
 		}
-		for _, cm := range comments {
+		pages = append(pages, comments)
+		count := 0
+		for _, pg := range pages {
+			count += len(pg)
+		}
+		if count >= 300 {
+			break
+		}
+	}
+	var out []PullReviewComment
+	for i := len(pages) - 1; i >= 0; i-- {
+		for _, cm := range pages[i] {
 			author := cm.GetUser().GetLogin()
 			// Outdated comments report Line==0 — OriginalLine keeps their
 			// anchor instead of rendering `path:0`.
@@ -429,38 +484,40 @@ func (c *Client) ListPullReviewComments(ctx context.Context, installationID int6
 				CreatedAt: cm.GetCreatedAt().Time,
 			})
 		}
-		if resp.NextPage == 0 || len(out) >= 300 {
-			return out, nil
-		}
-		page = resp.NextPage
 	}
+	if len(out) > 300 {
+		out = out[len(out)-300:]
+	}
+	return out, nil
 }
 
-// ListIssueComments returns the comment thread for an issue, oldest first.
-// It is bounded by maxComments and maxBytes so threads stay prompt-sized.
+// ListIssueComments returns the comment thread for an issue, oldest first
+// among the newest bounded window. GitHub is queried newest-first so a thread
+// with hundreds of comments does not drop recent replies, proposals, or
+// trigger comments behind the historical cap.
 func (c *Client) ListIssueComments(ctx context.Context, installationID int64, owner, repo string, number, maxComments, maxBytes int) ([]IssueComment, error) {
 	client := c.installationClient(ctx, installationID)
 
-	var out []IssueComment
+	var newestFirst []IssueComment
 	totalBytes := 0
 	page := 1
-	for {
+	for len(newestFirst) < maxComments && totalBytes < maxBytes {
 		comments, resp, err := client.Issues.ListComments(ctx, owner, repo, number, &go_github.IssueListCommentsOptions{
 			Sort:        go_github.Ptr("created"),
-			Direction:   go_github.Ptr("asc"),
+			Direction:   go_github.Ptr("desc"),
 			ListOptions: go_github.ListOptions{Page: page, PerPage: 100},
 		})
 		if err != nil {
 			return nil, fmt.Errorf("list issue comments: %w", err)
 		}
 		for _, cm := range comments {
-			if len(out) >= maxComments || totalBytes >= maxBytes {
-				return out, nil
+			if len(newestFirst) >= maxComments || totalBytes >= maxBytes {
+				break
 			}
 			body := cm.GetBody()
 			totalBytes += len(body)
 			author := cm.GetUser().GetLogin()
-			out = append(out, IssueComment{
+			newestFirst = append(newestFirst, IssueComment{
 				ID:     cm.GetID(),
 				Author: author, Association: cm.GetAuthorAssociation(),
 				Body:      body,
@@ -469,10 +526,15 @@ func (c *Client) ListIssueComments(ctx context.Context, installationID int64, ow
 			})
 		}
 		if resp.NextPage == 0 {
-			return out, nil
+			break
 		}
 		page = resp.NextPage
 	}
+	out := make([]IssueComment, 0, len(newestFirst))
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		out = append(out, newestFirst[i])
+	}
+	return out, nil
 }
 
 // CreatedIssue is a GitHub issue created by the bot.
@@ -488,7 +550,7 @@ func (c *Client) CreateIssue(ctx context.Context, installationID int64, owner, r
 
 	req := &go_github.IssueRequest{
 		Title: go_github.Ptr(redactSecrets(title)),
-		Body:  go_github.Ptr(redactSecrets(body)),
+		Body:  go_github.Ptr(redactSecrets(TruncateGitHubBody(body))),
 	}
 	if len(labels) > 0 {
 		redactedLabels := make([]string, len(labels))
@@ -502,6 +564,18 @@ func (c *Client) CreateIssue(ctx context.Context, installationID int64, owner, r
 		return nil, fmt.Errorf("create issue: %w", err)
 	}
 	return &CreatedIssue{Number: issue.GetNumber(), URL: issue.GetHTMLURL(), Title: issue.GetTitle()}, nil
+}
+
+// IsConfirmedIssueNotCreated reports whether GitHub returned a definitive
+// client-side rejection for an issue-create request. Unlike a timeout or 5xx,
+// such a response means the non-idempotent write was not accepted.
+func IsConfirmedIssueNotCreated(err error) bool {
+	var ghErr *go_github.ErrorResponse
+	if !errors.As(err, &ghErr) || ghErr.Response == nil {
+		return false
+	}
+	code := ghErr.Response.StatusCode
+	return code >= 400 && code < 500 && code != http.StatusTooManyRequests
 }
 
 // ListLabels returns the names of all labels in the repository.
@@ -518,7 +592,7 @@ func (c *Client) ListLabels(ctx context.Context, installationID int64, owner, re
 		for _, l := range labels {
 			names = append(names, l.GetName())
 		}
-		if resp.NextPage == 0 {
+		if resp.NextPage == 0 || page >= 10 {
 			return names, nil
 		}
 		page = resp.NextPage
@@ -674,6 +748,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	// GitHub lists reviews oldest first. Jump to the last page and walk
 	// backwards, retaining only a bounded history of submitted verdicts.
 	var reviews []*go_github.PullRequestReview
+	var firstPageMatches []*go_github.PullRequestReview
 	var first *go_github.PullRequestReview
 	gap := false
 	for page, requests := 1, 0; requests < 4; requests++ {
@@ -681,31 +756,45 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		if err != nil {
 			return nil, fmt.Errorf("list reviews: %w", err)
 		}
+		var matches []*go_github.PullRequestReview
 		for _, v := range rv {
 			if isOurBot(v.GetUser().GetLogin()) && (v.GetState() == "CHANGES_REQUESTED" || v.GetState() == "APPROVED" || v.GetState() == "COMMENTED" && strings.Contains(v.GetBody(), "<!-- elyoraa-verdict -->")) {
-				reviews = append(reviews, v)
+				matches = append(matches, v)
 			}
 		}
 		if page == 1 {
+			firstPageMatches = matches
+			if len(matches) > 0 {
+				first = matches[0]
+			}
 			if resp.LastPage <= 1 {
+				reviews = matches
 				break
 			}
 			if resp.LastPage > 4 {
-				// Keep page one for the baseline only. Missing pages cannot
-				// establish a consecutive sequence of verdicts.
+				// Missing intervening pages cannot establish a consecutive
+				// sequence of verdicts. Keep page one as a fallback/baseline,
+				// but do not mix it into rounds when newer bot history exists.
 				gap = true
-				if len(reviews) > 0 {
-					first = reviews[0]
-				}
-				reviews = nil
 			}
 			page = resp.LastPage
 		} else {
+			reviews = append(reviews, matches...)
 			if page <= 2 {
 				break
 			}
 			page--
 		}
+	}
+	if len(reviews) == 0 {
+		// A large human-only gap can push all recent bot verdicts outside the
+		// backward scan. The checked first page is still valid history and must
+		// not be discarded merely because LastPage is large.
+		reviews = firstPageMatches
+	} else if !gap {
+		// With no page gap, page one is part of the consecutive oldest-first
+		// review history rather than merely a fallback baseline.
+		reviews = append(reviews, firstPageMatches...)
 	}
 	if len(reviews) == 0 {
 		return nil, nil
@@ -826,11 +915,24 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 
 // isDismissCommand reports whether body starts with an authorized "@bot /dismiss"
 // command (optionally followed by whitespace and a short rationale).
+var githubFencedCodeBlockRe = regexp.MustCompile("(?s)(```[^\n]*\n.*?```|~~~[^\n]*\n.*?~~~)")
+
+func stripNonActionableCommentMarkdown(body string) string {
+	var out []string
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return githubFencedCodeBlockRe.ReplaceAllString(strings.Join(out, "\n"), "\n")
+}
+
 func isDismissCommand(body, botHandle string) bool {
 	if botHandle == "" {
 		return false
 	}
-	fields := strings.Fields(strings.ToLower(strings.TrimSpace(body)))
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(stripNonActionableCommentMarkdown(body))))
 	return len(fields) >= 2 && fields[0] == "@"+strings.ToLower(strings.TrimPrefix(botHandle, "@")) && fields[1] == "/dismiss"
 }
 
@@ -844,7 +946,7 @@ func boundedFeedback(s string, limit int) string {
 // PostPendingComment posts a temporary "Review in progress…" issue comment.
 func (c *Client) PostPendingComment(ctx context.Context, installationID int64, owner, repo string, number int, body string) (int64, error) {
 	client := c.installationClient(ctx, installationID)
-	cm, _, err := client.Issues.CreateComment(ctx, owner, repo, number, &go_github.IssueComment{Body: go_github.Ptr(redactSecrets(body))})
+	cm, _, err := client.Issues.CreateComment(ctx, owner, repo, number, &go_github.IssueComment{Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(body)))})
 	if err != nil {
 		return 0, fmt.Errorf("create pending comment: %w", err)
 	}
@@ -854,7 +956,7 @@ func (c *Client) PostPendingComment(ctx context.Context, installationID int64, o
 // EditComment updates an existing issue/PR comment.
 func (c *Client) EditComment(ctx context.Context, installationID int64, owner, repo string, commentID int64, body string) error {
 	client := c.installationClient(ctx, installationID)
-	_, _, err := client.Issues.EditComment(ctx, owner, repo, commentID, &go_github.IssueComment{Body: go_github.Ptr(redactSecrets(body))})
+	_, _, err := client.Issues.EditComment(ctx, owner, repo, commentID, &go_github.IssueComment{Body: go_github.Ptr(redactSecrets(TruncateGitHubBody(body)))})
 	if err != nil {
 		return fmt.Errorf("edit comment: %w", err)
 	}
@@ -894,7 +996,7 @@ func ValidReviewLocations(files []*FileInfo, comments []domain.Comment) bool {
 
 // MapCommentsToPositions maps review comments (path+side+line) to GitHub diff positions.
 func (c *Client) MapCommentsToPositions(files []*FileInfo, comments []domain.Comment) []FileComment {
-	sideLines := BuildSideLineSet(files)
+	sideLines, sideLineHunks := BuildSideLineSetWithHunks(files)
 	out := make([]FileComment, 0, len(comments))
 	for _, cm := range comments {
 		side := strings.ToUpper(strings.TrimSpace(cm.Side))
@@ -912,7 +1014,8 @@ func (c *Client) MapCommentsToPositions(files []*FileInfo, comments []domain.Com
 			Body: fmt.Sprintf("**%s**: %s", strings.ToUpper(cm.Severity), cm.Markdown()),
 		}
 		if cm.StartLine > 0 && cm.StartLine < cm.Line {
-			if _, ok := sideLines[SideLineKey{Path: cm.Path, Side: side, Line: cm.StartLine}]; ok {
+			startKey := SideLineKey{Path: cm.Path, Side: side, Line: cm.StartLine}
+			if _, ok := sideLines[startKey]; ok && sideLineHunks[startKey] == sideLineHunks[key] {
 				fc.StartLine = cm.StartLine
 			}
 		}
@@ -946,6 +1049,19 @@ func buildLineSet(files []*FileInfo) map[positionKey]bool {
 	return m
 }
 
+func hasMarkerLine(body, marker string) bool {
+	marker = strings.TrimSpace(marker)
+	if marker == "" {
+		return false
+	}
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.TrimSpace(line) == marker {
+			return true
+		}
+	}
+	return false
+}
+
 // FindMarkedIssue resolves an uncertain write without issuing another POST.
 // GitHub's issue list also returns PRs. Only trust our own bot's issues.
 func (c *Client) FindMarkedIssue(ctx context.Context, installationID int64, owner, repo, handle, marker string) (string, error) {
@@ -958,7 +1074,7 @@ func (c *Client) FindMarkedIssue(ctx context.Context, installationID int64, owne
 			return "", err
 		}
 		for _, item := range items {
-			if !item.IsPullRequest() && strings.EqualFold(item.GetUser().GetLogin(), handle+"[bot]") && strings.HasSuffix(strings.TrimSpace(item.GetBody()), marker) {
+			if !item.IsPullRequest() && strings.EqualFold(item.GetUser().GetLogin(), handle+"[bot]") && hasMarkerLine(item.GetBody(), marker) {
 				return item.GetHTMLURL(), nil
 			}
 		}

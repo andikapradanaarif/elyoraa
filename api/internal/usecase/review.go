@@ -173,7 +173,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
 
 	if mentionCommand(j.TriggerComment) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
-		return 0, r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
+		err := r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
+		if err == nil {
+			r.markStatus(ctx, j, "completed")
+		}
+		return 0, err
 	}
 	if j.IsSplit() && j.SplitCreate {
 		if !r.cache.Registered(j.Owner, j.Repo) {
@@ -219,14 +223,6 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, fmt.Errorf("cache fetch: %w", err)
 	}
 
-	worktree, cleanup, err := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, j.HeadSHA)
-	if err != nil {
-		r.updatePending(ctx, &j, "Review failed: could not prepare worktree.")
-		r.markFailed(ctx, j, "add worktree")
-		return attempts, fmt.Errorf("add worktree: %w", err)
-	}
-	defer cleanup()
-
 	prInfo, err := r.gh.GetPR(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.MaxPatchBytes, manifestLimit(r.cfg.MaxChangedFiles))
 	if err != nil {
 		r.updatePending(ctx, &j, "Review failed: could not fetch PR details.")
@@ -244,6 +240,14 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.markStatus(ctx, j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
+
+	worktree, cleanup, err := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, j.HeadSHA)
+	if err != nil {
+		r.updatePending(ctx, &j, "Review failed: could not prepare worktree.")
+		r.markFailed(ctx, j, "add worktree")
+		return attempts, fmt.Errorf("add worktree: %w", err)
+	}
+	defer cleanup()
 
 	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 
@@ -870,7 +874,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	outcome = publication.outcome
 
 	if j.PendingCommentID != 0 {
-		_ = r.gh.DeleteComment(ctx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+		_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+		cancel()
 	}
 
 	if !publication.replayed && observation.RecoveryModelCalls == 0 && discoveryMS > 0 && observation.PredictedMinutes > 0 {
@@ -1180,7 +1186,6 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 	out, attempts, _, err := r.runCrush(ctx, j, workdir, prompt, nil)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			r.updatePending(context.Background(), j, "Issue analysis cancelled.")
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
@@ -1258,19 +1263,19 @@ const maxCreatedIssues = 10
 // so protocol JSON never leaks into the posted reply.
 func parseIssueActions(out string) (issueActions, string) {
 	var acts issueActions
-	matches := jsonBlockRegex.FindAllStringSubmatchIndex(out, -1)
+	matches := findFencedBlocks(out, "json")
 	if len(matches) == 0 {
 		return acts, out
 	}
 	last := matches[len(matches)-1]
-	if err := json.Unmarshal([]byte(out[last[2]:last[3]]), &acts); err != nil {
+	if err := json.Unmarshal([]byte(last.body), &acts); err != nil {
 		return issueActions{}, out
 	}
 	if acts.CreateIssues == nil {
 		// Parsed but not an actions block (illustrative JSON) — leave it.
 		return issueActions{}, out
 	}
-	cleaned := strings.TrimSpace(out[:last[0]] + out[last[1]:])
+	cleaned := strings.TrimSpace(stripFencedBlocks(out, []fencedBlock{last}))
 	return acts, cleaned
 }
 
@@ -1370,7 +1375,10 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		r.markFailed(ctx, *j, "post split result")
 		return attempts, fmt.Errorf("post split result: %w", err)
 	}
-	if err := store.ReplaceProposal(ctx, key, staged, p); err != nil {
+	openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+	err = store.ReplaceProposal(openCtx, key, staged, p)
+	cancel()
+	if err != nil {
 		return attempts, err
 	}
 	if r.metrics != nil {
@@ -2234,8 +2242,6 @@ func isSecretFlag(a string) bool {
 	}
 	return secretNameRe.MatchString(a)
 }
-
-var jsonBlockRegex = regexp.MustCompile("(?s)```json\\s*(.*?)\\s*```")
 
 // parseReviewOutput requires a single unambiguous JSON object. Prose,
 // multiple inventories, and malformed JSON cannot supply a verdict.

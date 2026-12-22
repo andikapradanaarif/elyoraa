@@ -89,9 +89,15 @@ func scopeSummary(ctx context.Context, root string, prev *github.PreviousReview,
 	var initial reviewScope
 	source := "the first review (estimated)"
 	body := strings.TrimSpace(prev.FirstBody)
-	last := body[strings.LastIndexByte(body, '\n')+1:]
-	if strings.HasPrefix(last, "<!-- elyoraa-size-") {
-		m := sizeFooter.FindStringSubmatch(last)
+	footerLine := ""
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "<!-- elyoraa-size-") {
+			footerLine = line
+		}
+	}
+	if footerLine != "" {
+		m := sizeFooter.FindStringSubmatch(footerLine)
 		if m == nil || m[4] != fmt.Sprintf("%x", sha256.Sum256([]byte(pr.BaseRef))) {
 			return ""
 		}

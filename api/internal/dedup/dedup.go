@@ -91,7 +91,11 @@ func (d *Dedup) TryStart(parent context.Context, j domain.Review) (context.Conte
 	}
 
 	ctx, cancel := context.WithCancel(parent)
-	d.running[j.JobKey] = &state{job: &j, cancels: []context.CancelFunc{cancel}}
+	stored := j
+	d.running[j.JobKey] = &state{job: &stored, cancels: []context.CancelFunc{cancel}}
+	// Return an independent copy. Callers fill acknowledgement/comment fields
+	// after enqueue and synchronize them through UpdateJob; sharing the stored
+	// pointer would make those mutations an unsynchronized data race.
 	return ctx, &j, true
 }
 

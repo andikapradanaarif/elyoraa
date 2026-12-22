@@ -23,13 +23,14 @@ func reviewJSON(raw string, salvage bool) (string, error) {
 	if strings.HasPrefix(trimmed, "{") {
 		return trimmed, nil
 	}
-	blocks := jsonBlockRegex.FindAllStringSubmatch(trimmed, 2)
-	if len(blocks) == 1 && strings.Count(trimmed, "```json") == 1 {
-		return blocks[0][1], nil
+	blocks := findFencedBlocks(trimmed, "json")
+	if len(blocks) == 1 && countOpeningFences(trimmed, "json") == 1 {
+		return blocks[0].body, nil
 	}
-	if salvage && len(blocks) == 0 && strings.Count(trimmed, "```json") == 1 {
-		_, body, _ := strings.Cut(trimmed, "```json")
-		return strings.TrimSpace(body), nil
+	if salvage && len(blocks) == 0 && countOpeningFences(trimmed, "json") == 1 {
+		if end, ok := firstOpeningFenceEnd(trimmed, "json"); ok {
+			return strings.TrimSpace(trimmed[end:]), nil
+		}
 	}
 	return "", errors.New("expected one JSON review object")
 }

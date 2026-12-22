@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
@@ -37,6 +38,10 @@ var ErrCapped = errors.New("daily job cap reached")
 
 // ErrNotForUs is returned when the webhook is not an event the bot handles.
 var ErrNotForUs = errors.New("event not handled")
+
+// ErrUnauthorized is returned when a mention tries to dispatch work without
+// collaborator/author authority. It is an intake rejection, not a server error.
+var ErrUnauthorized = errors.New("mention is not authorized to dispatch work")
 
 type contextKey string
 
@@ -71,6 +76,8 @@ type WebhookUsecase struct {
 	feedback   *feedbackDeduper
 	cache      *cache.Cache
 	metrics    *metrics.Registry
+	policyMu   sync.Mutex
+	policyTTL  map[string]remotePolicyCacheEntry
 }
 
 // NewWebhookUsecase creates a WebhookUsecase.
@@ -86,6 +93,7 @@ func NewWebhookUsecase(cfg *config.Config, client *github.Client, d dedup.Interf
 		feedback:   newFeedbackDeduper(5*time.Minute, 2000),
 		cache:      c,
 		metrics:    m,
+		policyTTL:  map[string]remotePolicyCacheEntry{},
 	}
 }
 
@@ -177,17 +185,17 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 	}
 
 	review := domain.Review{
-		DeliveryID:      deliveryID,
-		Owner:           owner,
-		Repo:            repoName,
-		PRNumber:        pr.GetNumber(),
-		HeadSHA:         pr.GetHead().GetSHA(),
-		OpeningRevision: action == "opened",
-		BaseSHA:         pr.GetBase().GetSHA(),
-		InstallationID:  prEvent.GetInstallation().GetID(),
-		Author:          pr.GetUser().GetLogin(),
-		Title:           pr.GetTitle(),
-		Body:            pr.GetBody(),
+		DeliveryID:        deliveryID,
+		Owner:             owner,
+		Repo:              repoName,
+		PRNumber:          pr.GetNumber(),
+		HeadSHA:           pr.GetHead().GetSHA(),
+		OpeningRevision:   action == "opened",
+		BaseSHA:           pr.GetBase().GetSHA(),
+		InstallationID:    prEvent.GetInstallation().GetID(),
+		Author:            pr.GetUser().GetLogin(),
+		Title:             pr.GetTitle(),
+		Body:              pr.GetBody(),
 		PRLabels:          labelNames(pr.Labels),
 		WebhookReceivedAt: time.Now(),
 		EnqueuedAt:        time.Now(),
@@ -415,7 +423,7 @@ func isDismissMention(body, botHandle string) bool {
 	if handle == "" {
 		return false
 	}
-	fields := strings.Fields(strings.ToLower(strings.TrimSpace(body)))
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(stripNonActionableMarkdown(body))))
 	return len(fields) >= 2 && fields[0] == "@"+handle && fields[1] == "/dismiss"
 }
 
@@ -430,7 +438,7 @@ func (u *WebhookUsecase) isBotMentioned(body string) bool {
 // router and the respond agent — `@elyoraa /review`, `/split`, `/accept`.
 // Returns "" when the trigger is natural language.
 func mentionCommand(body string) string {
-	for _, field := range strings.Fields(body) {
+	for _, field := range strings.Fields(stripNonActionableMarkdown(body)) {
 		switch strings.ToLower(field) {
 		case "/review", "/rereview":
 			return "review"
@@ -536,26 +544,32 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		return s
 	}
 	var size prSize
-	var counterBased bool
+	var counterBased, haveSize bool
 	switch {
 	case prInfo != nil:
 		size = measure(prInfo)
+		haveSize = true
 	case st.additions+st.deletions+st.changedFiles > 0:
 		size = estimateFromCounts(st.additions, st.deletions, st.changedFiles, lpm, u.cfg.MaxChangedFiles)
 		counterBased = true
+		haveSize = true
 	default:
-		info := u.gatePRInfo(ctx, r)
-		if info == nil {
-			return
+		// A stats failure must not swallow exact slash intent. Review comments
+		// often reach this path without embedded counters; `/split`, `/review`
+		// and `/accept` are still meaningful even when the manifest fetch fails.
+		if info := u.gatePRInfo(ctx, r); info != nil {
+			size = measure(info)
+			haveSize = true
 		}
-		size = measure(info)
 	}
 
-	// The estimate is recorded on every non-issue job — respond jobs consume
-	// it as prompt context, completed reviews feed it to rate calibration.
-	r.SizeEstMinutes = size.EstMinutes
-	r.SizeLines = size.Additions + size.Deletions
-	r.SizeOversize = size.tooBig(budget)
+	// The estimate is recorded on every non-issue job when available — respond
+	// jobs consume it as prompt context, completed reviews feed calibration.
+	if haveSize {
+		r.SizeEstMinutes = size.EstMinutes
+		r.SizeLines = size.Additions + size.Deletions
+		r.SizeOversize = size.tooBig(budget)
+	}
 	r.BudgetMinutes = budget
 	r.IgnoredPaths = rc.IgnoredPaths
 
@@ -582,7 +596,10 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 			r.Origin = domain.OriginAccepted
 			return
 		}
+		// A rejected acceptance is a complete outcome, not an implicit request
+		// to measure or review the PR. Process publishes the explanation.
 		r.Origin = domain.OriginDispatched
+		return
 	}
 
 	if !u.cfg.PRSizeGate {
@@ -709,6 +726,21 @@ func (u *WebhookUsecase) allowMention(ctx context.Context, review domain.Review)
 	return ok, retryAfter, nil
 }
 
+// requiresDispatchAuthorization identifies mention intake that directly
+// starts work. Keywords mode has no read-only intermediate agent — every
+// mention is a review/issue job — so every mention needs authority. Agent
+// mode still allows read-only questions from outsiders, but exact slash
+// commands bypass that agent and therefore always need authority here.
+func (u *WebhookUsecase) requiresDispatchAuthorization(j domain.Review, rc domain.RepoConfig) bool {
+	if j.TriggerKind == "" {
+		return false
+	}
+	if mentionCommand(j.TriggerComment) != "" {
+		return true
+	}
+	return mentionRouterFor(u.cfg, rc) != "agent"
+}
+
 func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review, evt *domain.WebhookEvent, rc domain.RepoConfig) (domain.Review, error) {
 	// WORKSPACE_BASE is the repo registry: only pre-cloned repos are served.
 	// Webhooks for anything else are acknowledged and dropped silently —
@@ -721,6 +753,16 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", reason)
 		slog.Info("dropping job", "reason", reason, "repo", review.Owner+"/"+review.Repo)
 		return domain.Review{}, nil
+	}
+
+	if u.requiresDispatchAuthorization(review, rc) && !mayDispatch(&review) {
+		if evt != nil {
+			_ = u.store.Record(ctx, evt)
+		}
+		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", "unauthorized mention")
+		slog.Info("dropping unauthorized mention", "author", review.TriggerAuthor, "association", review.TriggerAssociation, "repo", review.Owner+"/"+review.Repo, "pr", review.PRNumber)
+		u.emitMentionFeedback(ctx, review, "unauthorized", "I can't start repository work from that mention. The PR/issue author or a repository collaborator needs to make the request.")
+		return domain.Review{}, ErrUnauthorized
 	}
 
 	// Skip bot-authored PRs for auto-reviews, but allow explicit mentions
@@ -853,12 +895,14 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 	ctx = jobCtx
 
-	// Post the transient queued comment when the job has none yet. Automatic
-	// reviews get one whenever thread ack is on (the default) — the Check Run
-	// alone is invisible in the conversation timeline — or as the only signal
-	// when Check Runs are unavailable. Mention-triggered jobs rely on the
-	// mention ack instead, except when it's disabled and no Check Run exists.
+	// Complete all enqueue-time visibility writes before durable queue
+	// admission. The queued payload must already carry the ack reaction,
+	// fallback pending comment, and Check Run identifiers; workers must never
+	// receive zero values merely because they picked the job up quickly.
 	hasCheck := queueStatus(ctx, u.gh, u.cfg, job)
+	if job.TriggerKind != "" {
+		u.acknowledgeMention(ctx, job)
+	}
 	if job.PendingCommentID == 0 && wantQueuedComment(u.cfg, job, hasCheck) {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
 		id, err := u.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
@@ -870,15 +914,12 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 			job.PendingCommentID = id
 		}
 	}
+	syncJobRuntimeFields(u.d, job)
 
 	if !u.q.Submit(ctx, *job) {
-		u.gh.UpdateCheck(*job, "cancelled", "The review queue is currently full. Your request wasn't queued.")
 		slog.Warn("queue full, dropping job", "job", job.JobKey)
-		if job.PendingCommentID != 0 {
-			editCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
-			_ = u.gh.EditComment(editCtx, job.InstallationID, job.Owner, job.Repo, job.PendingCommentID, queueFullBody)
-			cancel()
-		} else if job.TriggerKind != "" {
+		rollbackUnqueuedJob(u.gh, u.cfg, job)
+		if job.PendingCommentID == 0 && job.TriggerKind != "" {
 			u.emitMentionFeedback(ctx, *job, "queue_full", "The review queue is currently full. Your request wasn't queued. Please try again shortly.")
 		}
 		u.d.Done(*job)
@@ -886,10 +927,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		return *job, ErrQueueFull
 	}
 
-	// Acknowledge explicit human mention immediately after durable queue admission
-	// (no model call, never leaves 👀 on a queue-full rejection).
 	if job.TriggerKind != "" {
-		u.acknowledgeMention(ctx, job)
 		if u.metrics != nil {
 			u.metrics.IncMentionOutcome("accepted")
 		}
@@ -1020,6 +1058,13 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 	}
 
 	ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2)
+	if len(ownerRepo) != 2 {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review",
+			Action: action, Status: "failed", Error: "invalid repository", Payload: body, ReceivedAt: time.Now(),
+		})
+		return domain.Review{}, fmt.Errorf("invalid repository")
+	}
 	owner, repoName := ownerRepo[0], ownerRepo[1]
 	instID := rvEvent.GetInstallation().GetID()
 	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
@@ -1027,7 +1072,20 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 		return domain.Review{}, err
 	}
 
+	if reason := u.repoDropReason(owner, repoName, rc); reason != "" {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review",
+			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
+			Status: "dropped", Error: reason, Payload: body, ReceivedAt: time.Now(),
+		})
+		return domain.Review{}, nil
+	}
 	if pr.GetDraft() {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review",
+			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
+			Status: "ignored", Payload: body, ReceivedAt: time.Now(),
+		})
 		u.emitMentionFeedback(ctx, domain.Review{
 			Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(), InstallationID: instID,
 			HeadSHA: pr.GetHead().GetSHA(), TriggerKind: "pr_review", TriggerID: review.GetID(),
@@ -1035,6 +1093,11 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 		return domain.Review{}, nil
 	}
 	if pr.GetState() == "closed" || pr.GetMerged() {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review",
+			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
+			Status: "ignored", Payload: body, ReceivedAt: time.Now(),
+		})
 		u.emitMentionFeedback(ctx, domain.Review{
 			Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(), InstallationID: instID,
 			HeadSHA: pr.GetHead().GetSHA(), TriggerKind: "pr_review", TriggerID: review.GetID(),
@@ -1076,12 +1139,11 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 		changedFiles: pr.GetChangedFiles(),
 	})
 
-	_ = u.store.Record(ctx, &domain.WebhookEvent{
+	return u.enqueueReview(ctx, r, &domain.WebhookEvent{
 		DeliveryID: deliveryID, EventType: "pull_request_review",
 		Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
 		Status: "received", Payload: body, ReceivedAt: time.Now(),
-	})
-	return u.enqueueReview(ctx, r, nil, rc)
+	}, rc)
 }
 
 func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, deliveryID string, body []byte) (domain.Review, error) {
@@ -1146,6 +1208,13 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 	}
 
 	ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2)
+	if len(ownerRepo) != 2 {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review_comment",
+			Action: action, Status: "failed", Error: "invalid repository", Payload: body, ReceivedAt: time.Now(),
+		})
+		return domain.Review{}, fmt.Errorf("invalid repository")
+	}
 	owner, repoName := ownerRepo[0], ownerRepo[1]
 	instID := rcEvent.GetInstallation().GetID()
 	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
@@ -1157,7 +1226,20 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 	if threadRoot == 0 {
 		threadRoot = comment.GetID()
 	}
+	if reason := u.repoDropReason(owner, repoName, rc); reason != "" {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review_comment",
+			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
+			Status: "dropped", Error: reason, Payload: body, ReceivedAt: time.Now(),
+		})
+		return domain.Review{}, nil
+	}
 	if pr.GetDraft() {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review_comment",
+			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
+			Status: "ignored", Payload: body, ReceivedAt: time.Now(),
+		})
 		u.emitMentionFeedback(ctx, domain.Review{
 			Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(), InstallationID: instID,
 			HeadSHA: pr.GetHead().GetSHA(), TriggerKind: "pr_review_comment", TriggerID: comment.GetID(), TriggerThreadRootID: threadRoot,
@@ -1165,6 +1247,11 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 		return domain.Review{}, nil
 	}
 	if pr.GetState() == "closed" || pr.GetMerged() {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "pull_request_review_comment",
+			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
+			Status: "ignored", Payload: body, ReceivedAt: time.Now(),
+		})
 		u.emitMentionFeedback(ctx, domain.Review{
 			Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(), InstallationID: instID,
 			HeadSHA: pr.GetHead().GetSHA(), TriggerKind: "pr_review_comment", TriggerID: comment.GetID(), TriggerThreadRootID: threadRoot,
@@ -1208,12 +1295,11 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 		changedFiles: pr.GetChangedFiles(),
 	})
 
-	_ = u.store.Record(ctx, &domain.WebhookEvent{
+	return u.enqueueReview(ctx, r, &domain.WebhookEvent{
 		DeliveryID: deliveryID, EventType: "pull_request_review_comment",
 		Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
 		Status: "received", Payload: body, ReceivedAt: time.Now(),
-	})
-	return u.enqueueReview(ctx, r, nil, rc)
+	}, rc)
 }
 
 func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, body []byte) (domain.Review, error) {
@@ -1259,6 +1345,13 @@ func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, bo
 	}
 
 	ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2)
+	if len(ownerRepo) != 2 {
+		_ = u.store.Record(ctx, &domain.WebhookEvent{
+			DeliveryID: deliveryID, EventType: "issues",
+			Action: action, Status: "failed", Error: "invalid repository", Payload: body, ReceivedAt: time.Now(),
+		})
+		return domain.Review{}, fmt.Errorf("invalid repository")
+	}
 	owner, repoName := ownerRepo[0], ownerRepo[1]
 	instID := isEvent.GetInstallation().GetID()
 	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
@@ -1294,12 +1387,11 @@ func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, bo
 		// guard (IsBot && TriggerComment == "") keeps applying.
 	}
 
-	_ = u.store.Record(ctx, &domain.WebhookEvent{
+	return u.enqueueReview(ctx, r, &domain.WebhookEvent{
 		DeliveryID: deliveryID, EventType: "issues",
 		Action: action, Owner: owner, Repo: repoName, PRNumber: issue.GetNumber(),
 		Status: "received", Payload: body, ReceivedAt: time.Now(),
-	})
-	return u.enqueueReview(ctx, r, nil, rc)
+	}, rc)
 }
 
 // handleReaction records 👍/👎 (and other) reactions left on the bot's own

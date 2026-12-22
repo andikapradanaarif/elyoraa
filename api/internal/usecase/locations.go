@@ -78,7 +78,7 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 	for _, f := range pr.Files {
 		byPath[f.Path] = f
 	}
-	sideLines := github.BuildSideLineSet(pr.Files)
+	sideLines, sideLineHunks := github.BuildSideLineSetWithHunks(pr.Files)
 
 	for _, c := range comments {
 		rf := resolvedFinding{
@@ -109,7 +109,7 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 		// Stage 1: Exact inline validation. If the model also supplied a
 		// code_anchor, confirm it does not contradict the line inside the hunk.
 		exactKey := github.SideLineKey{Path: canon, Side: side, Line: c.Line}
-		if hunkText, valid := sideLines[exactKey]; valid && startRangeValid(sideLines, canon, side, c.StartLine, c.Line) {
+		if hunkText, valid := sideLines[exactKey]; valid && startRangeValid(sideLines, canon, side, c.StartLine, c.Line, sideLineHunks) {
 			anchor := strings.TrimSpace(c.CodeAnchor)
 			anchorOK := true
 			if anchor != "" {
@@ -158,7 +158,7 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 				path = f.PreviousPath
 			}
 			repo := crushRepo{root: worktree}
-			if source, err := repo.modelGit(ctx, []string{"show", pr.BaseSHA + ":" + path}); err == nil && len(source) < 128<<10 {
+			if source, err := repo.modelGit(ctx, []string{"show", pr.BaseSHA + ":" + path}); err == nil && len(source) <= 2<<20 {
 				lineCount, verified = verifySourceLine(source, c.Line, c.CodeAnchor)
 			}
 			method = "base_source"
@@ -194,15 +194,35 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 	return plan
 }
 
-func startRangeValid(sideLines map[github.SideLineKey]string, path, side string, startLine, endLine int) bool {
+func startRangeValid(sideLines map[github.SideLineKey]string, path, side string, startLine, endLine int, hunkMaps ...map[github.SideLineKey]int) bool {
 	if startLine <= 0 {
 		return true
 	}
 	if startLine >= endLine {
 		return false
 	}
-	_, ok := sideLines[github.SideLineKey{Path: path, Side: side, Line: startLine}]
-	return ok
+	startKey := github.SideLineKey{Path: path, Side: side, Line: startLine}
+	endKey := github.SideLineKey{Path: path, Side: side, Line: endLine}
+	if _, ok := sideLines[startKey]; !ok {
+		return false
+	}
+	if _, ok := sideLines[endKey]; !ok {
+		return false
+	}
+	if len(hunkMaps) > 0 && hunkMaps[0] != nil {
+		startHunk, startOK := hunkMaps[0][startKey]
+		endHunk, endOK := hunkMaps[0][endKey]
+		return startOK && endOK && startHunk == endHunk
+	}
+	// Compatibility fallback for direct unit tests that only have the legacy
+	// line set: require continuous coverage so a range cannot jump across a
+	// normal inter-hunk gap.
+	for line := startLine + 1; line < endLine; line++ {
+		if _, ok := sideLines[github.SideLineKey{Path: path, Side: side, Line: line}]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func findUniqueDiffAnchor(sideLines map[github.SideLineKey]string, path, side, anchor string) (int, bool) {
