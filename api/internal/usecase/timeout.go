@@ -142,7 +142,11 @@ func (r *ReviewUsecase) incompleteManifestBodyWith(pr *github.PRInfo, binaryFile
 		return ""
 	}
 	reason := "GitHub returned an incomplete changed-file list."
-	if pr.ReviewableFiles > r.cfg.MaxChangedFiles && r.cfg.MaxChangedFiles > 0 {
+	// A manifest the API returned in full can only read as truncated because
+	// of the deterministic server-side file cap — say so honestly instead of
+	// blaming GitHub. In agent mode the cap never truncates, so a truncated
+	// manifest there is always a genuinely incomplete API listing.
+	if len(pr.Files) >= pr.ChangedFiles && pr.ReviewableFiles > r.cfg.MaxChangedFiles && r.cfg.MaxChangedFiles > 0 {
 		binaryNote := ""
 		if binaryFiles > 0 {
 			binaryNote = fmt.Sprintf(" (%d binary/zero-text-patch assets)", binaryFiles)

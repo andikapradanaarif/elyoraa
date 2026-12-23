@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -249,7 +250,7 @@ func TestRenderSplitPrompt(t *testing.T) {
 	}
 	size := prSize{Files: 42, Additions: 800, Deletions: 900, EstMinutes: 17, Truncated: true}
 
-	out, err := r.renderSplitPrompt(j, prInfo, size)
+	out, err := r.renderSplitPrompt(j, prInfo, size, nil)
 	if err != nil {
 		t.Fatalf("renderSplitPrompt: %v", err)
 	}
@@ -283,22 +284,22 @@ func TestSplitProposalReason(t *testing.T) {
 	if !size.tooBig(40) {
 		t.Fatal("incomplete manifest should still trigger the gate")
 	}
-	body := r.formatSplitProposal(&j, &pr, size, "proposal")
+	body := r.formatSplitProposal(&j, &pr, size, nil, "proposal")
 	if !strings.Contains(body, "68 files") || !strings.Contains(body, "limit is 50") || strings.Contains(body, "13 min") || strings.Contains(body, "exceeds") || !strings.Contains(body, "MAX_CHANGED_FILES") {
 		t.Fatal(body)
 	}
 	pr.ChangedFiles = 0
 	pr.ReviewableFiles = 0
-	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); !strings.Contains(body, "incomplete") || strings.Contains(body, "/review") {
+	if body := r.formatSplitProposal(&j, &pr, size, nil, "proposal"); !strings.Contains(body, "incomplete") || strings.Contains(body, "/review") {
 		t.Fatal(body)
 	}
 	size.Truncated = false
 	size.EstMinutes = 41
-	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); !strings.Contains(body, "41 min exceeds the 40 min") || !strings.Contains(body, "/review") {
+	if body := r.formatSplitProposal(&j, &pr, size, nil, "proposal"); !strings.Contains(body, "41 min exceeds the 40 min") || !strings.Contains(body, "/review") {
 		t.Fatal(body)
 	}
 	j.Origin = domain.OriginDispatched
-	if body := r.formatSplitProposal(&j, &pr, size, "proposal"); strings.Contains(body, "exceeds") {
+	if body := r.formatSplitProposal(&j, &pr, size, nil, "proposal"); strings.Contains(body, "exceeds") {
 		t.Fatal(body)
 	}
 }
@@ -310,6 +311,9 @@ func TestReviewOverrideRequiresCompleteManifest(t *testing.T) {
 	for _, trigger := range []string{"@reviewbot /review", "@reviewbot please re-review"} {
 		j := domain.Review{TriggerComment: trigger}
 		pr := &github.PRInfo{ChangedFiles: 59, ReviewableFiles: 59, FilesTruncated: true}
+		for i := range 59 {
+			pr.Files = append(pr.Files, &github.FileInfo{Path: fmt.Sprintf("f%d.go", i), Additions: 1})
+		}
 		u.applySizeGate(t.Context(), &j, domain.RepoConfig{}, pr, sizeStats{})
 		if !j.IsReview() {
 			t.Fatalf("expected explicit review for %s", trigger)

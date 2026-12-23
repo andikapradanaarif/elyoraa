@@ -9,77 +9,100 @@ import (
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
-func TestAdvisoryCountsDistinctRejections(t *testing.T) {
+func convergenceFixture() (*github.PreviousReview, []domain.Comment) {
 	rejected := func(head, path string) github.ReviewRound {
 		return github.ReviewRound{Head: head, ChangesRequested: true, Paths: map[string]bool{path: true}}
 	}
-	prev := &github.PreviousReview{Rounds: []github.ReviewRound{rejected("e", "a"), rejected("d", "a"), rejected("d", "a"), rejected("c", "a"), rejected("b", "b"), rejected("a", "a")}}
-	findings := []domain.Comment{{Path: "b"}, {Path: "a"}}
-	plan := &stabilizationPlan{Path: "a", Invariant: "preserve order", Check: "lift first sibling"}
-	got := stabilizationAdvice(prev, "e", findings, plan)
-	for _, want := range []string{"3 consecutive", "5 consecutive", plan.Invariant, plan.Check} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %s in %s", want, got)
-		}
+	prev := &github.PreviousReview{Rounds: []github.ReviewRound{rejected("d", "a"), rejected("c", "a"), rejected("b", "a"), rejected("a", "a")}}
+	return prev, []domain.Comment{{Path: "a"}}
+}
+
+func TestConvergenceAdvice(t *testing.T) {
+	prev, findings := convergenceFixture()
+
+	// Triggers at the threshold on a rejected verdict: the current head plus
+	// four consecutive prior rejections is a streak of five.
+	got := convergenceAdvice(3, prev, "e", findings, true, "elyoraa")
+	if !strings.Contains(got, "Review convergence advisory") || !strings.Contains(got, "5 consecutive revisions") {
+		t.Fatalf("advisory missing or wrong count: %q", got)
 	}
-	if stabilizationAdvice(prev, "e", nil, plan) != "" {
-		t.Fatal("clean revision received advice")
+	if !strings.Contains(got, "`a`") {
+		t.Fatalf("hotspot missing: %q", got)
 	}
-	if got := stabilizationAdvice(prev, "e", findings[:1], plan); !strings.Contains(got, "5 consecutive") || strings.Contains(got, plan.Check) {
-		t.Fatal(got)
+	if !strings.Contains(got, "@elyoraa /split") {
+		t.Fatalf("split suggestion missing: %q", got)
 	}
-	plan.Path = "b"
-	if got := stabilizationAdvice(prev, "e", findings, plan); strings.Contains(got, plan.Check) || !strings.Contains(got, "parameterized") {
-		t.Fatal(got)
+
+	// Silent below the threshold: a streak of five passes 3–5 but not 6.
+	if convergenceAdvice(6, prev, "e", findings, true, "elyoraa") != "" {
+		t.Fatal("advisory fired below threshold")
 	}
-	prev.Rounds[3] = rejected("c", "b")
-	if got := stabilizationAdvice(prev, "e", findings, nil); !strings.Contains(got, "5 consecutive") || strings.Contains(got, "parameterized") {
-		t.Fatal(got)
+	if convergenceAdvice(5, prev, "e", findings, true, "elyoraa") == "" {
+		t.Fatal("advisory silent at exact threshold")
 	}
-	for _, stop := range []github.ReviewRound{{Head: "c"}, rejected("", "a")} {
-		prev.Rounds[3] = stop
-		if got := stabilizationAdvice(prev, "e", findings, nil); got != "" {
-			t.Fatal(got)
-		}
+
+	// Silent on clean verdicts and when disabled — the advisory is strictly
+	// post-discovery and never fires without a rejection.
+	if convergenceAdvice(3, prev, "e", findings, false, "elyoraa") != "" {
+		t.Fatal("advisory fired on clean verdict")
+	}
+	if convergenceAdvice(0, prev, "e", findings, true, "elyoraa") != "" {
+		t.Fatal("advisory fired when disabled")
+	}
+
+	// A broken streak (a clean round in between) resets the count.
+	broken := *prev
+	broken.Rounds = append([]github.ReviewRound{{Head: "c"}}, prev.Rounds[1:]...)
+	if convergenceAdvice(3, &broken, "e", findings, true, "elyoraa") != "" {
+		t.Fatal("advisory fired on broken streak")
+	}
+
+	// No hotspot section when no single file recurs.
+	spread := &github.PreviousReview{Rounds: []github.ReviewRound{
+		{Head: "d", ChangesRequested: true, Paths: map[string]bool{"x": true}},
+		{Head: "c", ChangesRequested: true, Paths: map[string]bool{"y": true}},
+		{Head: "b", ChangesRequested: true, Paths: map[string]bool{"z": true}},
+	}}
+	got = convergenceAdvice(3, spread, "e", findings, true, "elyoraa")
+	if !strings.Contains(got, "convergence advisory") || strings.Contains(got, "consecutive rounds") {
+		t.Fatalf("spread hotspot wrongly named: %q", got)
 	}
 }
 
-func TestRecurringFileOnlyInRecheck(t *testing.T) {
+func TestConvergenceNeverReachesPhase1(t *testing.T) {
 	r := ReviewUsecase{cfg: &config.Config{PromptsDir: "../../prompts"}}
 	j := &domain.Review{HeadSHA: "c"}
 	pr := &github.PRInfo{}
 	fresh, err := r.renderPrompt(j, pr, "", "")
-	if err != nil || strings.Contains(fresh, "stabilization") {
+	if err != nil {
 		t.Fatalf("fresh prompt: %v", err)
 	}
-	prev := &github.PreviousReview{}
-	review := &domain.Output{Comments: []domain.Comment{{Path: "x"}}}
-	for i, head := range []string{"b", "a"} {
-		prev.Rounds = append(prev.Rounds, github.ReviewRound{Head: head, ChangesRequested: true, Paths: map[string]bool{"x": true}})
-		prompt, err := r.renderReconcilePrompt(j, prev, review, "")
-		if err != nil || strings.Contains(prompt, "stabilization") != (i == 1) {
-			t.Fatalf("recheck at %d: %v", i, err)
+	for _, leak := range []string{"stabilization", "convergence", "rejection", "rounds"} {
+		if strings.Contains(strings.ToLower(fresh), leak) {
+			t.Fatalf("phase 1 prompt leaks %q", leak)
 		}
-	}
-	rec, err := parseReconcileOutput("```json\n{\"stabilization\":false,\"prior_findings_status\":[{\"status\":\"fixed\"}]}\n```")
-	if err != nil || len(rec.PriorFindings) != 1 {
-		t.Fatal("optional advice broke recheck")
 	}
 }
 
-func TestGroupFindingsPreservesEvidence(t *testing.T) {
-	c := domain.Comment{Path: "a", Line: 2, Severity: "low", RootCause: "lost index", Body: "first", Verification: "check A", Baseline: "old A"}
-	d := domain.Comment{Path: "a", Line: 5, Severity: "high", RootCause: c.RootCause, Body: "second", Verification: "check B", Baseline: "old B"}
-	otherPath, otherCause := c, c
-	otherPath.Path = "b"
-	otherCause.RootCause = "stale data"
-	got := groupFindings([]domain.Comment{c, otherPath, d, otherCause})
-	if len(got) != 3 || got[0].Severity != "high" || !sameComment(got[1], otherPath) || !sameComment(got[2], otherCause) {
-		t.Fatalf("%+v", got)
+func TestReconcilePromptHasNoStabilization(t *testing.T) {
+	r := ReviewUsecase{cfg: &config.Config{PromptsDir: "../../prompts"}}
+	j := &domain.Review{HeadSHA: "c"}
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "x", Line: 1, Body: "b"}}}
+	for i, head := range []string{"b", "a"} {
+		prev.Rounds = append(prev.Rounds, github.ReviewRound{Head: head, ChangesRequested: true, Paths: map[string]bool{"x": true}})
+		_ = i
 	}
-	for _, want := range []string{c.RootCause, c.Body, d.Body, "line 5", c.Verification, d.Verification, c.Baseline, d.Baseline} {
-		if !strings.Contains(got[0].Markdown(), want) {
-			t.Errorf("lost %q", want)
-		}
+	review := &domain.Output{Comments: []domain.Comment{{Path: "x"}}}
+	prompt, err := r.renderReconcilePrompt(j, prev, review, "")
+	if err != nil {
+		t.Fatalf("reconcile prompt: %v", err)
+	}
+	if strings.Contains(prompt, "stabilization") || strings.Contains(prompt, "stabilisation") {
+		t.Fatal("reconcile prompt still carries stabilization machinery")
+	}
+	// The output schema parses without a stabilization key.
+	rec, err := parseReconcileOutput("```json\n{\"prior_findings_status\":[{\"path\":\"x\",\"line\":1,\"status\":\"fixed\"}]}\n```")
+	if err != nil || len(rec.PriorFindings) != 1 {
+		t.Fatal("recheck output broken without stabilization")
 	}
 }

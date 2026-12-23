@@ -346,13 +346,34 @@ func classifyOversize(triggerComment string) oversizeAction {
 func manifestLimit(limit int) int { return max(300, limit) }
 
 // An incomplete raw manifest is always unsafe. Only a complete one can
-// establish how many files actually need review.
-func applyFileLimit(pr *github.PRInfo, s *prSize, limit int) {
+// establish how many files actually need review. The configurable file limit
+// is a deterministic-mode gate only: it must never be conflated with true
+// GitHub API manifest truncation, so agent mode leaves FilesTruncated
+// untouched and lets the cohesion triage judge a complete manifest.
+func applyFileLimit(pr *github.PRInfo, s *prSize, limit int, deterministic bool) {
 	if !pr.FilesTruncated {
 		pr.ReviewableFiles = s.Files - s.GeneratedFiles
-		if limit > 0 && pr.ReviewableFiles > limit {
+		if deterministic && limit > 0 && pr.ReviewableFiles > limit {
 			pr.FilesTruncated = true
 			s.Truncated = true
 		}
 	}
+}
+
+// trivialPR is the zero-cost fast path: a tiny PR cannot meaningfully mix
+// topics, so the cohesion gate would only add latency and model cost. The
+// bounds are deliberately conservative — generated files and lines never
+// count toward them, and raw webhook counters (which include generated
+// churn) can only overestimate, never underestimate.
+func trivialPR(s prSize) bool {
+	nonGeneratedFiles := s.Files - s.GeneratedFiles
+	return !s.Truncated && nonGeneratedFiles <= 2 && s.Additions+s.Deletions <= 50
+}
+
+// extremeChurn is the hard ceiling past which even the cohesion gate cannot
+// rescue a PR: effort already excludes generated files and discounts
+// repeated mechanical edits, so anything still beyond 5x the budget is far
+// past a single review with no mechanical excuse left.
+func extremeChurn(s prSize, budget int) bool {
+	return budget > 0 && s.EstMinutes > 5*budget
 }

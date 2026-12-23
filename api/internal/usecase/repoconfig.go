@@ -103,7 +103,10 @@ func sizeGateModeFor(cfg *config.Config, rc domain.RepoConfig) string {
 	if rc.SizeGateMode != "" {
 		return rc.SizeGateMode
 	}
-	return cfg.SizeGateMode
+	if cfg.SizeGateMode != "" {
+		return cfg.SizeGateMode
+	}
+	return "deterministic"
 }
 
 // budgetMinutesFor resolves the review-time budget.

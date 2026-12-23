@@ -251,13 +251,14 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 
+	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
 	gen := reviewExclusions(ctx, r.cache, j.Owner, j.Repo, j.IgnoredPaths)
 	prInfo.ExclusionsResolved = true
 	for _, file := range prInfo.Files {
 		file.MetadataOnly = gen(file.Path)
 	}
 	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
-	applyFileLimit(prInfo, &size, r.cfg.MaxChangedFiles)
+	applyFileLimit(prInfo, &size, r.cfg.MaxChangedFiles, sizeGateModeFor(r.cfg, rc) == "deterministic")
 	effBudget := effectiveBudgetMinutes(jobBudget(r.cfg, j), r.jobTimeout(&j))
 	slog.Info("review sizing", "job", j.JobKey, "delivery", j.DeliveryID,
 		"type", j.Type, "origin", j.Origin, "changed_files", prInfo.ChangedFiles,
@@ -266,6 +267,34 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		"effort", size.Effort, "rate", j.SizeRate, "estimated_minutes", size.EstMinutes,
 		"budget_minutes", jobBudget(r.cfg, j), "effective_budget_minutes", effBudget,
 		"job_timeout", r.jobTimeout(&j))
+	// Recheck coarse nominations with the manifest and .gitattributes.
+	// A human request for a split is never demoted. In agent mode only the
+	// hard ceilings (true truncation, extreme churn) keep a split — raw
+	// size alone is exactly what the cohesion gate exists to judge, so
+	// everything else routes through it rather than straight to review.
+	if j.IsSplit() {
+		budget := jobBudget(r.cfg, j)
+		agent := sizeGateModeFor(r.cfg, rc) == "agent"
+		switch {
+		case j.HasExplicitIntent():
+			return r.processOversize(ctx, &j, worktree, prInfo, size, nil)
+		case agent && (size.Truncated || extremeChurn(size, budget)):
+			return r.processOversize(ctx, &j, worktree, prInfo, size, nil)
+		case agent:
+			slog.Info("split job rerouted to gate: cohesion still unanswered",
+				"job", j.JobKey, "files", size.Files, "est_minutes", size.EstMinutes)
+			r.transition(ctx, &j, "gate")
+			r.updatePending(ctx, &j, pendingText(&j, budget))
+		case size.tooBig(budget):
+			return r.processOversize(ctx, &j, worktree, prInfo, size, nil)
+		default:
+			slog.Info("split job demoted to review: refined estimate under budget",
+				"job", j.JobKey, "files", size.Files, "est_minutes", size.EstMinutes)
+			r.transition(ctx, &j, "review")
+			r.updatePending(ctx, &j, "Review in progress…")
+		}
+	}
+
 	// Gate jobs run their triage pass now: the agent judges review-vs-split
 	// and the job transitions inline. A cancelled triage is a cancellation,
 	// not a fallback — don't convert it into a split.
@@ -275,28 +304,15 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			r.markStatus(ctx, j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		if verdict == "split" {
+		if verdict.Verdict == "split" {
 			r.transition(ctx, &j, "split")
 			r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
-			return r.processOversize(ctx, &j, worktree, prInfo, size)
+			return r.processOversize(ctx, &j, worktree, prInfo, size, &verdict)
 		}
 		r.transition(ctx, &j, "review")
 		r.updatePending(ctx, &j, "Review in progress…")
 	}
 
-	// Recheck coarse nominations with the manifest and .gitattributes.
-	// A human request for a split is never demoted.
-	if j.IsSplit() {
-		if size.tooBig(jobBudget(r.cfg, j)) || j.HasExplicitIntent() {
-			return r.processOversize(ctx, &j, worktree, prInfo, size)
-		}
-		slog.Info("split job demoted to review: refined estimate under budget",
-			"job", j.JobKey, "files", size.Files, "est_minutes", size.EstMinutes)
-		r.transition(ctx, &j, "review")
-		r.updatePending(ctx, &j, "Review in progress…")
-	}
-
-	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
 	observation := queue.ReviewAttempt{Model: r.jobModel(&j),
 		ChangedLines: size.Additions + size.Deletions, Truncated: size.Truncated,
 		Repo: j.Owner + "/" + j.Repo, Number: j.PRNumber, Head: j.HeadSHA, Base: j.BaseSHA,
@@ -443,7 +459,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			recheckState = "completed"
 		}
 	}
-	plan, recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation)
+	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation)
 	stopPrior()
 	if recheckState == "completed" && !recOK {
 		recheckState = "reconciliation_unavailable"
@@ -498,7 +514,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	reviewEvidence(&observation, review, freshCount)
 	observation.Fresh = observation.OriginalFindings
 	observation.Outcome = "publication_failed"
-	advice := stabilizationAdvice(prevReview, j.HeadSHA, verifiedAll, plan)
+	advice := convergenceAdvice(r.cfg.ReviewConvergenceRounds, prevReview, j.HeadSHA, verifiedAll, validated.state == "REQUEST_CHANGES", r.cfg.BotHandle)
 
 	// The body is assembled as prose + structural tail so verified findings
 	// and protocol markers never compete with free-form text for GitHub's
@@ -604,6 +620,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	observation.Outcome = outcome
 	checkSummary := fmt.Sprintf("Review completed.\n%d actionable finding(s).", len(verifiedAll))
+	if advice != "" {
+		checkSummary += " Convergence advisory posted."
+	}
 	if n := len(validated.locations.Summary); n > 0 {
 		checkSummary += fmt.Sprintf(" (%d published in review summary.)", n)
 	}
@@ -1041,7 +1060,7 @@ func modelDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 // of a full review it runs a single Crush pass that analyzes the diff and
 // proposes how to split the PR into smaller, reviewable pieces — posted as
 // a saved proposal. Acceptance runs separately without a model.
-func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, size prSize) (attempts int, err error) {
+func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, size prSize, gate *gateVerdict) (attempts int, err error) {
 	attempts = 1
 	slog.Info("oversize PR: skipping full review for split proposal",
 		"job", j.JobKey, "files", size.Files, "additions", size.Additions,
@@ -1059,7 +1078,7 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	if err != nil {
 		return 0, err
 	}
-	prompt, err := r.renderSplitPrompt(j, prInfo, size)
+	prompt, err := r.renderSplitPrompt(j, prInfo, size, gate)
 	if err != nil {
 		r.updatePending(ctx, j, "Review failed: could not render prompt.")
 		r.markFailed(ctx, *j, "render split prompt")
@@ -1093,7 +1112,7 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	}
 	p.Head, p.Base, p.Status = j.HeadSHA, j.BaseSHA, "open"
 	p.ID = fingerprint(key, j.HeadSHA, j.BaseSHA, j.DeliveryID, renderProposal(p))
-	response := r.formatSplitProposal(j, prInfo, size, renderProposal(p)+r.stackHint(ctx, worktree, j, prInfo))
+	response := r.formatSplitProposal(j, prInfo, size, gate, renderProposal(p)+r.stackHint(ctx, worktree, j, prInfo))
 	if err := r.verifyTarget(ctx, j, prInfo); err != nil {
 		return attempts, err
 	}
@@ -1124,11 +1143,24 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 
 // The model proposes the split. Go owns the reason and next steps since
 // only the server knows whether the file list was complete.
-func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo, size prSize, proposal string) string {
+func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo, size prSize, gate *gateVerdict, proposal string) string {
 	budget := jobBudget(r.cfg, *j)
 	limit := r.cfg.MaxChangedFiles
 	reason := "Here is a proposed split for this PR."
 	guidance := fmt.Sprintf("A collaborator can reply `@%s /accept` to create the proposed issues.", r.cfg.BotHandle)
+	// A cohesion-gate split is never about lines or minutes: the triage
+	// reason explains the actual problem (mixed topics, dense cross-cutting
+	// logic) even when the PR is small.
+	if gate != nil && gate.Verdict == "split" && strings.TrimSpace(gate.Reason) != "" {
+		reason = "Full review paused: " + strings.TrimRight(strings.TrimSpace(gate.Reason), ".") + "."
+		if len(gate.Topics) > 0 {
+			reason += " Distinct topics: " + strings.Join(gate.Topics, "; ") + "."
+		}
+		if !size.Truncated {
+			guidance += fmt.Sprintf(" Reply `@%s /review` to request a full review instead.", r.cfg.BotHandle)
+		}
+		return reason + "\n\n" + proposal + "\n\n> " + guidance
+	}
 	switch {
 	case size.Truncated && limit > 0 && pr.ReviewableFiles > limit:
 		binaryNote := ""
@@ -1149,14 +1181,21 @@ func (r *ReviewUsecase) formatSplitProposal(j *domain.Review, pr *github.PRInfo,
 	return reason + "\n\n" + proposal + "\n\n> " + guidance
 }
 
-func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInfo, size prSize) (string, error) {
+func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInfo, size prSize, gate *gateVerdict) (string, error) {
 	tmpl, err := template.ParseFiles(filepath.Join(r.cfg.PromptsDir, "split.md"))
 	if err != nil {
 		return "", err
 	}
 
 	patch, _ := reviewPatch(prInfo, r.cfg.MaxPatchBytes)
+	var gateReason, gateTopics string
+	if gate != nil && gate.Verdict == "split" {
+		gateReason = strings.TrimSpace(gate.Reason)
+		gateTopics = strings.Join(gate.Topics, "; ")
+	}
 	data := map[string]any{
+		"GateReason":     gateReason,
+		"GateTopics":     gateTopics,
 		"Owner":          j.Owner,
 		"Repo":           j.Repo,
 		"RepoKey":        fmt.Sprintf("%s/%s", j.Owner, j.Repo),
@@ -1168,7 +1207,6 @@ func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInf
 		"BaseSHA":        j.BaseSHA,
 		"BotHandle":      r.cfg.BotHandle,
 		"TriggerComment": j.TriggerComment,
-		"SyncCmd":        "mcp__elyoraa__sync",
 		"Size":           size,
 		"BudgetMinutes":  jobBudget(r.cfg, *j),
 
@@ -2110,9 +2148,9 @@ func validReconcileExtras(ctx context.Context, prInfo *github.PRInfo, worktree s
 // still-present findings the fresh review missed back into the output. It runs
 // strictly AFTER the unbiased fresh review in a separate isolated session, so
 // prior findings cannot bias discovery.
-func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string, observation *queue.ReviewAttempt) (*stabilizationPlan, bool) {
+func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string, observation *queue.ReviewAttempt) bool {
 	if prev == nil || len(prev.Findings) == 0 {
-		return nil, true
+		return true
 	}
 
 	markUnclear := func() {
@@ -2125,7 +2163,7 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil, false
+		return false
 	}
 
 	// Phase 2 telemetry is token accounting only: ModelMS/Tries/ModelTriesMS
@@ -2139,18 +2177,18 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	observation.UsageReports += recheckObs.UsageReports
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			return nil, false
+			return false
 		}
 		slog.Warn("reconcile pass failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil, false
+		return false
 	}
 
 	rec, err := parseReconcileOutput(out)
 	if err != nil {
 		slog.Warn("reconcile output parse failed", "job", j.JobKey, "error", err)
 		markUnclear()
-		return nil, false
+		return false
 	}
 
 	// Validate phase 2's candidate comments BEFORE merging: schema and
@@ -2161,21 +2199,15 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	if !validReconcileExtras(ctx, prInfo, worktree, rec) {
 		slog.Warn("reconcile additional comments failed validation", "job", j.JobKey)
 		markUnclear()
-		return nil, false
+		return false
 	}
 
 	mergeRecheckWithFiles(prev, review, rec, prInfo.Files)
-	// An invalid optional suggestion must never invalidate prior statuses.
-	var plan stabilizationPlan
-	if len(rec.Plan) == 0 || json.Unmarshal(rec.Plan, &plan) != nil {
-		return nil, true
-	}
-	return &plan, true
+	return true
 }
 
 // reconcileOutput is the parsed result of the reconcile pass.
 type reconcileOutput struct {
-	Plan               json.RawMessage             `json:"stabilization,omitempty"`
 	PriorFindings      []domain.PriorFindingStatus `json:"prior_findings_status"`
 	AdditionalComments []recheckedComment          `json:"additional_comments"`
 }
@@ -2208,7 +2240,6 @@ func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.Pre
 		"HeadSHA":       j.HeadSHA,
 		"Findings":      prev.Findings,
 		"BaseSHA":       j.BaseSHA,
-		"Focus":         repeatedPath(prev, j.HeadSHA, review.Comments),
 		"Delta":         delta,
 		"FreshComments": review.Comments,
 	}

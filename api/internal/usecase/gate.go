@@ -15,70 +15,89 @@ import (
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
-// triageGate runs the size-triage pass and returns "review" or "split".
-// The pass runs under a child context capped at GATE_TIMEOUT: a triage
-// timeout or agent failure falls back to the deterministic verdict (split —
-// the nomination that created this job), so a nominated-oversize PR is never
-// silently reviewed. Only cancellation of the PARENT job context — a newer
-// push or explicit request superseding this job — returns an error.
-func (r *ReviewUsecase) triageGate(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, size prSize) (string, error) {
-	// Skip even the triage model when local data settles the decision.
+// triageGate runs the cohesion-triage pass and returns the verdict. The pass
+// is pinned read-only — no sync, no history — and capped at GATE_TIMEOUT.
+// Fallback on any triage failure is budget-aware: a PR within budget falls
+// back to review (a small PR is never refused because triage flaked) while an
+// over-budget PR falls back to split. Only cancellation of the PARENT job
+// context — a newer push or explicit request superseding this job — returns
+// an error.
+func (r *ReviewUsecase) triageGate(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, size prSize) (gateVerdict, error) {
 	budget := jobBudget(r.cfg, *j)
-	if size.Truncated || (budget > 0 && size.EstMinutes > 3*budget) {
-		return "split", nil
+	fallback := func() gateVerdict {
+		if size.tooBig(budget) {
+			return gateVerdict{Verdict: "split"}
+		}
+		return gateVerdict{Verdict: "review"}
 	}
-	if !size.tooBig(budget) {
-		return "review", nil
+
+	// Zero-cost decisions the model never needs to make: a trivially small PR
+	// cannot meaningfully mix topics, a truly truncated manifest cannot be
+	// reviewed honestly, and extreme effort with no mechanical excuse is far
+	// past a single pass.
+	if trivialPR(size) {
+		return gateVerdict{Verdict: "review", Reason: "trivial small single-scope change"}, nil
+	}
+	if size.Truncated || extremeChurn(size, budget) {
+		return gateVerdict{Verdict: "split"}, nil
 	}
 
 	prompt, err := r.renderGatePrompt(j, prInfo, size)
 	if err != nil {
-		slog.Warn("gate: render prompt failed, falling back to split", "job", j.JobKey, "error", err)
-		r.gateFallback()
-		return "split", nil
+		slog.Warn("gate: render prompt failed, using fallback", "job", j.JobKey, "error", err)
+		r.gateFallback(size.tooBig(budget))
+		return fallback(), nil
 	}
 
 	tctx, tcancel := context.WithTimeout(ctx, r.cfg.GateTimeout)
-	out, _, _, err := r.runCrush(tctx, j, worktree, prompt, validateGateOutput)
+	out, _, _, err := r.runReviewCrush(tctx, j, worktree, prompt, validateGateOutput, prInfo, nil)
 	tcancel()
 	if err != nil {
 		if ctx.Err() != nil {
 			// Parent job context cancelled/deadlined — real cancellation,
 			// not a triage failure. Don't fall back into work the job
 			// context can no longer support.
-			return "", queue.ErrJobCancelled
+			return gateVerdict{}, queue.ErrJobCancelled
 		}
-		// Triage-only failure or timeout: the deterministic verdict stands.
-		slog.Warn("gate: triage failed, falling back to split", "job", j.JobKey, "error", err)
-		r.gateFallback()
-		return "split", nil
+		slog.Warn("gate: triage failed, using fallback", "job", j.JobKey, "error", err)
+		r.gateFallback(size.tooBig(budget))
+		return fallback(), nil
 	}
 
 	verdict, verr := parseGateVerdict(out)
 	if verr != nil {
-		slog.Warn("gate: unparseable verdict, falling back to split", "job", j.JobKey, "error", verr)
-		r.gateFallback()
-		return "split", nil
+		slog.Warn("gate: unparseable verdict, using fallback", "job", j.JobKey, "error", verr)
+		r.gateFallback(size.tooBig(budget))
+		return fallback(), nil
 	}
 	if r.metrics != nil {
 		r.metrics.IncGateVerdict(verdict.Verdict)
 	}
-	slog.Info("gate verdict", "job", j.JobKey, "verdict", verdict.Verdict, "reason", verdict.Reason)
-	return verdict.Verdict, nil
+	slog.Info("gate verdict", "job", j.JobKey, "verdict", verdict.Verdict, "reason", verdict.Reason, "topics", verdict.Topics)
+	return verdict, nil
 }
 
-// gateFallback counts a deterministic-fallback split distinctly from an
-// agent-chosen one — it measures how often the triage pass actually failed.
-func (r *ReviewUsecase) gateFallback() {
-	if r.metrics != nil {
+// gateFallback counts fallback outcomes distinctly from agent-chosen ones —
+// it measures how often the triage pass actually failed, and in which
+// direction the budget-aware default fired.
+func (r *ReviewUsecase) gateFallback(overBudget bool) {
+	if r.metrics == nil {
+		return
+	}
+	if overBudget {
 		r.metrics.IncGateVerdict("fallback_split")
+	} else {
+		r.metrics.IncGateVerdict("fallback_review")
 	}
 }
 
-// gateVerdict is the gate agent's structured output.
+// gateVerdict is the gate agent's structured output. Topics is optional —
+// its absence stays backward-compatible with earlier verdicts — but when
+// present it must decode as a string slice or the verdict is malformed.
 type gateVerdict struct {
-	Verdict string `json:"verdict"` // "review" | "split"
-	Reason  string `json:"reason"`
+	Verdict string   `json:"verdict"` // "review" | "split"
+	Reason  string   `json:"reason"`
+	Topics  []string `json:"topics,omitempty"`
 }
 
 func parseGateVerdict(out string) (gateVerdict, error) {
@@ -110,6 +129,13 @@ func (r *ReviewUsecase) renderGatePrompt(j *domain.Review, prInfo *github.PRInfo
 		return "", err
 	}
 
+	// The compact diff lets small and medium PRs be judged in a single turn
+	// with zero tool calls; larger PRs get the manifest plus spot checks.
+	patchCap := min(r.cfg.MaxPatchBytes, 48<<10)
+	if patchCap <= 0 {
+		patchCap = 48 << 10
+	}
+	patch, _, _ := reviewPatchDetailed(prInfo, patchCap)
 	data := map[string]any{
 		"Owner":         j.Owner,
 		"Repo":          j.Repo,
@@ -125,7 +151,7 @@ func (r *ReviewUsecase) renderGatePrompt(j *domain.Review, prInfo *github.PRInfo
 		"BudgetMinutes": jobBudget(r.cfg, *j),
 		"Files":         prInfo.Files,
 		"Truncated":     prInfo.FilesTruncated,
-		"SyncCmd":       "mcp__elyoraa__sync",
+		"PatchText":     patch,
 	}
 
 	var buf bytes.Buffer
