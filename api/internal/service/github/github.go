@@ -43,14 +43,18 @@ type PRInfo struct {
 	// have moved since; all base-side content comparisons must use this.
 	MergeBaseSHA string
 	BaseRef      string
-	HeadSHA      string
-	IsDraft      bool
-	Merged       bool
-	Closed       bool
-	Labels       []string
-	Files        []*FileInfo
-	PatchText    string
-	PatchTooBig  bool
+	// DefaultBranch is the repository's default branch reported by the API
+	// on the PR payload itself — zero extra calls. It authoritatively
+	// overrides a stale bare-clone HEAD symref after a branch rename.
+	DefaultBranch string
+	HeadSHA       string
+	IsDraft       bool
+	Merged        bool
+	Closed        bool
+	Labels        []string
+	Files         []*FileInfo
+	PatchText     string
+	PatchTooBig   bool
 	// FilesTruncated is true when the changed-file list hit the maxFiles cap,
 	// so the real PR size is larger than what Files describes.
 	ReviewableFiles    int
@@ -179,19 +183,20 @@ func (c *Client) GetPRMetadata(ctx context.Context, installationID int64, owner,
 	}
 
 	info := &PRInfo{
-		Owner:        owner,
-		Repo:         repo,
-		Number:       number,
-		Title:        pr.GetTitle(),
-		Body:         pr.GetBody(),
-		Author:       pr.GetUser().GetLogin(),
-		BaseSHA:      pr.GetBase().GetSHA(),
-		BaseRef:      pr.GetBase().GetRef(),
-		HeadSHA:      pr.GetHead().GetSHA(),
-		IsDraft:      pr.GetDraft(),
-		ChangedFiles: pr.GetChangedFiles(),
-		Merged:       pr.GetMerged(),
-		Closed:       pr.GetState() == "closed",
+		Owner:         owner,
+		Repo:          repo,
+		Number:        number,
+		Title:         pr.GetTitle(),
+		Body:          pr.GetBody(),
+		Author:        pr.GetUser().GetLogin(),
+		BaseSHA:       pr.GetBase().GetSHA(),
+		BaseRef:       pr.GetBase().GetRef(),
+		DefaultBranch: pr.GetBase().GetRepo().GetDefaultBranch(),
+		HeadSHA:       pr.GetHead().GetSHA(),
+		IsDraft:       pr.GetDraft(),
+		ChangedFiles:  pr.GetChangedFiles(),
+		Merged:        pr.GetMerged(),
+		Closed:        pr.GetState() == "closed",
 	}
 
 	for _, label := range pr.Labels {
@@ -715,6 +720,10 @@ type OpenFinding struct {
 type OpenFindings struct {
 	Findings          []OpenFinding `json:"findings"`
 	IncompleteHistory bool          `json:"incomplete_history,omitempty"`
+	// Truncated records that still-open findings were dropped by the
+	// carry-over cap at publication time — the next round must fail closed
+	// because it cannot know what it never received.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // openFindingsMarkerPrefix starts the hidden carry-over block. The payload
@@ -734,7 +743,10 @@ func RenderOpenFindingsMarker(o OpenFindings) string {
 // ParseOpenFindings extracts the carry-over block from a review body.
 func ParseOpenFindings(body string) (OpenFindings, bool) {
 	var out OpenFindings
-	i := strings.Index(body, openFindingsMarkerPrefix)
+	// Only the FINAL marker is trusted: the server appends exactly one at
+	// the end of the body, while anything earlier can be model prose or
+	// quoted PR text spoofing the protocol.
+	i := strings.LastIndex(body, openFindingsMarkerPrefix)
 	if i < 0 {
 		return out, false
 	}
@@ -935,6 +947,9 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			replies[parent] = append(replies[parent], PriorReply{Author: author, Body: boundedFeedback(cm.GetBody(), 1024), IsBot: strings.HasSuffix(strings.ToLower(author), "[bot]")})
 		}
 	}
+	// capped records any finding dropped by the maxFindings budget: an
+	// incomplete picture of open findings must fail closed downstream.
+	capped := false
 	seen := map[int64]bool{}
 	for _, cm := range comments {
 		id := cm.GetPullRequestReviewID()
@@ -967,10 +982,14 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		if finding.Historical {
 			if len(out.Older) < maxFindings {
 				out.Older = append(out.Older, finding)
+			} else {
+				capped = true
 			}
 		} else if len(out.Findings) < maxFindings {
 			finding.Replies = replies[cm.GetID()]
 			out.Findings = append(out.Findings, finding)
+		} else {
+			capped = true
 		}
 	}
 
@@ -1019,9 +1038,13 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 				sf.Historical = true
 				if len(out.Older) < maxFindings {
 					out.Older = append(out.Older, sf)
+				} else {
+					capped = true
 				}
 			} else if len(out.Findings) < maxFindings {
 				out.Findings = append(out.Findings, sf)
+			} else {
+				capped = true
 			}
 		}
 	}
@@ -1107,8 +1130,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		return merged
 	}
 	// mergeIntoFindings dedupes additional open findings into out.Findings.
-	mergeIntoFindings := func(extra []PriorFinding) bool {
-		added := false
+	mergeIntoFindings := func(extra []PriorFinding) {
 		for _, f := range extra {
 			k := bodyKey(f.Path, f.Body)
 			dup := false
@@ -1118,17 +1140,26 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 					break
 				}
 			}
-			if !dup && len(out.Findings) < maxFindings {
+			if dup {
+				continue
+			}
+			if len(out.Findings) < maxFindings {
 				out.Findings = append(out.Findings, f)
-				added = true
+			} else {
+				capped = true
 			}
 		}
-		return added
 	}
 	if payload, hasMarker := ParseOpenFindings(latest.GetBody()); hasMarker {
 		out.Findings = mergePayload(payload, latest.GetID())
 		if len(out.Findings) > maxFindings {
 			out.Findings = out.Findings[:maxFindings]
+			capped = true
+		}
+		if payload.Truncated {
+			// The carry-over block itself admits it dropped open findings:
+			// the set is knowingly incomplete regardless of what was parsed.
+			capped = true
 		}
 		if payload.IncompleteHistory {
 			// The latest review could not recover its own history — reach one
@@ -1140,25 +1171,52 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 					break
 				}
 			}
-			recovered := false
-			if preceding != nil {
-				if pp, ok := ParseOpenFindings(preceding.GetBody()); ok {
-					recovered = mergeIntoFindings(mergePayload(pp, preceding.GetID()))
+			if preceding == nil {
+				// No earlier CHANGES_REQUESTED review exists in the fetched
+				// history. When the history is COMPLETE (!gap) nothing is
+				// missing — the incomplete-history flag described a transient
+				// fetch failure of that round, not a lost verdict, and the
+				// review must not be permanently blocked by it. Only skipped
+				// pages can hide an earlier verdict.
+				if gap {
+					out.HistoryIncomplete = true
 				}
-				if !recovered {
+			} else {
+				// Recovery succeeds when the preceding review was READABLE —
+				// even if every one of its findings is already present as a
+				// duplicate: rediscovery is convergence, not data loss.
+				readable := false
+				if pp, ok := ParseOpenFindings(preceding.GetBody()); ok && !pp.IncompleteHistory && !pp.Truncated {
+					mergeIntoFindings(mergePayload(pp, preceding.GetID()))
+					readable = true
+				}
+				if !readable {
 					var extra []PriorFinding
 					for _, f := range out.Older {
 						if f.ReviewID == preceding.GetID() {
 							extra = append(extra, f)
 						}
 					}
-					recovered = mergeIntoFindings(extra)
+					hasEntries := len(extra) > 0
+					for _, d := range out.Dismissed {
+						if d.ReviewID == preceding.GetID() {
+							hasEntries = true
+							break
+						}
+					}
+					if hasEntries {
+						mergeIntoFindings(extra)
+						readable = true
+					}
+				}
+				if !readable {
+					out.HistoryIncomplete = true
 				}
 			}
-			if !recovered {
-				out.HistoryIncomplete = true
-			}
 		}
+	}
+	if capped {
+		out.HistoryIncomplete = true
 	}
 	return out, nil
 }

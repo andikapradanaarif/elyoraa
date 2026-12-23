@@ -106,6 +106,15 @@ func (u *WebhookUsecase) Handle(ctx context.Context, body []byte, signature stri
 		return domain.Review{}, fmt.Errorf("signature: %w", err)
 	}
 
+	// The signature is verified — the webhook is authentic work and the
+	// HTTP request lifecycle must no longer decide whether it survives.
+	// GitHub closes its socket after its own timeout, and a request-scoped
+	// context would silently lose a mention mid-GetPR. WithoutCancel keeps
+	// the request values (delivery ID, event type) while dropping only the
+	// cancellation; the timeout keeps a wedged downstream call bounded.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(2*u.cfg.CommentTimeout, 60*time.Second))
+	defer cancel()
+
 	eventType, _ := ctx.Value(eventTypeKey).(string)
 
 	switch eventType {

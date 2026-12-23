@@ -118,6 +118,39 @@ type crushRepo struct {
 	diffMu       sync.Mutex
 	diffPath     string
 	diffBody     string
+
+	// inspect records which repo paths the model actually looked at —
+	// shared across retry attempts so one attempt's reading counts for the
+	// whole phase. Approval gating uses it to distinguish "diff omitted
+	// from the prompt but inspected via tools" from "never seen at all".
+	inspect *inspectionSet
+}
+
+type inspectionSet struct {
+	mu    sync.Mutex
+	paths map[string]bool
+}
+
+func newInspectionSet() *inspectionSet {
+	return &inspectionSet{paths: map[string]bool{}}
+}
+
+func (s *inspectionSet) add(path string) {
+	if s == nil || path == "" {
+		return
+	}
+	s.mu.Lock()
+	s.paths[path] = true
+	s.mu.Unlock()
+}
+
+func (s *inspectionSet) has(path string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paths[path]
 }
 
 func startCrushRepo(ctx context.Context, worktree string, sync func(context.Context) error) (*crushRepo, error) {
@@ -146,7 +179,7 @@ func newCrushRepo(ctx context.Context, worktree string, sync func(context.Contex
 		_ = listener.Close()
 		return nil, err
 	}
-	r := &crushRepo{url: "http://" + listener.Addr().String() + "/mcp", token: hex.EncodeToString(token[:]), root: worktree, rootFS: root, sync: sync, base: base, head: head, changedPaths: changedPaths}
+	r := &crushRepo{url: "http://" + listener.Addr().String() + "/mcp", token: hex.EncodeToString(token[:]), root: worktree, rootFS: root, sync: sync, base: base, head: head, changedPaths: changedPaths, inspect: newInspectionSet()}
 	r.server = &http.Server{Handler: r, ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() { _ = r.server.Serve(listener) }()
 	return r, nil
@@ -343,6 +376,7 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
+	r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
 
 	if startLine > 0 {
 		scanner := bufio.NewReader(f)
@@ -822,6 +856,7 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 			if err != nil {
 				return "", err
 			}
+			r.inspect.add(path)
 			// Bound the whole-revision read before paging: multi-megabyte
 			// blobs (minified bundles, generated files) would otherwise
 			// land in memory whole, and the model only ever reads pages.
@@ -867,6 +902,9 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 		r.diffPath, r.diffBody = path, patch
 		r.diffMu.Unlock()
 	}
+	// Only a valid served diff counts as inspection — an error above never
+	// reaches here.
+	r.inspect.add(path)
 	return diffPage(patch, offset)
 }
 

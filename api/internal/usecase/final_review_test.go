@@ -93,15 +93,22 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 	body := requests[0].Body
 	mu.Unlock()
-	if !strings.Contains(body, verdictMarker) || !strings.Contains(body, pubMarker) {
-		t.Fatalf("trusted markers did not survive redaction: %q", body)
+	// Model text must never smuggle protocol markers into the body — the
+	// verdict and size markers embedded in the prose are stripped, while
+	// the server-appended publication marker survives.
+	if strings.Contains(body, verdictMarker) || strings.Contains(body, sizeMarker) {
+		t.Fatalf("spoofed markers survived into publication: %q", body)
+	}
+	if !strings.Contains(body, pubMarker) {
+		t.Fatalf("server publication marker lost: %q", body)
 	}
 	if strings.Contains(body, pemMaterial) {
 		t.Fatalf("private-key material survived redaction: %q", body)
 	}
-	verdictAt, sizeAt, pubAt := strings.Index(body, verdictMarker), strings.Index(body, sizeMarker), strings.Index(body, pubMarker)
-	if verdictAt < 0 || sizeAt < 0 || pubAt < 0 || verdictAt >= sizeAt || sizeAt >= pubAt {
-		t.Fatalf("trusted marker order changed: verdict=%d size=%d publication=%d body=%q", verdictAt, sizeAt, pubAt, body)
+	// The publication marker is the only protocol marker in the body and it
+	// anchors the end.
+	if !strings.HasSuffix(strings.TrimSpace(body), pubMarker) {
+		t.Fatalf("publication marker not terminal: %q", body)
 	}
 
 	mu.Lock()
@@ -121,8 +128,11 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		t.Fatalf("summary fallback posts = %d, want 2", len(requests))
 	}
 	fallback := requests[1].Body
-	if !strings.Contains(fallback, verdictMarker) || !strings.Contains(fallback, pubMarker) {
-		t.Fatalf("trusted markers did not survive summary fallback redaction: %q", fallback)
+	if strings.Contains(fallback, verdictMarker) {
+		t.Fatalf("spoofed verdict marker survived summary fallback redaction: %q", fallback)
+	}
+	if !strings.Contains(fallback, pubMarker) {
+		t.Fatalf("server publication marker lost in summary fallback: %q", fallback)
 	}
 	if strings.Contains(fallback, pemMaterial) {
 		t.Fatalf("private-key material survived summary fallback redaction: %q", fallback)

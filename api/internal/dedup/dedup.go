@@ -185,7 +185,10 @@ func (d *Dedup) CancelPR(_ context.Context, owner, repo string, prNumber int, he
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st, ok := d.running[key]
-	if !ok || (st.job != nil && st.job.IsRespond()) {
+	if !ok || (st.job != nil && (st.job.IsRespond() || st.job.Origin == domain.OriginAccepted || (st.job.IsSplit() && st.job.SplitCreate))) {
+		// Mentions are never cancelled by pushes — and neither is accepted
+		// work: a human approved this split's issue creation, and losing it
+		// to a race with an unrelated push silently drops accepted work.
 		return nil
 	}
 	for _, c := range st.cancels {

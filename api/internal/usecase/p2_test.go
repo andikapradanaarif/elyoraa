@@ -2,6 +2,9 @@ package usecase
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -351,6 +354,64 @@ func TestEnqueueAdmitsAfterSlowVisibilityWrites(t *testing.T) {
 	for _, s := range store.statuses {
 		if s == "dropped" {
 			t.Fatal("job dropped after slow visibility writes")
+		}
+	}
+}
+
+// A webhook socket dropped mid-flight must never lose a verified mention:
+// the intake detaches from request cancellation right after the signature
+// check, so even a pre-cancelled caller context admits the job.
+func TestHandleCancelledHTTPContextStillAdmitsMention(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprint(w, `{"state":"open","user":{"login":"human"},"changed_files":1,"base":{"sha":"base","ref":"main"},"head":{"sha":"headsha"}}`)
+		case "/repos/o/r/pulls/7/files":
+			_, _ = fmt.Fprint(w, `[{"filename":"a.go","additions":2,"patch":"@@ -1 +1,2 @@\n+x"}]`)
+		case "/repos/o/r/issues/7/reactions", "/repos/o/r/issues/comments/99/reactions":
+			_, _ = fmt.Fprint(w, `{"id":1}`)
+		default:
+			_, _ = fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := p2Config()
+	cfg.GitHubWebhookSecret = "whsec"
+	cfg.CommentTimeout = 2e9
+	store := &recordingStore{}
+	d := dedup.New()
+	q := queue.New(1, nil, nil, 8)
+	u := NewWebhookUsecase(cfg, fixtureClient(t, srv.URL), d, q, store, nil, nil)
+
+	payload := []byte(`{
+		"action": "created",
+		"issue": {"number": 7, "pull_request": {}},
+		"comment": {"id": 99, "body": "@elyoraa /review", "user": {"login": "human"}, "author_association": "COLLABORATOR"},
+		"repository": {"full_name": "o/r"},
+		"installation": {"id": 1}
+	}`)
+	m := hmac.New(sha256.New, []byte(cfg.GitHubWebhookSecret))
+	m.Write(payload)
+	sig := hex.EncodeToString(m.Sum(nil))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // GitHub already hung up.
+	ctx = context.WithValue(ctx, deliveryIDKey, "d-cancelled")
+	ctx = context.WithValue(ctx, eventTypeKey, "issue_comment")
+	job, err := u.Handle(ctx, payload, "sha256="+sig)
+	if err != nil {
+		t.Fatalf("mention lost with cancelled webhook context: %v", err)
+	}
+	if job.JobKey == "" {
+		t.Fatal("mention produced no job")
+	}
+	for _, s := range store.statuses {
+		if s == "dropped" {
+			t.Fatal("job dropped despite valid mention")
 		}
 	}
 }

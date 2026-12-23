@@ -613,3 +613,50 @@ func TestBindCancelErrorIsNotSupersession(t *testing.T) {
 		t.Fatalf("superseded bind: bound=%v err=%v", bound, err)
 	}
 }
+
+// Accepted work must survive a synchronize cancellation: a human approved
+// the split's issue creation and a push race must not silently drop it.
+func TestCancelPRKeepsAcceptedSplit(t *testing.T) {
+	d := New()
+	head := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	split := domain.Review{
+		Type: "split", Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: head,
+		JobKey: JobKey("o", "r", 7, head), DeliveryID: "d-split",
+		SplitCreate: true, Origin: domain.OriginAccepted,
+		PendingCommentID: 4242,
+	}
+	if _, _, ok := d.TryStart(context.Background(), split); !ok {
+		t.Fatal("accepted split rejected")
+	}
+	cancelled := false
+	if bound, err := d.BindCancel(split, func() { cancelled = true }); err != nil || !bound {
+		t.Fatal("accepted split did not bind")
+	}
+	if ids := d.CancelPR(context.Background(), "o", "r", 7, head); len(ids) != 0 {
+		t.Fatalf("accepted split cancellation returned comments: %v", ids)
+	}
+	if cancelled {
+		t.Fatal("accepted split was cancelled by synchronize")
+	}
+	// The claim is still live: a redelivery cannot take it over.
+	if _, _, ok := d.TryStart(context.Background(), split); ok {
+		t.Fatal("cancelled claim allowed a duplicate takeover")
+	}
+
+	// A plain review job on the same key shape still cancels normally.
+	plain := domain.Review{
+		Type: "review", Owner: "o", Repo: "r", PRNumber: 9, HeadSHA: head,
+		JobKey: JobKey("o", "r", 9, head), DeliveryID: "d-review",
+	}
+	if _, _, ok := d.TryStart(context.Background(), plain); !ok {
+		t.Fatal("plain review rejected")
+	}
+	plainCancelled := false
+	if bound, err := d.BindCancel(plain, func() { plainCancelled = true }); err != nil || !bound {
+		t.Fatal("plain review did not bind")
+	}
+	d.CancelPR(context.Background(), "o", "r", 9, head)
+	if !plainCancelled {
+		t.Fatal("plain review was not cancelled — cancellation regressed")
+	}
+}

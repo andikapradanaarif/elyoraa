@@ -363,3 +363,48 @@ func TestPostgresDedup_BindReplacementCancelsStaleLocal(t *testing.T) {
 		t.Fatal("stale local run not cancelled by replacement bind")
 	}
 }
+
+// Postgres: the accepted-split guard must hold in the shared SQL claim
+// table, not just the local running map — a synchronize on one replica
+// cannot kill accepted work owned by another.
+func TestPostgresDedup_CancelPRKeepsAcceptedSplit(t *testing.T) {
+	pool := testPool(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := newPostgres(ctx, pool, "inst-acc", 50*time.Millisecond, 0)
+
+	head := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	split := pgDedupJob(JobKey("o", "r", 7, head), "d-split", domain.OriginAccepted)
+	split.Type, split.SplitCreate, split.HeadSHA = "split", true, head
+	split.PRNumber = 7
+	split.PendingCommentID = 4242
+	if _, _, ok := d.TryStart(ctx, split); !ok {
+		t.Fatal("accepted split rejected")
+	}
+	if ids := d.CancelPR(ctx, "o", "r", 7, head); len(ids) != 0 {
+		t.Fatalf("accepted split cancellation returned comments: %v", ids)
+	}
+	var superseded bool
+	if err := pool.QueryRow(ctx,
+		`SELECT superseded FROM job_claims WHERE job_key = $1`, split.JobKey).Scan(&superseded); err != nil {
+		t.Fatal(err)
+	}
+	if superseded {
+		t.Fatal("accepted split superseded by synchronize cancellation")
+	}
+
+	// A plain review claim on another PR still cancels normally.
+	plain := pgDedupJob(JobKey("o", "r", 9, head), "d-review", domain.OriginAuto)
+	plain.Type, plain.HeadSHA, plain.PRNumber = "review", head, 9
+	if _, _, ok := d.TryStart(ctx, plain); !ok {
+		t.Fatal("plain review rejected")
+	}
+	d.CancelPR(ctx, "o", "r", 9, head)
+	if err := pool.QueryRow(ctx,
+		`SELECT superseded FROM job_claims WHERE job_key = $1`, plain.JobKey).Scan(&superseded); err != nil {
+		t.Fatal(err)
+	}
+	if !superseded {
+		t.Fatal("plain review not superseded — cancellation regressed")
+	}
+}

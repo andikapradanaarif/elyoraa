@@ -16,6 +16,7 @@ import (
 	"strings"
 	"text/template"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/dedup"
@@ -240,7 +241,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Narrow the fetch to what the job reads: the PR head and its base
 	// branch. Issue jobs never reach here — they return into processIssue
 	// before the token exchange.
-	fetchErr := r.cache.FetchPR(ctx, j.Owner, j.Repo, token, prInfo.BaseRef, j.PRNumber)
+	fetchErr := r.cache.FetchPR(ctx, j.Owner, j.Repo, token, prInfo.BaseRef, prInfo.DefaultBranch, j.PRNumber)
 	if fetchErr != nil {
 		err = fetchErr
 		if errors.Is(err, cache.ErrRepoNotCloned) {
@@ -316,6 +317,37 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			withheldDiffs = append(withheldDiffs, f.Path)
 		}
 	}
+	// A worker retry of this same delivery regenerates the same publication
+	// marker — and a previous attempt may already have published the review
+	// before crashing. The replay check runs BEFORE the split/gate branches:
+	// a redelivered gate or split on an already-reviewed PR must never spend
+	// model tokens on triage nor post a fresh "Full review paused" comment.
+	// Replaying the outcome is free and correct while re-running the model
+	// is neither. The check inside publishReviewWithRecovery stays as
+	// defense-in-depth for the crash-mid-publish window.
+	pubMarker := buildPublicationMarker(j.Owner+"/"+j.Repo, j.PRNumber, j.HeadSHA, j.DeliveryID)
+	if found, markerErr := r.findMarkedPublicationOnce(ctx, &j, pubMarker); markerErr == nil && found.ID != 0 {
+		slog.Info("review already published for this delivery, replaying outcome",
+			"job", j.JobKey, "review_id", found.ID, "type", j.Type)
+		replayed := queue.ReviewAttempt{Model: r.jobModel(&j),
+			ChangedLines: size.Additions + size.Deletions, Truncated: size.Truncated,
+			Repo: j.Owner + "/" + j.Repo, Number: j.PRNumber, Head: j.HeadSHA, Base: j.BaseSHA,
+			Delivery: j.DeliveryID, Started: start, Outcome: found.Outcome, Effort: size.Effort,
+			Rate: j.SizeRate, BudgetMinutes: jobBudget(r.cfg, j), Files: max(len(prInfo.Files), prInfo.ChangedFiles),
+			BinaryFiles: size.BinaryFiles, PredictedMinutes: size.EstMinutes,
+			PublicationReplayed: true, ReviewID: found.ID,
+		}
+		r.recordAttempt(replayed, nil)
+		if j.PendingCommentID != 0 {
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+			cancel()
+		}
+		checkCtrl.finish("neutral", "An existing review for this delivery was found on GitHub.")
+		r.markStatus(ctx, j, "completed")
+		return attempts, nil
+	}
+
 	effBudget := effectiveBudgetMinutes(jobBudget(r.cfg, j), r.jobTimeout(&j))
 	slog.Info("review sizing", "job", j.JobKey, "delivery", j.DeliveryID,
 		"type", j.Type, "origin", j.Origin, "changed_files", prInfo.ChangedFiles,
@@ -394,28 +426,6 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	checkCtrl.start(formatRunningCheckSummary(j.HeadSHA, max(0, len(prInfo.Files)-size.GeneratedFiles), jobBudget(r.cfg, j)))
 	defer func() { r.recordAttempt(observation, err) }()
 
-	// A worker retry of this same delivery regenerates the same publication
-	// marker — and a previous attempt may already have published the review
-	// before crashing. Replaying that outcome is free and correct while
-	// re-running the model is neither, so the duplicate check runs before
-	// any model tokens are spent. The check inside publishReviewWithRecovery
-	// stays as defense-in-depth for the crash-mid-publish window.
-	pubMarker := buildPublicationMarker(observation.Repo, observation.Number, j.HeadSHA, j.DeliveryID)
-	if found, markerErr := r.findMarkedPublicationOnce(ctx, &j, pubMarker); markerErr == nil && found.ID != 0 {
-		slog.Info("review already published for this delivery, replaying outcome",
-			"job", j.JobKey, "review_id", found.ID)
-		observation.PublicationReplayed = true
-		observation.ReviewID = found.ID
-		observation.Outcome = found.Outcome
-		if j.PendingCommentID != 0 {
-			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
-			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
-			cancel()
-		}
-		checkCtrl.finish("neutral", "An existing review for this delivery was found on GitHub.")
-		r.markStatus(ctx, j, "completed")
-		return attempts, nil
-	}
 	// Overrides can bypass estimates, but fullCoverage always rejects a
 	// truncated manifest. Offer a split before spending any review tokens.
 	if body := r.incompleteManifestBodyWith(prInfo, size.BinaryFiles); body != "" {
@@ -453,7 +463,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	freshStart := time.Now()
 	observation.PrepMS = freshStart.Sub(start).Milliseconds()
 	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree)
-	out, attempts, _, err := r.runReviewCrush(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation)
+	inspected := newInspectionSet()
+	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	discoveryMS := observation.ModelMS
 	observation.DiscoveryModelMS = &discoveryMS
@@ -517,6 +528,44 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	observation.OriginalFindings = len(review.Comments)
 	review.Comments = dedupeExactFindings(review.Comments)
+
+	// Binary files and omitted-but-uninspected diffs are unseen code and
+	// must block approval exactly like policy-withheld diffs. Binary content
+	// can never be reviewed as text — it joins the disclosure
+	// unconditionally. An omitted text diff the model actually inspected
+	// through the repository tools WAS reviewed; one it never touched was
+	// not, no matter what the verdict claims.
+	_, omittedDiffs, binaryDiffs := reviewPatchDetailed(prInfo, r.cfg.MaxPatchBytes)
+	byPath := map[string]*github.FileInfo{}
+	for _, f := range prInfo.Files {
+		byPath[f.Path] = f
+	}
+	withheldSet := map[string]bool{}
+	for _, w := range withheldDiffs {
+		withheldSet[w] = true
+	}
+	for _, path := range binaryDiffs {
+		if f := byPath[path]; f != nil && f.PreviousPath != "" && f.Additions == 0 && f.Deletions == 0 {
+			continue // pure rename — no content change to review
+		}
+		if !withheldSet[path] {
+			withheldSet[path] = true
+			withheldDiffs = append(withheldDiffs, path)
+		}
+	}
+	var uninspectedDiffs []string
+	for _, path := range omittedDiffs {
+		if inspected.has(path) {
+			continue
+		}
+		if f := byPath[path]; f != nil && f.PreviousPath != "" && inspected.has(f.PreviousPath) {
+			continue
+		}
+		if !withheldSet[path] {
+			withheldSet[path] = true
+			uninspectedDiffs = append(uninspectedDiffs, path)
+		}
+	}
 
 	failValidation := func(reason, category string) (int, error) {
 		observation.Outcome = "invalid_output"
@@ -701,8 +750,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	safety := approvalSafety{
 		priorFixed: allPriorFixed(review, priorCount, recheckState),
-		withheld:   withheldDiffs,
-		allSkipped: len(prInfo.Files) > 0 && len(withheldDiffs) == len(prInfo.Files),
+		withheld:   append(append([]string(nil), withheldDiffs...), uninspectedDiffs...),
+		allSkipped: len(prInfo.Files) > 0 && len(withheldDiffs)+len(uninspectedDiffs) >= len(prInfo.Files),
 		unresolved: unresolvedCount,
 	}
 	if !safety.mayApprove(validated.state) && validated.state == "APPROVE" {
@@ -761,17 +810,30 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		for i, w := range shown {
 			quoted[i] = "`" + w + "`"
 		}
-		fmt.Fprintf(&notes, "\n_Skipped diffs (generated/ignored policy): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
-		if safety.allSkipped {
-			notes.WriteString("\n_All changed files were skipped by policy — no code was reviewed. Manual review is required._")
+		fmt.Fprintf(&notes, "\n_Skipped diffs (generated/ignored policy or binary content): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
+	}
+	if len(uninspectedDiffs) > 0 {
+		shown := uninspectedDiffs
+		more := ""
+		if len(shown) > 20 {
+			more = fmt.Sprintf(" (+%d more)", len(shown)-20)
+			shown = shown[:20]
 		}
+		quoted := make([]string, len(shown))
+		for i, w := range shown {
+			quoted[i] = "`" + w + "`"
+		}
+		fmt.Fprintf(&notes, "\n_Uninspected diffs (omitted from the prompt and never examined): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
+	}
+	if len(withheldDiffs)+len(uninspectedDiffs) > 0 && safety.allSkipped {
+		notes.WriteString("\n_All changed files were skipped or left uninspected — no code was reviewed. Manual review is required._")
 	}
 
 	var tail strings.Builder
 	if len(review.FollowUps) > 0 {
 		tail.WriteString("\n\n### Suggested follow-up issues (out of scope for this PR)\n")
 		for _, f := range review.FollowUps {
-			fmt.Fprintf(&tail, "- **%s** — %s\n", f.Title, f.Description)
+			fmt.Fprintf(&tail, "- **%s** — %s\n", stripProtocolMarkers(f.Title), stripProtocolMarkers(f.Description))
 		}
 	}
 
@@ -878,10 +940,21 @@ func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview
 	add := func(path string, line int, body string, commentID int64) bool {
 		body = github.RedactIssueField(body)
 		if len(body) > maxBody {
-			body = body[:maxBody]
+			cut := maxBody
+			for cut > 0 && !utf8.RuneStart(body[cut]) {
+				cut--
+			}
+			body = body[:cut]
 		}
 		k := key(path, body)
-		if seen[k] || len(payload.Findings) >= priorFindingsCap {
+		if seen[k] {
+			return false
+		}
+		if len(payload.Findings) >= priorFindingsCap {
+			// A non-duplicate open finding dropped by the cap is missing
+			// verification work for the next round — say so explicitly
+			// instead of letting the payload look complete.
+			payload.Truncated = true
 			return false
 		}
 		seen[k] = true
@@ -901,6 +974,21 @@ func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview
 		}
 	}
 	return github.RenderOpenFindingsMarker(payload)
+}
+
+// protocolMarkerPattern matches every hidden elyoraa-* HTML comment the
+// server itself uses for machine-readable state (open-findings carry-over,
+// verdict marker, size metadata, publication reconciliation). Go's
+// json.Marshal escapes angle brackets, so a genuine marker never contains
+// a raw ">" inside its payload.
+var protocolMarkerPattern = regexp.MustCompile(`(?s)<!--\s*elyoraa-[^>]*-->`)
+
+// stripProtocolMarkers removes protocol markers from untrusted model text:
+// a summary or finding body quoting <!-- elyoraa-verdict --> or a fake
+// open-findings block must never smuggle machine-readable state into the
+// published review.
+func stripProtocolMarkers(s string) string {
+	return protocolMarkerPattern.ReplaceAllString(s, "")
 }
 
 // publishReviewWithRecovery posts the formal review and recovers safely from
@@ -925,7 +1013,12 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	// and only free-form prose is trimmed. The publication marker appears
 	// exactly once at the end even if model prose happens to contain it.
 	compose := func(findings []domain.Comment) string {
-		body := fitReviewBody(prose, prefix, notes+formatSummaryFindings(findings)+tail)
+		cleaned := make([]domain.Comment, len(findings))
+		for i, f := range findings {
+			f.Body = stripProtocolMarkers(f.Body)
+			cleaned[i] = f
+		}
+		body := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(cleaned)+tail)
 		if marker != "" {
 			body = strings.ReplaceAll(body, marker, "")
 		}
@@ -1643,6 +1736,14 @@ func effectiveBaseSHA(prInfo *github.PRInfo, j *domain.Review) string {
 // against the PR's exact base/head revisions and no sync tool. Used by both
 // the blind fresh review and the post-discovery reconciliation pass.
 func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt) (string, int, time.Duration, error) {
+	return r.runReviewCrushInspected(ctx, j, worktree, prompt, validate, prInfo, observation, newInspectionSet())
+}
+
+// runReviewCrushInspected is runReviewCrush plus cross-attempt inspection
+// accounting: every repo path the model successfully read or diffed, in any
+// attempt, is aggregated into inspected so approval gating can tell
+// "omitted from the prompt but examined via tools" apart from "never seen".
+func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet) (string, int, time.Duration, error) {
 	changed := make(map[string]bool, len(prInfo.Files))
 	for _, f := range prInfo.Files {
 		changed[f.Path] = true
@@ -1651,7 +1752,12 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 		}
 	}
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
-		return startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
+		repo, err := startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
+		if err != nil {
+			return nil, err
+		}
+		repo.inspect = inspected
+		return repo, nil
 	}
 	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true)
 }

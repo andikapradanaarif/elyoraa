@@ -338,6 +338,8 @@ func (d *PostgresDedup) CancelPR(_ context.Context, owner, repo string, prNumber
 	rows, err := d.pool.Query(queryCtx, `
 		UPDATE job_claims SET superseded = true, superseded_at = now()
 		WHERE job_key = $1 AND NOT superseded
+		  AND origin <> 'accepted'
+		  AND NOT (job_type = 'split' AND COALESCE((payload->>'SplitCreate')::boolean, false))
 		RETURNING pending_comment_id`, key)
 	var ids []int64
 	if err != nil {
@@ -355,7 +357,8 @@ func (d *PostgresDedup) CancelPR(_ context.Context, owner, repo string, prNumber
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if st, ok := d.running[key]; ok && !st.job.IsRespond() {
+	if st, ok := d.running[key]; ok && !st.job.IsRespond() &&
+		st.job.Origin != domain.OriginAccepted && (!st.job.IsSplit() || !st.job.SplitCreate) {
 		for _, c := range st.cancels {
 			c()
 		}
