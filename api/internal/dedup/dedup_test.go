@@ -542,7 +542,8 @@ func TestCancelPRCancelsStaleHeadOnly(t *testing.T) {
 	if _, err := d.BindCancel(current, func() {}); err != nil {
 		t.Fatal(err)
 	}
-	d.CancelPR(t.Context(), owner, repo, pr, "newsha")
+	// Cancellation is keyed by the exact superseded (before) head.
+	d.CancelPR(t.Context(), owner, repo, pr, "oldsha")
 	// The stale job is tombstoned: a queued instance of it can never bind.
 	if bound, err := d.BindCancel(stale, func() {}); err != nil || bound {
 		t.Fatalf("stale job still bindable after synchronize: bound=%v err=%v", bound, err)
@@ -551,14 +552,45 @@ func TestCancelPRCancelsStaleHeadOnly(t *testing.T) {
 	if bound, err := d.BindCancel(current, func() {}); err != nil || !bound {
 		t.Fatal("current-head job cancelled by synchronize")
 	}
-	// Respond jobs are never interrupted.
-	resp := domain.Review{Owner: owner, Repo: repo, PRNumber: pr, JobKey: RespondKey(owner, repo, pr, 42), Type: "respond", HeadSHA: "oldsha"}
-	if _, _, ok := d.TryStart(t.Context(), resp); !ok {
-		t.Fatal("respond rejected")
+	// A cancellation keyed by anything else — including the new head —
+	// touches nothing.
+	if ids := d.CancelPR(t.Context(), owner, repo, pr, "newsha"); len(ids) != 0 {
+		t.Fatal("cancel keyed by the new head cancelled jobs")
 	}
-	d.CancelPR(t.Context(), owner, repo, pr, "newsha")
-	if bound, err := d.BindCancel(resp, func() {}); err != nil || !bound {
-		t.Fatal("respond job cancelled by synchronize")
+}
+
+func TestCancelPRExactHeadNeverKillsNewerReview(t *testing.T) {
+	// A late, out-of-order synchronize for commit B must not cancel the
+	// in-flight review of newer commit C.
+	d := New()
+	owner, repo, pr := "o", "r", 7
+	jobC := domain.Review{Owner: owner, Repo: repo, PRNumber: pr, HeadSHA: "commitC", JobKey: JobKey(owner, repo, pr, "commitC"), DeliveryID: "d-c"}
+	if _, _, ok := d.TryStart(t.Context(), jobC); !ok {
+		t.Fatal("job C rejected")
+	}
+	cancelled := false
+	if bound, err := d.BindCancel(jobC, func() { cancelled = true }); err != nil || !bound {
+		t.Fatal("job C did not bind")
+	}
+	// The event says "before: B, after: B'" — B is what gets cancelled, not C.
+	d.CancelPR(t.Context(), owner, repo, pr, "commitB")
+	if cancelled {
+		t.Fatal("late synchronize cancelled the newer review")
+	}
+	if bound, err := d.BindCancel(jobC, func() {}); err != nil || !bound {
+		t.Fatal("job C tombstoned by unrelated cancellation")
+	}
+}
+
+func TestCancelPRReturnsPendingCommentID(t *testing.T) {
+	d := New()
+	j := domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "a", JobKey: JobKey("o", "r", 7, "a"), DeliveryID: "d", PendingCommentID: 4242}
+	if _, _, ok := d.TryStart(t.Context(), j); !ok {
+		t.Fatal("rejected")
+	}
+	ids := d.CancelPR(t.Context(), "o", "r", 7, "a")
+	if len(ids) != 1 || ids[0] != 4242 {
+		t.Fatalf("pending comment id not returned: %v", ids)
 	}
 }
 
@@ -575,7 +607,7 @@ func TestBindCancelErrorIsNotSupersession(t *testing.T) {
 		t.Fatalf("healthy bind failed: bound=%v err=%v", bound, err)
 	}
 	// Genuine supersession returns (false, nil) — no error.
-	d.CancelPR(t.Context(), "o", "r", 1, "newer")
+	d.CancelPR(t.Context(), "o", "r", 1, "x")
 	bound, err = d.BindCancel(j, func() {})
 	if err != nil || bound {
 		t.Fatalf("superseded bind: bound=%v err=%v", bound, err)

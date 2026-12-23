@@ -195,3 +195,217 @@ func TestSummaryFindingsParser(t *testing.T) {
 		t.Fatal("bodiless finding parsed")
 	}
 }
+
+func TestSummaryFindingsSubheadingDoesNotHide(t *testing.T) {
+	// A finding body containing its own "###" heading or HTML comment must
+	// not terminate the section: every finding after it used to vanish.
+	body := "prose\n\n### Additional verified findings (outside inline diff context)\n\n" +
+		"**HIGH** — first\n\nFile: `a.go` (reported line 3; not inline-anchored)\n\n" +
+		"body one\n\n### Subheading inside the finding\n\nmore detail <!-- a note --> here\n\n" +
+		"**HIGH** — second\n\nFile: `b.go`\n\nbody two\n\n<!-- elyoraa-pub:abc -->\n"
+	fs := ParseSummaryFindings(body)
+	if len(fs) != 2 {
+		t.Fatalf("subheading hid findings: parsed %d: %+v", len(fs), fs)
+	}
+	if fs[1].Path != "b.go" {
+		t.Fatalf("second blocker lost: %+v", fs)
+	}
+	if !strings.Contains(fs[0].Body, "Subheading inside the finding") {
+		t.Fatalf("first finding body truncated early: %q", fs[0].Body)
+	}
+	// The hidden elyoraa markers still terminate the section.
+	if strings.Contains(fs[1].Body, "elyoraa-pub") {
+		t.Fatal("publication marker leaked into finding body")
+	}
+}
+
+func TestCarryOverMarkerRoundTrip(t *testing.T) {
+	payload := OpenFindings{
+		Findings: []OpenFinding{
+			{Path: "a.go", Line: 3, Body: "**HIGH**: body with -- arrows --> inside", CommentID: 42},
+			{Path: "b.go", Line: 9, Body: "**MEDIUM**: plain"},
+		},
+		IncompleteHistory: true,
+	}
+	rendered := "review prose\n\n" + RenderOpenFindingsMarker(payload) + "\n"
+	parsed, ok := ParseOpenFindings(rendered)
+	if !ok {
+		t.Fatal("marker not parsed")
+	}
+	if len(parsed.Findings) != 2 || parsed.Findings[0].CommentID != 42 || !parsed.IncompleteHistory {
+		t.Fatalf("round trip: %+v", parsed)
+	}
+	// json.Marshal escapes angle brackets, so a body containing "-->" can
+	// never terminate the comment early.
+	if parsed.Findings[0].Body != "**HIGH**: body with -- arrows --> inside" {
+		t.Fatalf("body corrupted: %q", parsed.Findings[0].Body)
+	}
+	if _, ok := ParseOpenFindings("no marker here"); ok {
+		t.Fatal("phantom marker")
+	}
+}
+
+func TestCarryOverFindingsExtracted(t *testing.T) {
+	// Round 2 re-verified blocker A as unclear and found new blocker B. Its
+	// published review carries BOTH in the hidden block even though only B
+	// was published as a finding this round. Round 3 must see A and B.
+	findingA := "**HIGH**: original blocker A body"
+	findingB := "**HIGH**: new blocker B body"
+	marker := RenderOpenFindingsMarker(OpenFindings{Findings: []OpenFinding{
+		{Path: "a.go", Line: 10, Body: findingA, CommentID: 55},
+		{Path: "b.go", Line: 20, Body: findingB},
+	}})
+	round2Body := "round two notes\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — new blocker\n\nFile: `b.go` (reported line 20; not inline-anchored)\n\nnew blocker B body\n\n" + marker + "\n\n<!-- elyoraa-pub:x -->"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			_, _ = fmt.Fprintf(w, `[{"id":2,"commit_id":"head2","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`, round2Body)
+		case "/repos/o/r/pulls/1/comments":
+			// B published inline on round 2; A's original thread (id 55) is
+			// an inline comment from round 1, still open.
+			_, _ = fmt.Fprint(w, `[{"id":77,"pull_request_review_id":2,"user":{"login":"elyoraa[bot]"},"path":"b.go","line":20,"body":"`+findingB+`"},{"id":55,"pull_request_review_id":1,"user":{"login":"elyoraa[bot]"},"path":"a.go","line":10,"body":"`+findingA+`"}]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil {
+		t.Fatalf("history %v", err)
+	}
+	paths := map[string]PriorFinding{}
+	for _, f := range prev.Findings {
+		paths[f.Path] = f
+	}
+	if _, ok := paths["a.go"]; !ok {
+		t.Fatalf("carried blocker A lost: %+v", prev.Findings)
+	}
+	if _, ok := paths["b.go"]; !ok {
+		t.Fatalf("new blocker B lost: %+v", prev.Findings)
+	}
+	// B is enriched from the inline extraction: full body + comment id.
+	if paths["b.go"].CommentID != 77 {
+		t.Fatalf("inline metadata not merged: %+v", paths["b.go"])
+	}
+	// A keeps its original comment id so /dismiss on the thread still works.
+	if paths["a.go"].CommentID != 55 {
+		t.Fatalf("original comment id lost: %+v", paths["a.go"])
+	}
+}
+
+func TestCarryOverDismissedThreadRoutesToDismissed(t *testing.T) {
+	// A carried finding whose original inline thread was dismissed must not
+	// re-enter the open set — it belongs in the dismissed transparency list.
+	findingA := "**HIGH**: blocker A body"
+	marker := RenderOpenFindingsMarker(OpenFindings{Findings: []OpenFinding{
+		{Path: "a.go", Line: 10, Body: findingA, CommentID: 55},
+	}})
+	body := "notes\n\n" + marker
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			_, _ = fmt.Fprintf(w, `[{"id":2,"commit_id":"head2","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`, body)
+		case "/repos/o/r/pulls/1/comments":
+			_, _ = fmt.Fprint(w, `[{"id":55,"pull_request_review_id":1,"user":{"login":"elyoraa[bot]"},"path":"a.go","line":10,"body":"`+findingA+`"},{"id":56,"in_reply_to_id":55,"user":{"login":"human"},"author_association":"OWNER","body":"@elyoraa /dismiss not exploitable"}]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil {
+		t.Fatalf("history %v", err)
+	}
+	if len(prev.Findings) != 0 {
+		t.Fatalf("dismissed finding stayed open: %+v", prev.Findings)
+	}
+	if len(prev.Dismissed) == 0 || prev.Dismissed[0].CommentID != 55 {
+		t.Fatalf("dismissal not tracked: %+v", prev.Dismissed)
+	}
+}
+
+func TestCarryOverIncompleteHistoryRecoversPreceding(t *testing.T) {
+	// Round 2 declared incomplete_history. Round 1's carry-over block holds
+	// the original blocker A — round 3 must still verify it.
+	findingA := "**HIGH**: blocker A body"
+	round1Body := "round one\n\n" + RenderOpenFindingsMarker(OpenFindings{Findings: []OpenFinding{
+		{Path: "a.go", Line: 10, Body: findingA, CommentID: 55},
+	}})
+	round2Body := "round two\n\n" + RenderOpenFindingsMarker(OpenFindings{
+		Findings:          []OpenFinding{{Path: "b.go", Line: 20, Body: "**HIGH**: blocker B body"}},
+		IncompleteHistory: true,
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head1","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-01T00:00:00Z"},{"id":2,"commit_id":"head2","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`, round1Body, round2Body)
+		case "/repos/o/r/pulls/1/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil {
+		t.Fatalf("history %v", err)
+	}
+	paths := map[string]bool{}
+	for _, f := range prev.Findings {
+		paths[f.Path] = true
+	}
+	if !paths["a.go"] || !paths["b.go"] {
+		t.Fatalf("incomplete history did not recover preceding open findings: %+v", prev.Findings)
+	}
+	if prev.HistoryIncomplete {
+		t.Fatal("history was recovered — flag must not be set")
+	}
+}
+
+func TestCarryOverIncompleteHistoryUnrecoverable(t *testing.T) {
+	// No preceding CHANGES_REQUESTED review exists: the open set is
+	// unknowable and the flag must say so.
+	body := "round\n\n" + RenderOpenFindingsMarker(OpenFindings{IncompleteHistory: true})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			_, _ = fmt.Fprintf(w, `[{"id":2,"commit_id":"head2","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`, body)
+		case "/repos/o/r/pulls/1/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil {
+		t.Fatalf("history %v", err)
+	}
+	if !prev.HistoryIncomplete {
+		t.Fatal("unrecoverable history not flagged")
+	}
+}

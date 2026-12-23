@@ -77,4 +77,4 @@ Return a JSON block inside ` ```json ` fences with this exact shape:
 }
 ```
 
-`prior_findings_status` must contain one entry for EVERY previous finding in the order given, using the original path and line. Each `additional_comment` must reference its zero-based `prior_index` above and a `still_present` status. Only add a comment when the defect is still a merge blocker. Never claim to have run tests. `additional_comments` contains only still-present findings that the fresh review did NOT already cover; it may be empty.
+`prior_findings_status` must contain one entry for EVERY previous finding in the order given, each carrying its `prior_index` and reporting the defect's CURRENT path and line. Each `additional_comment` must reference its zero-based `prior_index` above and a `still_present` status. Only add a comment when the defect is still a merge blocker. Never claim to have run tests. `additional_comments` contains only still-present findings that the fresh review did NOT already cover; it may be empty.

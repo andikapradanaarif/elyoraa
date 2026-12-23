@@ -441,6 +441,15 @@ func TestUnchangedCallerResolvesSummaryOnly(t *testing.T) {
 		t.Fatal("unchanged file resolved inline")
 	}
 
+	// An empty anchor never verifies: verifySourceLine treats it as
+	// vacuously true, so requiring it is the only content check.
+	noAnchor := finding
+	noAnchor.CodeAnchor = ""
+	plan = resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{noAnchor})
+	if len(plan.Unresolved) != 1 {
+		t.Fatalf("anchorless untouched-file finding verified: %+v", plan)
+	}
+
 	// An unverifiable claim on the same file stays unresolved — the escape
 	// hatch never validates hallucinations.
 	bogus := finding

@@ -98,7 +98,11 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 			// genuine caller breakage publishes summary-only, unverifiable
 			// claims stay unresolved. Never inline: unchanged files have no
 			// diff position.
-			if side := strings.ToUpper(strings.TrimSpace(c.Side)); side == "" || side == "RIGHT" {
+			// The anchor is mandatory here: verifySourceLine treats an
+			// empty anchor as vacuously true, so without one any in-range
+			// line number on any file would "verify" without the file's
+			// content ever being checked.
+			if side := strings.ToUpper(strings.TrimSpace(c.Side)); (side == "" || side == "RIGHT") && strings.TrimSpace(c.CodeAnchor) != "" {
 				if _, verified := verifyWorktreeLine(worktree, canon, c.Line, c.CodeAnchor); verified {
 					rf.Result, rf.Method = locVerifiedSummaryOnly, "unchanged_file_verified"
 					rf.Resolved.Path = canon

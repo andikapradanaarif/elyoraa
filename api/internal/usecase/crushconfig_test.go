@@ -470,12 +470,12 @@ func TestSearchFindsMatchesPast128KiB(t *testing.T) {
 func TestEnvTemplateAllowlist(t *testing.T) {
 	dir := t.TempDir()
 	for name, body := range map[string]string{
-		".env.example":  "DATABASE_URL=postgres://example\n",
-		".env.sample":   "A=1\n",
-		".env.template": "B=2\n",
-		".env.dist":     "C=3\n",
-		".env":          "SECRET=real\n",
-		".env.local":    "SECRET=real\n",
+		".env.example":    "DATABASE_URL=postgres://example\n",
+		".env.sample":     "A=1\n",
+		".env.template":   "B=2\n",
+		".env.dist":       "C=3\n",
+		".env":            "SECRET=real\n",
+		".env.local":      "SECRET=real\n",
 		".env.production": "SECRET=real\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
@@ -559,7 +559,7 @@ func TestCrushConfigPromptOverrideAndHardening(t *testing.T) {
 	}
 	hooks := cfg["hooks"].(map[string]any)
 	pre := hooks["PreToolUse"].([]any)[0].(map[string]any)
-	if pre["on_failure"] != "deny" {
-		t.Fatalf("hook missing on_failure deny: %v", pre)
+	if pre["on_error"] != "deny" {
+		t.Fatalf("hook missing on_error deny: %v", pre)
 	}
 }

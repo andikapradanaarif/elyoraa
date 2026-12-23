@@ -30,7 +30,12 @@ type Interface interface {
 	// PR whose head differs from exceptHeadSHA — a push makes the old
 	// revision's review pointless, and its tokens should stop burning now
 	// rather than at the next mention.
-	CancelPR(ctx context.Context, owner, repo string, prNumber int, exceptHeadSHA string)
+	// CancelPR cancels the in-flight job for the exact superseded head —
+	// synchronize events can arrive out of order, so anything keyed by a
+	// different SHA (including a NEWER commit's review) is never touched.
+	// Returns the pending comment IDs of cancelled jobs so the caller can
+	// replace the stuck "in progress" note.
+	CancelPR(ctx context.Context, owner, repo string, prNumber int, headSHA string) []int64
 }
 
 // Dedup tracks in-flight review jobs and handles cancel-and-replace.
@@ -175,23 +180,23 @@ func (d *Dedup) BindCancel(j domain.Review, cancel context.CancelFunc) (bool, er
 // a push. Respond jobs live outside the review keyspace (their keys never
 // carry the owner/repo/pr/ prefix) and are never interrupted — a mid-run
 // mention answer is still useful.
-func (d *Dedup) CancelPR(_ context.Context, owner, repo string, prNumber int, exceptHeadSHA string) {
-	prKey := fmt.Sprintf("%s/%s/%d/", owner, repo, prNumber)
+func (d *Dedup) CancelPR(_ context.Context, owner, repo string, prNumber int, headSHA string) []int64 {
+	key := JobKey(owner, repo, prNumber, headSHA)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for key, st := range d.running {
-		if !strings.HasPrefix(key, prKey) {
-			continue
-		}
-		if st.job != nil && (st.job.IsRespond() || st.job.HeadSHA == exceptHeadSHA) {
-			continue
-		}
-		for _, c := range st.cancels {
-			c()
-		}
-		delete(d.running, key)
-		d.tombstone(key)
+	st, ok := d.running[key]
+	if !ok || (st.job != nil && st.job.IsRespond()) {
+		return nil
 	}
+	for _, c := range st.cancels {
+		c()
+	}
+	delete(d.running, key)
+	d.tombstone(key)
+	if st.job != nil && st.job.PendingCommentID != 0 {
+		return []int64{st.job.PendingCommentID}
+	}
+	return nil
 }
 
 // Done marks a job as complete and cancels its internal contexts if it is still tracked.

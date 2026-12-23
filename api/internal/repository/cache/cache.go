@@ -202,9 +202,22 @@ func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef string,
 	refspecs := []string{
 		fmt.Sprintf("+refs/pull/%d/head:refs/remotes/origin/pr/%d", prNumber, prNumber),
 	}
-	if baseRef != "" {
+	// Repo policy (.elyoraa.yml) and exclusions (.gitattributes) are read
+	// from the default branch — it must stay fresh even when the PR targets
+	// a different base, or a policy change on main is silently missed.
+	defBranch := ""
+	if out, err := exec.Command("git", "-C", bare, "symbolic-ref", "--short", "-q", "HEAD").Output(); err == nil {
+		defBranch = strings.TrimSpace(string(out))
+	}
+	switch {
+	case baseRef != "":
 		refspecs = append(refspecs, "+refs/heads/"+baseRef+":refs/heads/"+baseRef)
-	} else {
+		if defBranch != "" && defBranch != baseRef {
+			refspecs = append(refspecs, "+refs/heads/"+defBranch+":refs/heads/"+defBranch)
+		}
+	case defBranch != "":
+		refspecs = append(refspecs, "+refs/heads/"+defBranch+":refs/heads/"+defBranch)
+	default:
 		refspecs = append(refspecs, "HEAD")
 	}
 	for attempt := 0; ; attempt++ {

@@ -375,12 +375,18 @@ func TestPostgresDailyCapCountsRepeatRuns(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	tr := NewPostgresJobTracker(pool, "inst")
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	// Before the day's first job the scalar read returns (0, nil) — a bare
+	// SELECT would scan zero rows and the ErrNoRows would fail the cap
+	// closed, rejecting every job as ErrCapped.
+	if n, err := CountStartedSince(ctx, tr, "o", "r", midnight); err != nil || n != 0 {
+		t.Fatalf("unseen repo/day: got (%d, %v), want (0, nil)", n, err)
+	}
 	j := pgJob("o/r/7/same")
 	j.Owner, j.Repo, j.PRNumber = "o", "r", 7
 	for i := 0; i < 3; i++ {
 		tr.Started(ctx, j)
 	}
-	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	n, err := CountStartedSince(ctx, tr, "o", "r", midnight)
 	if err != nil {
 		t.Fatal(err)

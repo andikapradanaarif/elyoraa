@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -65,7 +66,13 @@ func newPostgres(ctx context.Context, pool *pgxpool.Pool, instance string, poll,
 func (d *PostgresDedup) TryStart(parent context.Context, j domain.Review) (context.Context, *domain.Review, bool) {
 	prKey := fmt.Sprintf("%s/%s/%d", j.Owner, j.Repo, j.PRNumber)
 
-	tx, err := d.pool.Begin(parent)
+	// The SQL transaction is bounded independently of the caller: an
+	// unresponsive database must never hang admission forever, while the
+	// returned job context still derives from the caller's parent.
+	sqlCtx, release := dbTimeout()
+	defer release()
+
+	tx, err := d.pool.Begin(sqlCtx)
 	if err != nil {
 		slog.Error("dedup trystart: begin", "error", err)
 		return nil, nil, false
@@ -78,14 +85,14 @@ func (d *PostgresDedup) TryStart(parent context.Context, j domain.Review) (conte
 	if j.IsRespond() {
 		lockKey = j.JobKey
 	}
-	if _, err := tx.Exec(parent, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
+	if _, err := tx.Exec(sqlCtx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
 		return nil, nil, false
 	}
 
 	var payload []byte
 	var cur domain.Review
 	var curSuperseded bool
-	scanErr := tx.QueryRow(parent,
+	scanErr := tx.QueryRow(sqlCtx,
 		`SELECT payload, superseded FROM job_claims WHERE job_key = $1 FOR UPDATE`, j.JobKey).
 		Scan(&payload, &curSuperseded)
 	if scanErr == nil && !curSuperseded {
@@ -114,7 +121,7 @@ func (d *PostgresDedup) TryStart(parent context.Context, j domain.Review) (conte
 		// "respond/...") — the NOT LIKE keeps them out of the sweep.
 		if j.PendingCommentID == 0 {
 			var pcID *int64
-			_ = tx.QueryRow(parent, `
+			_ = tx.QueryRow(sqlCtx, `
 				SELECT pending_comment_id FROM job_claims
 				WHERE owner = $1 AND repo = $2 AND pr_number = $3
 				  AND job_key <> $4 AND job_key NOT LIKE 'respond/%'
@@ -124,7 +131,7 @@ func (d *PostgresDedup) TryStart(parent context.Context, j domain.Review) (conte
 				j.PendingCommentID = *pcID
 			}
 		}
-		rows, err := tx.Query(parent, `
+		rows, err := tx.Query(sqlCtx, `
 			UPDATE job_claims SET superseded = true, superseded_at = now()
 			WHERE owner = $1 AND repo = $2 AND pr_number = $3
 			  AND job_key <> $4 AND job_key NOT LIKE 'respond/%' AND NOT superseded
@@ -143,7 +150,7 @@ func (d *PostgresDedup) TryStart(parent context.Context, j domain.Review) (conte
 	}
 
 	payload, _ = json.Marshal(j)
-	if _, err := tx.Exec(parent, `
+	if _, err := tx.Exec(sqlCtx, `
 		INSERT INTO job_claims (job_key, owner, repo, pr_number, job_type, delivery_id,
 			origin, payload, pending_comment_id, instance, superseded, claimed_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,false,now())
@@ -158,7 +165,7 @@ func (d *PostgresDedup) TryStart(parent context.Context, j domain.Review) (conte
 		slog.Error("dedup trystart: claim write", "error", err)
 		return nil, nil, false
 	}
-	if err := tx.Commit(parent); err != nil {
+	if err := tx.Commit(sqlCtx); err != nil {
 		slog.Error("dedup trystart: commit", "error", err)
 		return nil, nil, false
 	}
@@ -322,41 +329,42 @@ func (d *PostgresDedup) bindCancelClaim(j domain.Review) (bool, error) {
 // whichever replica owns each claim; claims on this replica are cancelled
 // immediately. Respond jobs are untouched — a mid-run mention answer is
 // still useful — and no new review is enqueued: pushes never auto-review.
-func (d *PostgresDedup) CancelPR(ctx context.Context, owner, repo string, prNumber int, exceptHeadSHA string) {
-	exceptKey := JobKey(owner, repo, prNumber, exceptHeadSHA)
+func (d *PostgresDedup) CancelPR(_ context.Context, owner, repo string, prNumber int, headSHA string) []int64 {
+	key := JobKey(owner, repo, prNumber, headSHA)
 	queryCtx, release := dbTimeout()
+	// Only the exact superseded head is cancelled: synchronize events can
+	// arrive out of order, and cancelling by inequality used to let a late
+	// push event kill a NEWER commit's in-flight review.
 	rows, err := d.pool.Query(queryCtx, `
 		UPDATE job_claims SET superseded = true, superseded_at = now()
-		WHERE owner = $1 AND repo = $2 AND pr_number = $3
-		  AND job_key <> $4 AND job_key NOT LIKE 'respond/%' AND NOT superseded
-		RETURNING job_key`, owner, repo, prNumber, exceptKey)
-	release()
+		WHERE job_key = $1 AND NOT superseded
+		RETURNING pending_comment_id`, key)
+	var ids []int64
 	if err != nil {
 		slog.Error("dedup cancelpr: supersede", "error", err)
-		return
-	}
-	var keys []string
-	for rows.Next() {
-		var k string
-		if rows.Scan(&k) == nil {
-			keys = append(keys, k)
+	} else {
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil && id != 0 {
+				ids = append(ids, id)
+			}
 		}
+		rows.Close()
 	}
-	rows.Close()
+	release()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for key, st := range d.running {
-		if st.job.IsRespond() || st.job.Owner != owner || st.job.Repo != repo ||
-			st.job.PRNumber != prNumber || st.job.HeadSHA == exceptHeadSHA {
-			continue
-		}
+	if st, ok := d.running[key]; ok && !st.job.IsRespond() {
 		for _, c := range st.cancels {
 			c()
 		}
+		if st.job.PendingCommentID != 0 && !slices.Contains(ids, st.job.PendingCommentID) {
+			ids = append(ids, st.job.PendingCommentID)
+		}
 		delete(d.running, key)
 	}
-	_ = keys // the local sweep above covers this replica; the watcher the rest
+	return ids
 }
 
 // Done releases the claim. A superseded instance must not clear the

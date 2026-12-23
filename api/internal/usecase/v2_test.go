@@ -1,8 +1,10 @@
 package usecase
 
 import (
-	"fmt"
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -316,5 +318,122 @@ func TestDismissCommandAndGrowthBreakdown(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %q", want, got)
 		}
+	}
+}
+
+// A final line with no trailing newline that hits the line-count limit was
+// silently dropped — the EOF return skipped the continuation note.
+func TestReadPageEOFLineEmitsTruncationNote(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 1001; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	// Drop the trailing newline: line 1001 now ends at EOF.
+	content := strings.TrimSuffix(b.String(), "\n")
+	page, err := readPage(bufio.NewReader(strings.NewReader(content)), 1, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(page, "line 1001") {
+		t.Fatal("line 1001 should not fit on the first page")
+	}
+	if !strings.Contains(page, "[truncated; continue with start_line=1001]") {
+		t.Fatalf("dropped EOF line without a continuation note: %.80q", page[len(page)-120:])
+	}
+}
+
+// "a\nb" has no trailing newline but is complete — paging must not invent
+// a second page.
+func TestDiffPageNoTrailingNewlineComplete(t *testing.T) {
+	page, err := diffPage("a\nb", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page != "a\nb" {
+		t.Fatalf("complete input falsely truncated: %q", page)
+	}
+}
+
+// A 40 KiB single line with no trailing newline must disclose the omission
+// even though there is no continuation.
+func TestDiffPageOversizedLineAtEOFDisclosesOmission(t *testing.T) {
+	patch := strings.Repeat("x", 40<<10) // 40 KiB, no newline anywhere
+	page, err := diffPage(patch, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) >= len(patch) {
+		t.Fatal("oversized line not cut to the page budget")
+	}
+	if !strings.Contains(page, "[line exceeds page budget; remainder omitted]") {
+		t.Fatalf("omission not disclosed: %.80q", page[len(page)-120:])
+	}
+}
+
+// A 40 KiB minified match must not abort the search or hide later matches.
+func TestSearchMinifiedLineDoesNotHideLaterMatches(t *testing.T) {
+	dir := t.TempDir()
+	big := strings.Repeat("a", 40<<10) + "needle" + strings.Repeat("b", 40<<10) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "minified.js"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "small.go"), []byte("x := needle\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	out, err := repo.call(context.Background(), "search", json.RawMessage(`{"pattern":"needle"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "small.go:1:") {
+		t.Fatalf("later match hidden by minified line: %.200q", out)
+	}
+	// The minified match itself is present but truncated per-line.
+	if !strings.Contains(out, "minified.js:1:") {
+		t.Fatalf("minified match missing entirely: %.200q", out)
+	}
+	idx := strings.Index(out, "minified.js:1:")
+	if end := strings.Index(out[idx:], "\n"); end > 1200 {
+		t.Fatalf("match line not truncated: %d bytes", end)
+	}
+	if !strings.Contains(out, "...") {
+		t.Fatal("no truncation ellipsis on the minified match")
+	}
+}
+
+// Non-pinned git output pages through the offset mechanism — deep history
+// must never return unbounded output in one shot.
+func TestNonPinnedGitPaging(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-q", "-b", "main")
+	runGit(t, dir, "config", "user.email", "fixture@example.com")
+	runGit(t, dir, "config", "user.name", "fixture")
+	// A huge commit message makes even --no-patch log output exceed a page.
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	bigMessage := "subject\n\n" + strings.Repeat("a line of commit message body text here\n", 1200)
+	runGit(t, dir, "commit", "-qm", bigMessage)
+
+	r, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// log -p output for this commit exceeds a page — it must truncate.
+	out, err := r.call(context.Background(), "git", json.RawMessage(`{"args":["log","--max-count=1"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "[truncated; continue with offset=") {
+		t.Fatalf("unpinned git output not paged: %.80q", out[len(out)-120:])
+	}
+	if len(out) > toolPageBytes+400 {
+		t.Fatalf("git page exceeds budget: %d", len(out))
 	}
 }

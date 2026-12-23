@@ -171,8 +171,8 @@ type ProposedIssue struct {
 type PriorFindingStatus struct {
 	Path       string `json:"path"`
 	Line       int    `json:"line"`
-	Status     string `json:"status"`               // "fixed", "still_present", "dismissed", or "unclear"
-	Evidence   string `json:"evidence,omitempty"`   // concise code evidence supporting the status
+	Status     string `json:"status"`                // "fixed", "still_present", "dismissed", or "unclear"
+	Evidence   string `json:"evidence,omitempty"`    // concise code evidence supporting the status
 	PriorIndex *int   `json:"prior_index,omitempty"` // zero-based position in the supplied prior list — identity, since lines move
 }
 

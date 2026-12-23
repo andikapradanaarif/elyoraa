@@ -88,7 +88,7 @@ func writeCrushConfig(dir string, repo *crushRepo) error {
 	// A closed tool boundary also covers new native tools in later fork builds
 	// and additional MCP servers in the user's trusted global configuration.
 	settings["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{
-		"name": "elyoraa-repository-only", "timeout": 5, "on_failure": "deny",
+		"name": "elyoraa-repository-only", "timeout": 5, "on_error": "deny",
 		"command": `case "$CRUSH_TOOL_NAME" in ` + strings.Join(allowed, "|") + `) exit 0 ;; *) echo 'Tool unavailable in elyoraa review mode' >&2; exit 2 ;; esac`,
 	}}}
 
@@ -230,8 +230,12 @@ func (r *crushRepo) crushRepoTools() []any {
 		if d.name == "sync" && r.sync == nil {
 			continue
 		}
-		if d.name == "git" && r.pinned() {
-			d.description = "Only pinned PR content: [diff, BASE...HEAD, --, path] or [show, SHA:path] with the supplied base or head SHA. Optional offset continues a long diff."
+		if d.name == "git" {
+			if r.pinned() {
+				d.description = "Only pinned PR content: [diff, BASE...HEAD, --, path] or [show, SHA:path] with the supplied base or head SHA. Optional offset continues a long diff."
+			}
+			// Paging applies to both pinned and unpinned output — log -p on
+			// deep history is unbounded either way.
 			d.properties["offset"] = map[string]string{"type": "integer"}
 		}
 		tools = append(tools, map[string]any{"name": d.name, "description": d.description, "inputSchema": map[string]any{"type": "object", "properties": d.properties, "additionalProperties": false}})
@@ -442,6 +446,17 @@ func readPage(reader *bufio.Reader, lineNo int64, byLine bool, startOffset int64
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if truncated {
+					// The final newline-less line hit a page limit and was
+					// never emitted. Without the continuation note its
+					// content silently vanishes — the next page can still
+					// pick it up from the un-emitted position.
+					if byLine {
+						fmt.Fprintf(&out, "[truncated; continue with start_line=%d]", lineNo)
+					} else {
+						fmt.Fprintf(&out, "[truncated; continue with offset=%d]", startOffset+consumed)
+					}
+				}
 				return out.String(), nil
 			}
 			return "", err
@@ -498,7 +513,13 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 		if r.pinned() {
 			return r.reviewGit(ctx, p.Args, p.Offset)
 		}
-		return r.modelGit(ctx, p.Args)
+		out, err := r.modelGit(ctx, p.Args)
+		if err != nil {
+			return "", err
+		}
+		// Unpinned history output pages like a diff: log -p and friends
+		// otherwise return unbounded output in one shot.
+		return diffPage(out, p.Offset)
 	case "list_files", "search":
 		cleanPrefix, err := validatedRepoPath(p.Path, true)
 		if err != nil || crushSensitivePath(cleanPrefix) {
@@ -577,7 +598,10 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 			if err != nil {
 				return nil
 			}
-			reader := bufio.NewReader(f)
+			// The limit reader keeps a single gigantic line from blowing
+			// memory: ReadBytes allocates the whole line otherwise. +1 so
+			// the per-file cap check below still fires truthfully.
+			reader := bufio.NewReader(io.LimitReader(f, searchPerFileCap+1))
 			fileBytes := int64(0)
 			lineNo := 0
 			binaryScan := int64(0)
@@ -600,8 +624,18 @@ func (r *crushRepo) call(ctx context.Context, name string, raw json.RawMessage) 
 						_ = f.Close()
 						return nil
 					}
+					matched := strings.TrimRight(string(line), "\r\n")
+					if len(matched) > 1024 {
+						// One minified line must not eat the whole page nor
+						// hide later matches in other files.
+						cut := 1024
+						for cut > 0 && !utf8.RuneStart(matched[cut]) {
+							cut--
+						}
+						matched = matched[:cut] + "..."
+					}
 					if pattern.MatchString(strings.TrimRight(string(line), "\r\n")) {
-						entry := fmt.Sprintf("%s:%d:%s\n", relSlash, lineNo, strings.TrimRight(string(line), "\r\n"))
+						entry := fmt.Sprintf("%s:%d:%s\n", relSlash, lineNo, matched)
 						if pageFull() || out.Len()+len(entry) > toolPageBytes {
 							truncated = true
 							_ = f.Close()
@@ -788,9 +822,18 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 			if err != nil {
 				return "", err
 			}
-			// Page the file like any other tool output — a whole-revision
-			// read is bounded server-side at 2 MiB, but the model must never
-			// receive more than one page at a time.
+			// Bound the whole-revision read before paging: multi-megabyte
+			// blobs (minified bundles, generated files) would otherwise
+			// land in memory whole, and the model only ever reads pages.
+			if len(body) > 2<<20 {
+				cut := 2 << 20
+				for cut > 0 && !utf8.RuneStart(body[cut]) {
+					cut--
+				}
+				body = body[:cut] + "\n[file truncated at 2 MiB; remainder omitted]\n"
+			}
+			// Page the file like any other tool output — the model must
+			// never receive more than one page at a time.
 			return diffPage(body, offset)
 		}
 		return "", errors.New("fresh review requires diff BASE...HEAD -- path or show SHA:path using the supplied revisions")
@@ -848,6 +891,11 @@ func diffPage(patch string, offset int64) (string, error) {
 	for pos < end {
 		nl := strings.IndexByte(patch[pos:end], '\n')
 		if nl < 0 {
+			if end == len(patch) {
+				// No trailing newline, but the remainder runs to the end of
+				// the patch — the content is complete, not truncated.
+				pos = end
+			}
 			break
 		}
 		pos += nl + 1
@@ -869,8 +917,11 @@ func diffPage(patch string, offset int64) (string, error) {
 			cut--
 		}
 		out := patch[start:cut]
-		if lineEnd < len(patch) {
-			return out + "\n[line exceeds page budget; remainder omitted]" + fmt.Sprintf("\n[truncated; continue with offset=%d]", lineEnd+1), nil
+		if cut < lineEnd {
+			out += "\n[line exceeds page budget; remainder omitted]"
+		}
+		if lineEnd+1 < len(patch) {
+			out += fmt.Sprintf("\n[truncated; continue with offset=%d]", lineEnd+1)
 		}
 		return out, nil
 	}

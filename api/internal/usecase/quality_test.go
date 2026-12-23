@@ -90,9 +90,10 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 		t.Fatal(review.PriorFindings)
 	}
 	// Positional fallback (entries without prior_index) matches by position
-	// alone — the index is the identity, so even a confused path report does
-	// not invalidate the status. Finding 4 has no entry at all: unclear.
-	for i, want := range []string{"still_present", "fixed", "fixed", "unclear"} {
+	// only when the entry agrees on the file: entry 3 reports wrong.go for
+	// the c.go finding, so its "fixed" can never be evidence about c.go —
+	// it stays fail-closed unclear. Finding 4 has no entry at all: unclear.
+	for i, want := range []string{"still_present", "fixed", "unclear", "unclear"} {
 		if review.PriorFindings[i].Status != want {
 			t.Fatalf("position %d: got %+v", i, review.PriorFindings)
 		}

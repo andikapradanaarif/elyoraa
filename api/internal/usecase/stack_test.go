@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,5 +243,378 @@ func TestPrePhase1ReplaySkipsCrush(t *testing.T) {
 	}
 	if rows[0].ReviewID != 555 {
 		t.Fatalf("replayed review id %d, want 555", rows[0].ReviewID)
+	}
+}
+
+// Round 1 reports blocker A. Round 2 cannot re-verify A, finds new blocker
+// B, and carries both in the hidden open-findings block. Round 3 fixes B —
+// and MUST still re-check A. Without the carry-over, round 3 only ever saw
+// B, verified it fixed, and approved over the still-open A.
+func TestRound3StillChecksCarriedBlocker(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-b", "main")
+	runGit(t, root, "config", "user.email", "fixture@example.com")
+	runGit(t, root, "config", "user.name", "fixture")
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", name)
+	}
+	write(".elyoraa.yml", "auto_approve: true\n")
+	write("a.go", "package main\n")
+	runGit(t, root, "commit", "-m", "base")
+	repo := crushRepo{root: root}
+	baseOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	base := strings.TrimSpace(baseOut)
+	write("b.go", "package main\n")
+	runGit(t, root, "commit", "-m", "head")
+	headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	head := strings.TrimSpace(headOut)
+	runGit(t, root, "update-ref", "refs/pull/7/head", head)
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "o"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "clone", "--bare", root, filepath.Join(workspace, "o", "r.git"))
+
+	// Round 2's published review: B in the findings section, A+B in the
+	// hidden carry-over block (A marked unclear that round).
+	marker := github.RenderOpenFindingsMarker(github.OpenFindings{Findings: []github.OpenFinding{
+		{Path: "a.go", Line: 1, Body: "**HIGH**: blocker A — unchecked error in setup"},
+		{Path: "b.go", Line: 1, Body: "**HIGH**: blocker B — nil dereference in handler"},
+	}})
+	round2Body := "round two\n\n" + marker
+
+	// Fake crush: phase 1 clean; reconcile accounts ONLY for B (index 1).
+	logDir := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+n=$(ls "` + logDir + `"/stdin-* 2>/dev/null | wc -l | tr -d ' ')
+n=$((n + 1))
+cat > "` + logDir + `/stdin-$n"
+if grep -q "re-verifying previous review findings" "` + logDir + `/stdin-$n"; then
+  echo '{"prior_findings_status":[{"prior_index":1,"status":"fixed","evidence":"b.go now checks the nil case"}],"additional_comments":[]}'
+else
+  echo '{"summary":"looks clean","comments":[]}'
+fi
+`
+	bin, dir := writeFakeCrush(t, script)
+
+	var postedState, postedBody atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
+		case "/repos/o/r/pulls/7/files":
+			_, _ = fmt.Fprint(w, `[{"filename":"b.go","additions":1,"patch":"@@ -0,0 +1 @@\n+package main"}]`)
+		case "/repos/o/r/pulls/7/reviews":
+			if r.Method == http.MethodPost {
+				var payload struct {
+					Event string `json:"event"`
+					Body  string `json:"body"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+					postedState.Store(payload.Event)
+					postedBody.Store(payload.Body)
+				}
+				_, _ = fmt.Fprint(w, `{"id":999}`)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `[{"id":2,"commit_id":"oldhead","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"bot[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`, round2Body)
+		case "/repos/o/r/pulls/7/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ghc := fixtureClient(t, server.URL)
+	cfg := &config.Config{
+		BotHandle: "bot", ReviewTimeout: time.Minute, CommentTimeout: 10 * time.Second,
+		MaxChangedFiles: 50, MaxPatchBytes: 100000, CrushBin: bin,
+		CrushConfigDir: dir, CrushDataDir: dir, CrushMaxRetries: 0,
+		CrushRetryBackoffs: []time.Duration{time.Millisecond},
+		PromptsDir:         "../../prompts",
+	}
+	worker := NewReviewUsecase(cfg, cache.New(workspace, "", t.TempDir(), "file://"), ghc, dedup.New(), nil, nil)
+	worker.SetQueue(queue.New(1, nil, nil, 2))
+	j := domain.Review{
+		JobKey: "o/r/7/" + head, Owner: "o", Repo: "r", InstallationID: 1, PRNumber: 7,
+		HeadSHA: head, BaseSHA: base, DeliveryID: "delivery-r3", Type: "review",
+		Origin: domain.OriginDispatched,
+	}
+	if _, err := worker.Process(t.Context(), j); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+
+	// The reconcile prompt must have re-checked blocker A — proof the
+	// carry-over survived round 2's inability to verify it.
+	checkedA := false
+	for n := 1; ; n++ {
+		raw, err := os.ReadFile(filepath.Join(logDir, fmt.Sprintf("stdin-%d", n)))
+		if err != nil {
+			break
+		}
+		if strings.Contains(string(raw), "re-verifying previous review findings") &&
+			strings.Contains(string(raw), "blocker A") {
+			checkedA = true
+		}
+	}
+	if !checkedA {
+		t.Fatal("round 3 never re-checked carried blocker A")
+	}
+	// And with A unaccounted by the reconcile, the review must NOT approve
+	// and must NOT carry the verdict marker.
+	state, _ := postedState.Load().(string)
+	body, _ := postedBody.Load().(string)
+	if state == "APPROVE" {
+		t.Fatalf("approved over unverified carried blocker: %s", body)
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("degraded comment carried the verdict marker")
+	}
+	if state != "COMMENT" {
+		t.Fatalf("expected degraded COMMENT, got %q", state)
+	}
+}
+
+// A CHANGES_REQUESTED review whose findings cannot be read back at all —
+// no inline comments, no parseable body findings, no carry-over block —
+// and zero dismissals is unverified history, never a clean slate. It must
+// not approve and must not emit the verdict marker.
+func TestUnreadableChangesRequestedNeverApproves(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-b", "main")
+	runGit(t, root, "config", "user.email", "fixture@example.com")
+	runGit(t, root, "config", "user.name", "fixture")
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", name)
+	}
+	write(".elyoraa.yml", "auto_approve: true\n")
+	write("a.go", "package main\n")
+	runGit(t, root, "commit", "-m", "base")
+	repo := crushRepo{root: root}
+	baseOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	base := strings.TrimSpace(baseOut)
+	write("b.go", "package main\n")
+	runGit(t, root, "commit", "-m", "head")
+	headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	head := strings.TrimSpace(headOut)
+	runGit(t, root, "update-ref", "refs/pull/7/head", head)
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "o"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "clone", "--bare", root, filepath.Join(workspace, "o", "r.git"))
+
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+cat > /dev/null
+echo '{"summary":"looks clean","comments":[]}'
+`
+	bin, dir := writeFakeCrush(t, script)
+
+	var postedState, postedBody atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
+		case "/repos/o/r/pulls/7/files":
+			_, _ = fmt.Fprint(w, `[{"filename":"b.go","additions":1,"patch":"@@ -0,0 +1 @@\n+package main"}]`)
+		case "/repos/o/r/pulls/7/reviews":
+			if r.Method == http.MethodPost {
+				var payload struct {
+					Event string `json:"event"`
+					Body  string `json:"body"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+					postedState.Store(payload.Event)
+					postedBody.Store(payload.Body)
+				}
+				_, _ = fmt.Fprint(w, `{"id":999}`)
+				return
+			}
+			// The prior verdict exists but yields zero readable findings.
+			_, _ = fmt.Fprint(w, `[{"id":2,"commit_id":"oldhead","state":"CHANGES_REQUESTED","body":"changes requested but body lost","user":{"login":"bot[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`)
+		case "/repos/o/r/pulls/7/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ghc := fixtureClient(t, server.URL)
+	cfg := &config.Config{
+		BotHandle: "bot", ReviewTimeout: time.Minute, CommentTimeout: 10 * time.Second,
+		MaxChangedFiles: 50, MaxPatchBytes: 100000, CrushBin: bin,
+		CrushConfigDir: dir, CrushDataDir: dir, CrushMaxRetries: 0,
+		CrushRetryBackoffs: []time.Duration{time.Millisecond},
+		PromptsDir:         "../../prompts",
+	}
+	worker := NewReviewUsecase(cfg, cache.New(workspace, "", t.TempDir(), "file://"), ghc, dedup.New(), nil, nil)
+	worker.SetQueue(queue.New(1, nil, nil, 2))
+	j := domain.Review{
+		JobKey: "o/r/7/" + head, Owner: "o", Repo: "r", InstallationID: 1, PRNumber: 7,
+		HeadSHA: head, BaseSHA: base, DeliveryID: "delivery-r3", Type: "review",
+		Origin: domain.OriginDispatched,
+	}
+	if _, err := worker.Process(t.Context(), j); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	state, _ := postedState.Load().(string)
+	body, _ := postedBody.Load().(string)
+	if state == "APPROVE" {
+		t.Fatalf("approved over unreadable CHANGES_REQUESTED history: %s", body)
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("unverified history carried the verdict marker")
+	}
+	if !strings.Contains(body, "history was unavailable") && !strings.Contains(body, "could not be re-verified") {
+		t.Fatalf("missing transparency note: %s", body)
+	}
+}
+
+// Phase 1 emits one valid HIGH plus one hallucinated-path finding on both
+// the initial attempt and the repair retry. The second validation failure
+// used to discard everything; now the verified HIGH still publishes, the
+// unanchored path is disclosed, and the verdict fails closed.
+func TestPartialLocationFailurePublishesVerifiedFindings(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-b", "main")
+	runGit(t, root, "config", "user.email", "fixture@example.com")
+	runGit(t, root, "config", "user.name", "fixture")
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", name)
+	}
+	write(".elyoraa.yml", "auto_approve: true\n")
+	write("a.go", "package main\n")
+	runGit(t, root, "commit", "-m", "base")
+	repo := crushRepo{root: root}
+	baseOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	base := strings.TrimSpace(baseOut)
+	write("b.go", "package main\n\nfunc handler() {}\n")
+	runGit(t, root, "commit", "-m", "head")
+	headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	head := strings.TrimSpace(headOut)
+	runGit(t, root, "update-ref", "refs/pull/7/head", head)
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "o"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "clone", "--bare", root, filepath.Join(workspace, "o", "r.git"))
+
+	// Every attempt returns the same output: one real finding on the diff
+	// plus one on a path that does not exist. Attempt 1 fails validation,
+	// the repair retry fails it too — the salvage path must recover.
+	findingJSON := `{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"handler swallows the error silently","code_anchor":"package main"},{"path":"hallucinated.go","line":5,"severity":"high","body":"invented file finding","code_anchor":"nope"}]}`
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+cat > /dev/null
+echo '` + findingJSON + `'
+`
+	bin, dir := writeFakeCrush(t, script)
+
+	var postedState, postedBody atomic.Value
+	var inlineBodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
+		case "/repos/o/r/pulls/7/files":
+			_, _ = fmt.Fprint(w, `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`)
+		case "/repos/o/r/pulls/7/reviews":
+			if r.Method == http.MethodPost {
+				var payload struct {
+					Event    string `json:"event"`
+					Body     string `json:"body"`
+					Comments []struct {
+						Body string `json:"body"`
+					} `json:"comments"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+					postedState.Store(payload.Event)
+					postedBody.Store(payload.Body)
+					for _, c := range payload.Comments {
+						inlineBodies = append(inlineBodies, c.Body)
+					}
+				}
+				_, _ = fmt.Fprint(w, `{"id":999}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `[]`)
+		case "/repos/o/r/pulls/7/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ghc := fixtureClient(t, server.URL)
+	cfg := &config.Config{
+		BotHandle: "bot", ReviewTimeout: time.Minute, CommentTimeout: 10 * time.Second,
+		MaxChangedFiles: 50, MaxPatchBytes: 100000, CrushBin: bin,
+		CrushConfigDir: dir, CrushDataDir: dir, CrushMaxRetries: 0,
+		CrushRetryBackoffs: []time.Duration{time.Millisecond},
+		PromptsDir:         "../../prompts",
+	}
+	worker := NewReviewUsecase(cfg, cache.New(workspace, "", t.TempDir(), "file://"), ghc, dedup.New(), nil, nil)
+	worker.SetQueue(queue.New(1, nil, nil, 2))
+	j := domain.Review{
+		JobKey: "o/r/7/" + head, Owner: "o", Repo: "r", InstallationID: 1, PRNumber: 7,
+		HeadSHA: head, BaseSHA: base, DeliveryID: "delivery-partial", Type: "review",
+		Origin: domain.OriginDispatched,
+	}
+	if _, err := worker.Process(t.Context(), j); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+
+	// The verified HIGH publishes — salvaged from validation-failed output.
+	published := false
+	for _, body := range inlineBodies {
+		if strings.Contains(body, "swallows the error") {
+			published = true
+		}
+		if strings.Contains(body, "invented file") {
+			t.Fatal("hallucinated finding published")
+		}
+	}
+	if !published {
+		t.Fatalf("verified finding not published: %v", inlineBodies)
+	}
+	body, _ := postedBody.Load().(string)
+	if !strings.Contains(body, "could not be anchored") || !strings.Contains(body, "hallucinated.go") {
+		t.Fatalf("unanchored finding not disclosed: %s", body)
+	}
+	state, _ := postedState.Load().(string)
+	if state == "APPROVE" {
+		t.Fatal("approved with unresolved findings")
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted with unresolved findings")
 	}
 }

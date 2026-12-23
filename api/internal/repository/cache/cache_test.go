@@ -898,3 +898,64 @@ func TestFetchPR_NarrowRefspecs(t *testing.T) {
 		t.Fatalf("FetchPR empty base: %v", err)
 	}
 }
+
+// FetchPR on a non-default base still refreshes the default branch — repo
+// policy and exclusions are read from it — while never widening to
+// unrelated branches or other PRs.
+func TestFetchPR_RefreshesDefaultBranch(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, src, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	ctx := context.Background()
+
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+
+	// A develop branch the PR targets.
+	gitRun(t, src, "checkout", "-b", "develop")
+	if err := os.WriteFile(filepath.Join(src, "dev.txt"), []byte("dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, src, "add", ".")
+	gitRun(t, src, "commit", "-m", "develop work")
+	gitRun(t, src, "push", "origin", "develop")
+	// What the origin has for develop — local develop moves on with the PR
+	// commit below, so capture the pushed value now.
+	devSHA := gitSHA(t, src, "HEAD")
+
+	// The PR head on top of develop.
+	if err := os.WriteFile(filepath.Join(src, "feature.txt"), []byte("pr\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, src, "add", ".")
+	gitRun(t, src, "commit", "-m", "pr work")
+	prSHA := gitSHA(t, src, "HEAD")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/7/head")
+
+	// Noise that must never arrive.
+	gitRun(t, src, "push", "origin", "HEAD:refs/heads/unrelated")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/99/head")
+
+	// Advance main AFTER the clone — policy reads must see this.
+	gitRun(t, src, "checkout", "main")
+	mainSHA := pushSeedChange(t, src, "policy.txt", "enabled: false\n")
+
+	if err := c.FetchPR(ctx, owner, repo, "tok", "develop", 7); err != nil {
+		t.Fatalf("FetchPR: %v", err)
+	}
+	if got := gitSHA(t, bare, "refs/heads/main"); got != mainSHA {
+		t.Fatalf("default branch not refreshed: got %s want %s", got, mainSHA)
+	}
+	if got := gitSHA(t, bare, "refs/heads/develop"); got != devSHA {
+		t.Fatalf("base branch not refreshed: got %s want %s", got, devSHA)
+	}
+	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got != prSHA {
+		t.Fatalf("pr head missing: got %s want %s", got, prSHA)
+	}
+	for _, ref := range []string{"refs/heads/unrelated", "refs/remotes/origin/pr/99"} {
+		cmd := exec.Command("git", "-C", bare, "rev-parse", "--verify", ref)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("%s fetched by narrow fetch: %s", ref, strings.TrimSpace(string(out)))
+		}
+	}
+}

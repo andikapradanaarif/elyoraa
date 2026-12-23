@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,26 +31,26 @@ type Client struct {
 
 // PRInfo holds pull request metadata and patch data.
 type PRInfo struct {
-	Owner       string
-	Repo        string
-	Number      int
-	Title       string
-	Body        string
-	Author      string
-	BaseSHA     string
+	Owner   string
+	Repo    string
+	Number  int
+	Title   string
+	Body    string
+	Author  string
+	BaseSHA string
 	// MergeBaseSHA is the true merge-base of base and head — the point the
 	// branch actually diverged at. BaseSHA is the base branch tip, which may
 	// have moved since; all base-side content comparisons must use this.
 	MergeBaseSHA string
-	BaseRef     string
-	HeadSHA     string
-	IsDraft     bool
-	Merged      bool
-	Closed      bool
-	Labels      []string
-	Files       []*FileInfo
-	PatchText   string
-	PatchTooBig bool
+	BaseRef      string
+	HeadSHA      string
+	IsDraft      bool
+	Merged       bool
+	Closed       bool
+	Labels       []string
+	Files        []*FileInfo
+	PatchText    string
+	PatchTooBig  bool
 	// FilesTruncated is true when the changed-file list hit the maxFiles cap,
 	// so the real PR size is larger than what Files describes.
 	ReviewableFiles    int
@@ -697,6 +698,57 @@ type PriorReply struct {
 }
 
 // PriorFinding is one inline comment left by a previous bot review.
+// OpenFinding is one still-open blocker carried inside the hidden
+// machine-readable marker of a CHANGES_REQUESTED review. The marker makes
+// the full open-finding set survive rounds even when a later review can no
+// longer re-verify (or even re-read) an earlier finding.
+type OpenFinding struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Body      string `json:"body"`
+	CommentID int64  `json:"comment_id,omitempty"`
+}
+
+// OpenFindings is the hidden carry-over payload. IncompleteHistory records
+// that the review could not recover its own prior history, so the next
+// round must reach one review further back instead of trusting this set.
+type OpenFindings struct {
+	Findings          []OpenFinding `json:"findings"`
+	IncompleteHistory bool          `json:"incomplete_history,omitempty"`
+}
+
+// openFindingsMarkerPrefix starts the hidden carry-over block. The payload
+// is JSON produced by encoding/json, which escapes '<' and '>' — so "-->"
+// can never occur inside it and the comment terminator is unambiguous.
+const openFindingsMarkerPrefix = "<!-- elyoraa-open-v1 "
+
+// RenderOpenFindingsMarker serializes the carry-over block for publication.
+func RenderOpenFindingsMarker(o OpenFindings) string {
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return ""
+	}
+	return openFindingsMarkerPrefix + string(raw) + " -->"
+}
+
+// ParseOpenFindings extracts the carry-over block from a review body.
+func ParseOpenFindings(body string) (OpenFindings, bool) {
+	var out OpenFindings
+	i := strings.Index(body, openFindingsMarkerPrefix)
+	if i < 0 {
+		return out, false
+	}
+	rest := body[i+len(openFindingsMarkerPrefix):]
+	end := strings.Index(rest, " -->")
+	if end < 0 {
+		return out, false
+	}
+	if err := json.Unmarshal([]byte(rest[:end]), &out); err != nil {
+		return out, false
+	}
+	return out, true
+}
+
 type PriorFinding struct {
 	CommentID      int64
 	ReviewID       int64
@@ -733,6 +785,10 @@ type PreviousReview struct {
 	Findings    []PriorFinding
 	Older       []PriorFinding
 	Dismissed   []PriorFinding // kept strictly for post-discovery transparency; never sent to discovery
+	// HistoryIncomplete is set when the latest review declares it could not
+	// recover its own prior history AND the preceding review's open findings
+	// could not be recovered either — the open-finding set is unknowable.
+	HistoryIncomplete bool
 }
 
 // GetPreviousReview returns the most recent bot-authored review on the PR
@@ -969,9 +1025,143 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			}
 		}
 	}
+
+	// The hidden carry-over block is authoritative for a review that has
+	// one: it captures every verified finding whether it published inline
+	// or in the body, plus still-open priors the round could not re-verify.
+	// Without it a round that fails to re-read an earlier blocker publishes
+	// only its own findings, and the NEXT round loses the original blocker.
+	bodyKey := func(path, body string) string {
+		norm := strings.ToLower(strings.Join(strings.Fields(body), " "))
+		if len(norm) > 200 {
+			norm = norm[:200]
+		}
+		return path + "\x00" + norm
+	}
+	extracted := append(append([]PriorFinding(nil), out.Findings...), out.Older...)
+	dismissedIDs := map[int64]bool{}
+	for _, d := range out.Dismissed {
+		dismissedIDs[d.CommentID] = true
+	}
+	// mergePayload converts one review's carry-over payload into prior
+	// findings, enriching entries with the fuller inline/summary extraction
+	// and routing dismissed threads into out.Dismissed.
+	mergePayload := func(payload OpenFindings, reviewID int64) []PriorFinding {
+		byID := map[int64]PriorFinding{}
+		byKey := map[string]PriorFinding{}
+		for _, f := range extracted {
+			if f.CommentID != 0 {
+				byID[f.CommentID] = f
+			}
+			byKey[bodyKey(f.Path, f.Body)] = f
+		}
+		matched := map[string]bool{}
+		var merged []PriorFinding
+		for _, e := range payload.Findings {
+			f := PriorFinding{Path: e.Path, Line: e.Line, Body: e.Body, CommentID: e.CommentID, ReviewID: reviewID}
+			if x, ok := byID[e.CommentID]; e.CommentID != 0 && ok {
+				// The inline/summary extraction carries the uncapped body and
+				// the thread metadata — prefer it, keep the marker's identity.
+				f.Body, f.Replies, f.Outdated = x.Body, x.Replies, x.Outdated
+				matched[bodyKey(x.Path, x.Body)] = true
+			} else if x, ok := byKey[bodyKey(e.Path, e.Body)]; ok {
+				f.Body, f.Replies, f.Outdated = x.Body, x.Replies, x.Outdated
+				if f.CommentID == 0 {
+					f.CommentID = x.CommentID
+				}
+				matched[bodyKey(x.Path, x.Body)] = true
+			}
+			if dm, isDismissed := dismissed[f.CommentID]; f.CommentID != 0 && isDismissed {
+				f.DismissedBy, f.DismissedAssoc, f.DismissedAt = dm.by, dm.assoc, dm.at
+				f.DismissedRev = reviewCommit[reviewID]
+				if !dismissedIDs[f.CommentID] && len(out.Dismissed) < maxFindings {
+					dismissedIDs[f.CommentID] = true
+					out.Dismissed = append(out.Dismissed, f)
+				}
+				continue
+			}
+			merged = append(merged, f)
+		}
+		// Findings the extraction recovered but the marker missed are kept:
+		// the fail-safe direction is verifying more, not less.
+		for _, x := range extracted {
+			if x.ReviewID != reviewID {
+				continue
+			}
+			k := bodyKey(x.Path, x.Body)
+			if matched[k] {
+				continue
+			}
+			dup := false
+			for _, m := range merged {
+				if bodyKey(m.Path, m.Body) == k {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				matched[k] = true
+				merged = append(merged, x)
+			}
+		}
+		return merged
+	}
+	// mergeIntoFindings dedupes additional open findings into out.Findings.
+	mergeIntoFindings := func(extra []PriorFinding) bool {
+		added := false
+		for _, f := range extra {
+			k := bodyKey(f.Path, f.Body)
+			dup := false
+			for _, m := range out.Findings {
+				if bodyKey(m.Path, m.Body) == k {
+					dup = true
+					break
+				}
+			}
+			if !dup && len(out.Findings) < maxFindings {
+				out.Findings = append(out.Findings, f)
+				added = true
+			}
+		}
+		return added
+	}
+	if payload, hasMarker := ParseOpenFindings(latest.GetBody()); hasMarker {
+		out.Findings = mergePayload(payload, latest.GetID())
+		if len(out.Findings) > maxFindings {
+			out.Findings = out.Findings[:maxFindings]
+		}
+		if payload.IncompleteHistory {
+			// The latest review could not recover its own history — reach one
+			// CHANGES_REQUESTED review further back for the still-open set.
+			var preceding *go_github.PullRequestReview
+			for _, v := range reviews[1:] {
+				if v.GetState() == "CHANGES_REQUESTED" {
+					preceding = v
+					break
+				}
+			}
+			recovered := false
+			if preceding != nil {
+				if pp, ok := ParseOpenFindings(preceding.GetBody()); ok {
+					recovered = mergeIntoFindings(mergePayload(pp, preceding.GetID()))
+				}
+				if !recovered {
+					var extra []PriorFinding
+					for _, f := range out.Older {
+						if f.ReviewID == preceding.GetID() {
+							extra = append(extra, f)
+						}
+					}
+					recovered = mergeIntoFindings(extra)
+				}
+			}
+			if !recovered {
+				out.HistoryIncomplete = true
+			}
+		}
+	}
 	return out, nil
 }
-
 
 var summaryFindingsHeadingRe = regexp.MustCompile("(?m)^### Additional verified findings")
 var summaryFindingHeaderRe = regexp.MustCompile(`(?m)^\*\*(HIGH|MEDIUM|LOW)\*\* \x{2014} `)
@@ -993,9 +1183,11 @@ func ParseSummaryFindings(body string) []PriorFinding {
 		return nil
 	}
 	section := body[loc[1]:]
-	// The section ends at the next heading, a hidden HTML marker, or EOF.
+	// The section ends only at a known footer — a finding body may itself
+	// contain "###" headings or HTML comments, and cutting there would hide
+	// every finding after it.
 	end := len(section)
-	for _, token := range []string{"\n### ", "\n<!--"} {
+	for _, token := range []string{"\n### Suggested follow-up", "\n<!-- elyoraa-"} {
 		if i := strings.Index(section, token); i >= 0 && i < end {
 			end = i
 		}

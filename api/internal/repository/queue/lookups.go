@@ -65,12 +65,19 @@ func CountStartedSince(ctx context.Context, t JobTracker, owner, repo string, si
 		switch s := t.(type) {
 		case *PostgresJobTracker:
 			n := 0
-			err := s.pool.QueryRow(ctx, "SELECT COALESCE(count, 0) FROM daily_job_counts WHERE repo_day = $1", key).Scan(&n)
+			// The scalar subquery always returns exactly one row — a plain
+			// SELECT returns zero rows before the day's first job, and the
+			// caller treats pgx.ErrNoRows as an outage that rejects everything.
+			err := s.pool.QueryRow(ctx, "SELECT COALESCE((SELECT count FROM daily_job_counts WHERE repo_day = $1), 0)", key).Scan(&n)
 			return n, err
 		case *BoltJobTracker:
 			n := 0
 			err := s.db.View(func(tx *bolt.Tx) error {
-				if v := tx.Bucket([]byte(dailyCountsBucket)).Get([]byte(key)); v != nil {
+				bkt := tx.Bucket([]byte(dailyCountsBucket))
+				if bkt == nil {
+					return nil
+				}
+				if v := bkt.Get([]byte(key)); v != nil {
 					n, _ = strconv.Atoi(string(v))
 				}
 				return nil

@@ -161,11 +161,29 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 	// nobody can use anymore. Cancel them; mentions stay untouched.
 	if action == "synchronize" {
 		pr := prEvent.GetPullRequest()
-		if repo := prEvent.GetRepo(); repo != nil {
-			if ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2); len(ownerRepo) == 2 {
-				if rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), ownerRepo[0], ownerRepo[1]); err == nil &&
-					u.repoDropReason(ownerRepo[0], ownerRepo[1], rc) == "" {
-					u.d.CancelPR(ctx, ownerRepo[0], ownerRepo[1], pr.GetNumber(), pr.GetHead().GetSHA())
+		// Cancel only the exact pre-push head: events can arrive out of
+		// order, and a late synchronize for commit B must never kill the
+		// in-flight review of newer commit C. An empty before or a
+		// before == after event carries no cancellation information.
+		beforeSHA, headSHA := prEvent.GetBefore(), pr.GetHead().GetSHA()
+		if beforeSHA != "" && beforeSHA != headSHA {
+			if repo := prEvent.GetRepo(); repo != nil {
+				if ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2); len(ownerRepo) == 2 {
+					if rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), ownerRepo[0], ownerRepo[1]); err == nil &&
+						u.repoDropReason(ownerRepo[0], ownerRepo[1], rc) == "" {
+						for _, commentID := range u.d.CancelPR(ctx, ownerRepo[0], ownerRepo[1], pr.GetNumber(), beforeSHA) {
+							if commentID == 0 {
+								continue
+							}
+							// No replacement job takes over the cancelled
+							// review's pending comment — edit it here or the
+							// "in progress" note stays on the PR forever.
+							editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.cfg.CommentTimeout)
+							_ = u.gh.EditComment(editCtx, prEvent.GetInstallation().GetID(), ownerRepo[0], ownerRepo[1], commentID,
+								"Review skipped because new commits were pushed. Re-mention me to review the current version.")
+							cancel()
+						}
+					}
 				}
 			}
 		}
@@ -794,6 +812,14 @@ func (u *WebhookUsecase) requiresDispatchAuthorization(j domain.Review, rc domai
 }
 
 func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review, evt *domain.WebhookEvent, rc domain.RepoConfig) (domain.Review, error) {
+	// Pre-admission intake checks (tracker reads, rate limiting, the daily
+	// cap, audit writes) are detached from the webhook HTTP request: GitHub
+	// may already have hung up, and a dead socket must never break admission
+	// of a job the human just asked for. Bounded so a stuck database cannot
+	// hang the intake goroutine forever either.
+	ctx, stopIntake := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer stopIntake()
+
 	// WORKSPACE_BASE is the repo registry: only pre-cloned repos are served.
 	// Webhooks for anything else are acknowledged and dropped silently —
 	// no pending comment, no queue slot. Registration is a manual
@@ -993,7 +1019,10 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 	syncJobRuntimeFields(u.d, job)
 
-	if !u.q.Submit(enqueueCtx, *job) {
+	submitCtx, stopSubmit := context.WithTimeout(context.Background(), 15*time.Second)
+	submitted := u.q.Submit(submitCtx, *job)
+	stopSubmit()
+	if !submitted {
 		slog.Warn("queue full, dropping job", "job", job.JobKey)
 		rollbackUnqueuedJob(u.gh, u.cfg, job)
 		if job.PendingCommentID == 0 && job.TriggerKind != "" {

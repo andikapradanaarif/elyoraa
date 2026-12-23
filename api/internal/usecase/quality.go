@@ -48,17 +48,22 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 			byIndex[i] = got
 		}
 	}
+	renames := buildRenameMap(files)
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
 		if got, ok := byIndex[i]; ok {
 			pf.Status, pf.Evidence = got.Status, got.Evidence
-		} else if i < len(rec.PriorFindings) && rec.PriorFindings[i].PriorIndex == nil && validStatus(rec.PriorFindings[i].Status) {
+		} else if i < len(rec.PriorFindings) && rec.PriorFindings[i].PriorIndex == nil && validStatus(rec.PriorFindings[i].Status) &&
+			canonicalPath(rec.PriorFindings[i].Path, renames) == canonicalPath(f.Path, renames) {
+			// Indexless positional fallback is only trusted when the entry
+			// agrees on the file: a moved line still matches, but a status
+			// reported for a different path can never be evidence about
+			// this finding — mismatching files stay fail-closed unclear.
 			pf.Status, pf.Evidence = rec.PriorFindings[i].Status, rec.PriorFindings[i].Evidence
 		}
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}
-	renames := buildRenameMap(files)
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
 		// Same lightweight schema check as the fresh pass. An invalid extra

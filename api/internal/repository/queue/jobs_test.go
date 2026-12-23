@@ -245,11 +245,16 @@ func TestDailyCapCountsRepeatRuns(t *testing.T) {
 	// overwritten, but the daily cap must still count every start.
 	tr := NewMemoryJobTracker(100)
 	ctx := t.Context()
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	// Before the day's first job the counter reads a clean zero — never an
+	// error, since the caller fails closed and would reject everything.
+	if n, err := CountStartedSince(ctx, tr, "o", "r", midnight); err != nil || n != 0 {
+		t.Fatalf("unseen repo/day: got (%d, %v), want (0, nil)", n, err)
+	}
 	j := domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "same", JobKey: "o/r/7/same"}
 	for i := 0; i < 3; i++ {
 		tr.Started(ctx, j)
 	}
-	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	n, err := CountStartedSince(ctx, tr, "o", "r", midnight)
 	if err != nil {
 		t.Fatal(err)
