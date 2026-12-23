@@ -200,72 +200,26 @@ func dbTimeout() (context.Context, context.CancelFunc) {
 // queued. The read, the ownership transfer, and the superseded check happen
 // in one transaction: a superseding TryStart committing between separate
 // statements must not leave this instance believing it still owns the slot.
-func (d *PostgresDedup) BindCancel(j domain.Review, cancel context.CancelFunc) bool {
-	ctx, release := dbTimeout()
-	defer release()
-
-	tx, err := d.pool.Begin(ctx)
+func (d *PostgresDedup) BindCancel(j domain.Review, cancel context.CancelFunc) (bool, error) {
+	// The claim check is a database round-trip: a transient outage must
+	// never collapse into "superseded" and silently kill a healthy job.
+	// Retry briefly, then surface the error so the worker fails loudly.
+	var owned bool
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			<-time.After([2]time.Duration{250 * time.Millisecond, time.Second}[attempt-1])
+		}
+		owned, err = d.bindCancelClaim(j)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
-		slog.Error("dedup bindcancel: begin", "error", err)
-		return false
+		return false, err
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-
-	var deliveryID string
-	var superseded bool
-	scanErr := tx.QueryRow(ctx,
-		`SELECT delivery_id, superseded FROM job_claims WHERE job_key = $1 FOR UPDATE`,
-		j.JobKey).Scan(&deliveryID, &superseded)
-	switch {
-	case errors.Is(scanErr, pgx.ErrNoRows):
-		// Job recovered from the queue after a restart — no claim row
-		// survives (or the owner crashed). Re-register so a future
-		// supersede still finds it. RowsAffected matters here too: a
-		// concurrent TryStart committing between the SELECT and this INSERT
-		// owns the row now — binding anyway would attach this stale worker's
-		// cancel funcs to a slot owned by a different delivery.
-		payload, _ := json.Marshal(j)
-		tag, err := tx.Exec(ctx, `
-			INSERT INTO job_claims (job_key, owner, repo, pr_number, job_type,
-				delivery_id, origin, payload, pending_comment_id, instance)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-			ON CONFLICT (job_key) DO NOTHING`,
-			j.JobKey, j.Owner, j.Repo, j.PRNumber, j.Type, j.DeliveryID,
-			j.Origin, payload, j.PendingCommentID, d.instance)
-		if err != nil {
-			slog.Error("dedup bindcancel: re-register", "error", err)
-			return false
-		}
-		if tag.RowsAffected() == 0 {
-			return false
-		}
-	case scanErr != nil:
-		slog.Error("dedup bindcancel: read", "error", scanErr)
-		return false
-	case superseded || (deliveryID != "" && j.DeliveryID != "" && deliveryID != j.DeliveryID):
-		return false
-	default:
-		// The worker binding is the process that runs the job — take claim
-		// ownership so THIS replica's watcher sees supersede flags for it.
-		// (The TryStart replica only held the claim across the enqueue
-		// window.) RowsAffected matters: if the row stopped matching between
-		// the read and the write, the slot is no longer ours.
-		tag, err := tx.Exec(ctx, `
-			UPDATE job_claims SET instance = $2
-			WHERE job_key = $1 AND NOT superseded
-			  AND (delivery_id = '' OR $3 = '' OR delivery_id = $3)`,
-			j.JobKey, d.instance, j.DeliveryID)
-		if err != nil {
-			slog.Error("dedup bindcancel: claim ownership", "error", err)
-			return false
-		}
-		if tag.RowsAffected() == 0 {
-			return false
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		slog.Error("dedup bindcancel: commit", "error", err)
-		return false
+	if !owned {
+		return false, nil
 	}
 
 	d.mu.Lock()
@@ -292,7 +246,117 @@ func (d *PostgresDedup) BindCancel(j domain.Review, cancel context.CancelFunc) b
 		d.running[j.JobKey] = st
 	}
 	st.cancels = append(st.cancels, cancel)
-	return true
+	return true, nil
+}
+
+// bindCancelClaim performs the transactional claim verification. (false,
+// nil) means the claim is genuinely superseded or owned by another
+// delivery; any database failure is an error, never a supersession signal.
+func (d *PostgresDedup) bindCancelClaim(j domain.Review) (bool, error) {
+	ctx, release := dbTimeout()
+	defer release()
+
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var deliveryID string
+	var superseded bool
+	scanErr := tx.QueryRow(ctx,
+		`SELECT delivery_id, superseded FROM job_claims WHERE job_key = $1 FOR UPDATE`,
+		j.JobKey).Scan(&deliveryID, &superseded)
+	switch {
+	case errors.Is(scanErr, pgx.ErrNoRows):
+		// Job recovered from the queue after a restart — no claim row
+		// survives (or the owner crashed). Re-register so a future
+		// supersede still finds it. RowsAffected matters here too: a
+		// concurrent TryStart committing between the SELECT and this INSERT
+		// owns the row now — binding anyway would attach this stale worker's
+		// cancel funcs to a slot owned by a different delivery.
+		payload, _ := json.Marshal(j)
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO job_claims (job_key, owner, repo, pr_number, job_type,
+				delivery_id, origin, payload, pending_comment_id, instance)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT (job_key) DO NOTHING`,
+			j.JobKey, j.Owner, j.Repo, j.PRNumber, j.Type, j.DeliveryID,
+			j.Origin, payload, j.PendingCommentID, d.instance)
+		if err != nil {
+			return false, fmt.Errorf("re-register: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return false, nil
+		}
+	case scanErr != nil:
+		return false, fmt.Errorf("read: %w", scanErr)
+	case superseded || (deliveryID != "" && j.DeliveryID != "" && deliveryID != j.DeliveryID):
+		return false, nil
+	default:
+		// The worker binding is the process that runs the job — take claim
+		// ownership so THIS replica's watcher sees supersede flags for it.
+		// (The TryStart replica only held the claim across the enqueue
+		// window.) RowsAffected matters: if the row stopped matching between
+		// the read and the write, the slot is no longer ours.
+		tag, err := tx.Exec(ctx, `
+			UPDATE job_claims SET instance = $2
+			WHERE job_key = $1 AND NOT superseded
+			  AND (delivery_id = '' OR $3 = '' OR delivery_id = $3)`,
+			j.JobKey, d.instance, j.DeliveryID)
+		if err != nil {
+			return false, fmt.Errorf("claim ownership: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return false, nil
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit: %w", err)
+	}
+	return true, nil
+}
+
+// CancelPR supersedes every in-flight non-respond claim for the PR whose
+// head is stale after a push. The watcher propagates the cancellation to
+// whichever replica owns each claim; claims on this replica are cancelled
+// immediately. Respond jobs are untouched — a mid-run mention answer is
+// still useful — and no new review is enqueued: pushes never auto-review.
+func (d *PostgresDedup) CancelPR(ctx context.Context, owner, repo string, prNumber int, exceptHeadSHA string) {
+	exceptKey := JobKey(owner, repo, prNumber, exceptHeadSHA)
+	queryCtx, release := dbTimeout()
+	rows, err := d.pool.Query(queryCtx, `
+		UPDATE job_claims SET superseded = true, superseded_at = now()
+		WHERE owner = $1 AND repo = $2 AND pr_number = $3
+		  AND job_key <> $4 AND job_key NOT LIKE 'respond/%' AND NOT superseded
+		RETURNING job_key`, owner, repo, prNumber, exceptKey)
+	release()
+	if err != nil {
+		slog.Error("dedup cancelpr: supersede", "error", err)
+		return
+	}
+	var keys []string
+	for rows.Next() {
+		var k string
+		if rows.Scan(&k) == nil {
+			keys = append(keys, k)
+		}
+	}
+	rows.Close()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for key, st := range d.running {
+		if st.job.IsRespond() || st.job.Owner != owner || st.job.Repo != repo ||
+			st.job.PRNumber != prNumber || st.job.HeadSHA == exceptHeadSHA {
+			continue
+		}
+		for _, c := range st.cancels {
+			c()
+		}
+		delete(d.running, key)
+	}
+	_ = keys // the local sweep above covers this replica; the watcher the rest
 }
 
 // Done releases the claim. A superseded instance must not clear the

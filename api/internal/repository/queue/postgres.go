@@ -350,6 +350,14 @@ func (t *PostgresJobTracker) Enqueued(ctx context.Context, j domain.Review) {
 
 func (t *PostgresJobTracker) Started(ctx context.Context, j domain.Review) {
 	t.upsert(ctx, j, false, `status = '`+JobStatusProcessing+`', started_at = now(), instance = $3, updated_at = now()`, t.instance)
+	// The monotonic daily counter counts every start — repeat runs of one
+	// SHA overwrite the same job_records row but must still consume budget.
+	if _, err := t.pool.Exec(ctx, `
+		INSERT INTO daily_job_counts (repo_day, count) VALUES ($1, 1)
+		ON CONFLICT (repo_day) DO UPDATE SET count = daily_job_counts.count + 1`,
+		RepoDayKey(j.Owner, j.Repo, time.Now().UTC())); err != nil {
+		slog.Warn("daily job counter unavailable", "error", err)
+	}
 }
 
 func (t *PostgresJobTracker) Completed(ctx context.Context, j domain.Review, attempts int) {

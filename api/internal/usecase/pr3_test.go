@@ -581,3 +581,68 @@ func TestFitReviewBodyProtectsFindings(t *testing.T) {
 		}
 	}
 }
+
+// LEFT-side verification must read the file at the true merge-base, not
+// the moving base-branch tip: content the PR actually branched from
+// verifies even after the base branch rewrote those lines.
+func TestLeftVerificationUsesMergeBase(t *testing.T) {
+	worktree := t.TempDir()
+	runGit(t, worktree, "init", "-b", "main")
+	runGit(t, worktree, "config", "user.email", "fixture@example.com")
+	runGit(t, worktree, "config", "user.name", "fixture")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(worktree, "x.go"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, worktree, "add", "x.go")
+	}
+	sha := func() string {
+		t.Helper()
+		out, err := exec.Command("git", "-C", worktree, "rev-parse", "HEAD").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	// Merge-base: the line the finding targets.
+	write("package x\n\nfunc fragile() int { return call() }\n")
+	runGit(t, worktree, "commit", "-m", "merge base")
+	mergeBase := sha()
+	// Base tip moves on: the line no longer exists here.
+	write("package x\n\nfunc fragile() int { return rewritten() }\n")
+	runGit(t, worktree, "commit", "-m", "base moved")
+	baseTip := sha()
+	// The PR head is the merge-base plus its own change.
+	runGit(t, worktree, "checkout", "-b", "pr", mergeBase)
+	write("package x\n\nfunc fragile() int { return call() }\n\nfunc added() {}\n")
+	runGit(t, worktree, "commit", "-m", "pr work")
+
+	pr := &github.PRInfo{
+		BaseSHA: baseTip, MergeBaseSHA: mergeBase,
+		Files: []*github.FileInfo{
+			{Path: "x.go", Patch: "@@ -3 +3 @@ func fragile() int { return call() }\n+func added() {}"},
+		},
+	}
+	finding := domain.Comment{
+		Path: "x.go", Line: 3, Side: "LEFT", Severity: "high",
+		Body:       "call() now returns an error the caller ignores",
+		CodeAnchor: "func fragile() int { return call() }",
+	}
+	plan := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{finding})
+	if len(plan.Unresolved) != 0 {
+		t.Fatalf("merge-base line unverified: %+v", plan.Unresolved)
+	}
+	if len(plan.Summary)+len(plan.Inline) == 0 {
+		t.Fatalf("merge-base finding resolved nowhere: %+v", plan)
+	}
+
+	// Without the merge-base the same finding CANNOT verify — the base tip
+	// rewrote the line — proving the resolution above came from the
+	// merge-base and not the tip.
+	pr.MergeBaseSHA = ""
+	plan = resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{finding})
+	if len(plan.Unresolved) == 0 {
+		t.Fatalf("tip-only verification should fail for rewritten lines: %+v", plan)
+	}
+}

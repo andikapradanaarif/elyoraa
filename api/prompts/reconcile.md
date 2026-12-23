@@ -31,6 +31,8 @@ A new review just ran on the CURRENT code and produced these comments (the fresh
 
 ## Task
 
+Report ONE `prior_findings_status` entry per supplied finding, each carrying its zero-based `"prior_index"` matching the input list order — the index is the finding's identity. The reported path/line should reflect where the defect lives NOW; a moved line number never makes the status invalid.
+
 For EACH previous finding:
 
 1. Trace the CURRENT code in the worktree — the diff may have moved or changed lines, or a file may have been renamed. Open the files; do not guess.
@@ -51,6 +53,7 @@ Return a JSON block inside ` ```json ` fences with this exact shape:
 {
 	"prior_findings_status": [
 		{
+			"prior_index": 0,
 			"path": "path/of/prior/finding.go",
 			"line": 42,
 			"status": "fixed|still_present|unclear",

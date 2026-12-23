@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -120,8 +119,6 @@ func (u *WebhookUsecase) Handle(ctx context.Context, body []byte, signature stri
 		return u.handlePullRequestReviewComment(ctx, deliveryID, body)
 	case "issues":
 		return u.handleIssues(ctx, deliveryID, body)
-	case "reaction":
-		return u.handleReaction(ctx, deliveryID, body)
 	default:
 		_ = u.store.Record(ctx, &domain.WebhookEvent{
 			DeliveryID: deliveryID,
@@ -159,7 +156,22 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 
 	action := prEvent.GetAction()
 	// Only review when a PR is opened, reopened, or marked ready for review.
-	// synchronize (new pushes) is ignored unless the author explicitly requests a rereview.
+	// synchronize (new pushes) never enqueues — but it DOES obsolete every
+	// in-flight review of the pre-push head: those tokens burn for a verdict
+	// nobody can use anymore. Cancel them; mentions stay untouched.
+	if action == "synchronize" {
+		pr := prEvent.GetPullRequest()
+		if repo := prEvent.GetRepo(); repo != nil {
+			if ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2); len(ownerRepo) == 2 {
+				if rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), ownerRepo[0], ownerRepo[1]); err == nil &&
+					u.repoDropReason(ownerRepo[0], ownerRepo[1], rc) == "" {
+					u.d.CancelPR(ctx, ownerRepo[0], ownerRepo[1], pr.GetNumber(), pr.GetHead().GetSHA())
+				}
+			}
+		}
+		_ = u.store.Record(ctx, u.prWebhookEvent(deliveryID, prEvent, body, "ignored", ""))
+		return domain.Review{}, nil
+	}
 	if action != "opened" && action != "reopened" && action != "ready_for_review" {
 		_ = u.store.Record(ctx, u.prWebhookEvent(deliveryID, prEvent, body, "ignored", ""))
 		return domain.Review{}, nil
@@ -923,7 +935,13 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		_ = u.store.Record(ctx, evt)
 	}
 
-	jobCtx, job, ok := u.d.TryStart(ctx, review)
+	// Admission must outlive the webhook HTTP request: GitHub closes the
+	// connection after its own timeout, and a request-scoped parent would
+	// cancel the durable queue Put or the visibility writes mid-flight —
+	// dropping a job the human just asked for, or worse, falsely reporting
+	// "queue full". The job context's cancellation channel is supersession
+	// (explicit cancel), never the HTTP lifecycle.
+	jobCtx, job, ok := u.d.TryStart(context.Background(), review)
 	if !ok {
 		_ = u.store.UpdateStatus(ctx, review.DeliveryID, "dropped", "duplicate review in flight")
 		slog.Info("skipping duplicate review", "job", review.JobKey)
@@ -948,13 +966,19 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 	ctx = jobCtx
 
+	// Post-admission writes run on a detached bounded context: they must
+	// finish even when the webhook caller is already gone, but never hang
+	// the intake goroutine forever.
+	enqueueCtx, stopEnqueue := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer stopEnqueue()
+
 	// Complete all enqueue-time visibility writes before durable queue
 	// admission. The queued payload must already carry the ack reaction,
 	// fallback pending comment, and Check Run identifiers; workers must never
 	// receive zero values merely because they picked the job up quickly.
-	hasCheck := queueStatus(ctx, u.gh, u.cfg, job)
+	hasCheck := queueStatus(enqueueCtx, u.gh, u.cfg, job)
 	if job.TriggerKind != "" {
-		u.acknowledgeMention(ctx, job)
+		u.acknowledgeMention(enqueueCtx, job)
 	}
 	if job.PendingCommentID == 0 && wantQueuedComment(u.cfg, job, hasCheck) {
 		pendingCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
@@ -969,7 +993,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 	syncJobRuntimeFields(u.d, job)
 
-	if !u.q.Submit(ctx, *job) {
+	if !u.q.Submit(enqueueCtx, *job) {
 		slog.Warn("queue full, dropping job", "job", job.JobKey)
 		rollbackUnqueuedJob(u.gh, u.cfg, job)
 		if job.PendingCommentID == 0 && job.TriggerKind != "" {
@@ -982,7 +1006,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 
 	if job.TriggerKind != "" {
 		if job.AckState == "deferred" {
-			u.postDeferredInlineAck(ctx, job)
+			u.postDeferredInlineAck(enqueueCtx, job)
 			syncJobRuntimeFields(u.d, job)
 		}
 		if u.metrics != nil {
@@ -992,7 +1016,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		u.metrics.IncMentionAck("check")
 	}
 
-	_ = u.store.UpdateStatus(ctx, review.DeliveryID, "queued", "")
+	_ = u.store.UpdateStatus(enqueueCtx, review.DeliveryID, "queued", "")
 	return *job, nil
 }
 
@@ -1449,86 +1473,6 @@ func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, bo
 		Action: action, Owner: owner, Repo: repoName, PRNumber: issue.GetNumber(),
 		Status: "received", Payload: body, ReceivedAt: time.Now(),
 	}, rc)
-}
-
-// handleReaction records 👍/👎 (and other) reactions left on the bot's own
-// comments — the quality-feedback signal. Only counts reactions whose subject
-// comment was authored by this app (login "{bot}[bot]" or an elyoraa marker
-// in the body), so reactions on arbitrary comments don't pollute the metric.
-// Events are recorded in the audit log too, which is what replay fixtures
-// read from.
-func (u *WebhookUsecase) handleReaction(ctx context.Context, deliveryID string, body []byte) (domain.Review, error) {
-	// The reaction event's subject key varies by what was reacted to
-	// (comment, pull_request_review_comment, pull_request_review, …) — parse
-	// the shared shape instead of the typed event.
-	var ev struct {
-		Action   string               `json:"action"`
-		PR       struct{ Number int } `json:"pull_request"`
-		Issue    struct{ Number int } `json:"issue"`
-		Reaction struct {
-			Content string `json:"content"`
-			User    struct {
-				Login string `json:"login"`
-			} `json:"user"`
-		} `json:"reaction"`
-		Repository struct {
-			FullName string `json:"full_name"`
-		} `json:"repository"`
-	}
-	if err := json.Unmarshal(body, &ev); err != nil {
-		return domain.Review{}, fmt.Errorf("parse reaction: %w", err)
-	}
-	type subject struct {
-		ID       int64  `json:"id"`
-		ReviewID int64  `json:"pull_request_review_id"`
-		Body     string `json:"body"`
-		User     struct {
-			Login string `json:"login"`
-		} `json:"user"`
-	}
-	var raw map[string]json.RawMessage
-	_ = json.Unmarshal(body, &raw)
-	botSubject := false
-	for _, key := range []string{"comment", "pull_request_review_comment", "pull_request_review", "issue", "discussion"} {
-		var s subject
-		if json.Unmarshal(raw[key], &s) != nil || s.User.Login == "" {
-			continue
-		}
-		if strings.EqualFold(s.User.Login, u.cfg.BotHandle+"[bot]") {
-			botSubject = true
-			if key == "pull_request_review" {
-				s.ReviewID = s.ID
-			}
-			if s.ID != 0 && u.q != nil && deliveryID != "" {
-				event, _ := json.Marshal(map[string]any{"repo": ev.Repository.FullName, "pr": max(ev.PR.Number, ev.Issue.Number), "comment_id": s.ID, "review_id": s.ReviewID, "reaction": ev.Reaction.Content, "action": ev.Action})
-				if _, _, e := u.q.Journal().Reserve(ctx, "reaction:"+deliveryID, string(event)); e != nil {
-					slog.Warn("reaction journal unavailable", "error", e)
-				}
-			}
-			break
-		}
-		if strings.Contains(s.Body, "<!-- elyoraa") {
-			botSubject = true
-		}
-	}
-	status := "ignored"
-	err := ""
-	if !botSubject {
-		err = "reaction not on a bot comment"
-	} else {
-		status = "received"
-		if u.metrics != nil {
-			u.metrics.IncReaction(ev.Reaction.Content, ev.Action)
-		}
-		slog.Info("reaction on bot comment",
-			"reaction", ev.Reaction.Content, "action", ev.Action,
-			"user", ev.Reaction.User.Login, "repo", ev.Repository.FullName)
-	}
-	_ = u.store.Record(ctx, &domain.WebhookEvent{
-		DeliveryID: deliveryID, EventType: "reaction", Action: ev.Action,
-		Status: status, Error: err, Payload: body, ReceivedAt: time.Now(),
-	})
-	return domain.Review{}, nil
 }
 
 // ErrJobNotFound is returned when a job key has no tracked record.

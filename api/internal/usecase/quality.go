@@ -19,14 +19,42 @@ type recheckedComment struct {
 // canonical path, line, and normalized text — everything semantic is the
 // reconcile model's explicit responsibility (it is told what phase 1 found).
 func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) {
+	// Match each status entry to its prior finding by prior_index — the
+	// finding's identity — since a defect's line number legitimately moves
+	// between revisions. Duplicate or out-of-range indices are rejected
+	// (the entry is ignored, leaving the finding fail-closed unclear), and
+	// entries without an index fall back to positional matching. A valid
+	// status is never dropped merely because the model reported the moved
+	// line; the original path/line stays the canonical published identity.
+	validStatus := func(s string) bool {
+		return s == "fixed" || s == "still_present" || s == "unclear"
+	}
+	claims := map[int]int{}
+	for _, got := range rec.PriorFindings {
+		if got.PriorIndex != nil {
+			claims[*got.PriorIndex]++
+		}
+	}
+	byIndex := map[int]domain.PriorFindingStatus{}
+	for _, got := range rec.PriorFindings {
+		if got.PriorIndex == nil || !validStatus(got.Status) {
+			continue
+		}
+		i := *got.PriorIndex
+		if i < 0 || i >= len(prev.Findings) || claims[i] != 1 {
+			continue
+		}
+		if _, taken := byIndex[i]; !taken {
+			byIndex[i] = got
+		}
+	}
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
-		if i < len(rec.PriorFindings) {
-			got := rec.PriorFindings[i]
-			if got.Path == f.Path && got.Line == f.Line && (got.Status == "fixed" || got.Status == "still_present" || got.Status == "unclear") {
-				pf = got
-			}
+		if got, ok := byIndex[i]; ok {
+			pf.Status, pf.Evidence = got.Status, got.Evidence
+		} else if i < len(rec.PriorFindings) && rec.PriorFindings[i].PriorIndex == nil && validStatus(rec.PriorFindings[i].Status) {
+			pf.Status, pf.Evidence = rec.PriorFindings[i].Status, rec.PriorFindings[i].Evidence
 		}
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}

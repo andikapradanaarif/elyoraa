@@ -99,18 +99,6 @@ func (r *Registry) IncGateVerdict(verdict string) {
 	r.incLabeled("elyoraa_gate_verdicts_total", "verdict", verdict)
 }
 
-// IncReaction records a reaction left on one of the bot's comments:
-// elyoraa_reactions_total{reaction="+1",action="created"}.
-func (r *Registry) IncReaction(reaction, action string) {
-	if reaction == "" {
-		reaction = "unknown"
-	}
-	if action == "" {
-		action = "unknown"
-	}
-	r.incLabeled("elyoraa_reactions_total", "reaction", reaction, "action", action)
-}
-
 func (r *Registry) incLabeled(name string, kv ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

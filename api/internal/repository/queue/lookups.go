@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -49,7 +50,39 @@ func ThreadRecords(ctx context.Context, t JobTracker, owner, repo string, number
 	return out
 }
 
+// RepoDayKey is the monotonic daily counter key: owner/repo/YYYY-MM-DD in
+// UTC. Repeat runs of one SHA share a job key and overwrite one record —
+// only this counter sees every start.
+func RepoDayKey(owner, repo string, day time.Time) string {
+	return owner + "/" + repo + "/" + day.UTC().Format("2006-01-02")
+}
+
 func CountStartedSince(ctx context.Context, t JobTracker, owner, repo string, since time.Time) (int, error) {
+	// The monotonic counter is day-granular; use it whenever the window is
+	// exactly "today so far", which is what the daily cap asks about.
+	if midnight := time.Now().UTC().Truncate(24 * time.Hour); since.Equal(midnight) {
+		key := RepoDayKey(owner, repo, since)
+		switch s := t.(type) {
+		case *PostgresJobTracker:
+			n := 0
+			err := s.pool.QueryRow(ctx, "SELECT COALESCE(count, 0) FROM daily_job_counts WHERE repo_day = $1", key).Scan(&n)
+			return n, err
+		case *BoltJobTracker:
+			n := 0
+			err := s.db.View(func(tx *bolt.Tx) error {
+				if v := tx.Bucket([]byte(dailyCountsBucket)).Get([]byte(key)); v != nil {
+					n, _ = strconv.Atoi(string(v))
+				}
+				return nil
+			})
+			return n, err
+		case *MemoryJobTracker:
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.dailyCounts[key], nil
+		}
+	}
+
 	n := 0
 	switch s := t.(type) {
 	case *PostgresJobTracker:

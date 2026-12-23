@@ -169,11 +169,11 @@ func TestPostgresDedup_BindCancelRejectsSuperseded(t *testing.T) {
 	db.TryStart(ctx, newer)
 
 	// The stale instance's worker waking up must not bind.
-	if da.BindCancel(old, func() {}) {
+	if bound, _ := da.BindCancel(old, func() {}); bound {
 		t.Fatal("superseded instance must not bind")
 	}
 	// The new instance binds fine.
-	if !db.BindCancel(newer, func() {}) {
+	if bound, _ := db.BindCancel(newer, func() {}); !bound {
 		t.Fatal("current owner should bind")
 	}
 }
@@ -244,7 +244,7 @@ func TestPostgresPublicationOwnership(t *testing.T) {
 	if _, _, ok := d.TryStart(ctx, j); !ok || !q.Put(ctx, j) {
 		t.Fatal("could not enqueue owned test job")
 	}
-	if _, ok := q.Next(ctx); !ok || !d.BindCancel(j, cancel) {
+	if _, ok := q.Next(ctx); !ok || func() bool { b, _ := d.BindCancel(j, cancel); return b }() {
 		t.Fatal("could not claim owned test job")
 	}
 	if owned, err := d.OwnsPublication(ctx, j); err != nil || !owned {
@@ -278,7 +278,7 @@ func TestPostgresDedup_BindCancelRecoveryRejectsTakeover(t *testing.T) {
 		j.Origin, payload, 0, "inst-2"); err != nil {
 		t.Fatal(err)
 	}
-	if d.BindCancel(j, func() {}) {
+	if bound, _ := d.BindCancel(j, func() {}); bound {
 		t.Fatal("stale delivery bound onto a claim owned by another delivery")
 	}
 }
@@ -340,7 +340,7 @@ func TestPostgresDedup_BindReplacementCancelsStaleLocal(t *testing.T) {
 	if !ok {
 		t.Fatal("initial claim")
 	}
-	if !da.BindCancel(oldJob, func() {}) {
+	if bound, _ := da.BindCancel(oldJob, func() {}); !bound {
 		t.Fatal("initial bind")
 	}
 
@@ -352,7 +352,7 @@ func TestPostgresDedup_BindReplacementCancelsStaleLocal(t *testing.T) {
 
 	// A's watcher has not polled: d-old is still in A's local map. A spare
 	// worker on A claims the replacement queue row and binds.
-	if !da.BindCancel(repl, func() {}) {
+	if bound, _ := da.BindCancel(repl, func() {}); !bound {
 		t.Fatal("replacement bind rejected — the review would never run anywhere")
 	}
 	// Binding the replacement IS the supersession: the stale run is cancelled

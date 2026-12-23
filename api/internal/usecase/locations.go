@@ -91,6 +91,26 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 		}
 		canon := canonicalPath(c.Path, renames)
 		f, ok := byPath[canon]
+		if !ok && !crushSensitivePath(canon) {
+			// A finding on a file the PR does not touch can still be a real
+			// defect the PR causes — an unchanged caller broken by a changed
+			// callee. Verify the line and anchor against the pinned worktree:
+			// genuine caller breakage publishes summary-only, unverifiable
+			// claims stay unresolved. Never inline: unchanged files have no
+			// diff position.
+			if side := strings.ToUpper(strings.TrimSpace(c.Side)); side == "" || side == "RIGHT" {
+				if _, verified := verifyWorktreeLine(worktree, canon, c.Line, c.CodeAnchor); verified {
+					rf.Result, rf.Method = locVerifiedSummaryOnly, "unchanged_file_verified"
+					rf.Resolved.Path = canon
+					rf.Resolved.Side = "RIGHT"
+					rf.Diagnostic.ResolvedPath, rf.Diagnostic.ResolvedLine = canon, c.Line
+					rf.Diagnostic.Result, rf.Diagnostic.Method = "summary_only", "unchanged_file_verified"
+					plan.Summary = append(plan.Summary, rf.Resolved)
+					plan.All = append(plan.All, rf)
+					continue
+				}
+			}
+		}
 		if !ok || crushSensitivePath(canon) || (f != nil && protectedPatch(f)) {
 			rf.Result = locInvalidPath
 			rf.ReasonDetail = fmt.Sprintf("path %q is not a reviewable file in the current PR manifest", c.Path)
@@ -152,14 +172,20 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 			if strings.TrimSpace(c.CodeAnchor) != "" {
 				method = "worktree_anchor"
 			}
-		} else if side == "LEFT" && worktree != "" && reviewSHA.MatchString(pr.BaseSHA) {
-			path := canon
-			if f.PreviousPath != "" {
-				path = f.PreviousPath
+		} else if side == "LEFT" && worktree != "" {
+			baseSHA := pr.BaseSHA
+			if reviewSHA.MatchString(pr.MergeBaseSHA) {
+				baseSHA = pr.MergeBaseSHA
 			}
-			repo := crushRepo{root: worktree}
-			if source, err := repo.modelGit(ctx, []string{"show", pr.BaseSHA + ":" + path}); err == nil && len(source) <= 2<<20 {
-				lineCount, verified = verifySourceLine(source, c.Line, c.CodeAnchor)
+			if reviewSHA.MatchString(baseSHA) {
+				path := canon
+				if f.PreviousPath != "" {
+					path = f.PreviousPath
+				}
+				repo := crushRepo{root: worktree}
+				if source, err := repo.modelGit(ctx, []string{"show", baseSHA + ":" + path}); err == nil && len(source) <= 2<<20 {
+					lineCount, verified = verifySourceLine(source, c.Line, c.CodeAnchor)
+				}
 			}
 			method = "base_source"
 		}

@@ -89,9 +89,74 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 	if len(review.PriorFindings) != 4 {
 		t.Fatal(review.PriorFindings)
 	}
-	for i, want := range []string{"still_present", "fixed", "unclear", "unclear"} {
+	// Positional fallback (entries without prior_index) matches by position
+	// alone — the index is the identity, so even a confused path report does
+	// not invalidate the status. Finding 4 has no entry at all: unclear.
+	for i, want := range []string{"still_present", "fixed", "fixed", "unclear"} {
 		if review.PriorFindings[i].Status != want {
-			t.Fatal(review.PriorFindings)
+			t.Fatalf("position %d: got %+v", i, review.PriorFindings)
+		}
+	}
+	// Canonical identity is always the original finding's path/line.
+	for i, pf := range review.PriorFindings {
+		if pf.Path != prev.Findings[i].Path || pf.Line != prev.Findings[i].Line {
+			t.Fatalf("canonical identity rewritten: %+v", pf)
+		}
+	}
+}
+
+func TestRecheckMatchesByPriorIndex(t *testing.T) {
+	ptr := func(i int) *int { return &i }
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "a.go", Line: 10}, {Path: "b.go", Line: 20}}}
+	review := &domain.Output{}
+
+	// The defect moved from line 10 to line 42: the model reports the NEW
+	// line. With prior_index the status still lands on the right finding —
+	// a moved line never invalidates verification.
+	rec := &reconcileOutput{PriorFindings: []domain.PriorFindingStatus{
+		{PriorIndex: ptr(1), Path: "b.go", Line: 77, Status: "fixed", Evidence: "guard added"},
+		{PriorIndex: ptr(0), Path: "a.go", Line: 42, Status: "still_present", Evidence: "unchecked err"},
+	}}
+	mergeRecheckWithFiles(prev, review, rec, nil)
+	if len(review.PriorFindings) != 2 {
+		t.Fatal(review.PriorFindings)
+	}
+	if review.PriorFindings[0].Status != "still_present" || review.PriorFindings[0].Line != 10 || review.PriorFindings[0].Path != "a.go" {
+		t.Fatalf("moved-line status lost or identity rewritten: %+v", review.PriorFindings[0])
+	}
+	if review.PriorFindings[0].Evidence != "unchecked err" {
+		t.Fatalf("evidence dropped: %+v", review.PriorFindings[0])
+	}
+	if review.PriorFindings[1].Status != "fixed" || review.PriorFindings[1].Line != 20 {
+		t.Fatalf("second finding mismatched: %+v", review.PriorFindings[1])
+	}
+
+	// Out-of-range and duplicate indices are rejected — the affected
+	// findings stay fail-closed unclear rather than trusting confusion.
+	review = &domain.Output{}
+	rec = &reconcileOutput{PriorFindings: []domain.PriorFindingStatus{
+		{PriorIndex: ptr(0), Path: "a.go", Line: 10, Status: "fixed"},
+		{PriorIndex: ptr(0), Path: "a.go", Line: 10, Status: "still_present"},
+		{PriorIndex: ptr(5), Path: "b.go", Line: 20, Status: "fixed"},
+		{PriorIndex: ptr(-1), Path: "b.go", Line: 20, Status: "fixed"},
+	}}
+	mergeRecheckWithFiles(prev, review, rec, nil)
+	for _, pf := range review.PriorFindings {
+		if pf.Status != "unclear" {
+			t.Fatalf("duplicate/out-of-range index trusted: %+v", pf)
+		}
+	}
+
+	// Invalid status strings never survive regardless of indexing.
+	review = &domain.Output{}
+	rec = &reconcileOutput{PriorFindings: []domain.PriorFindingStatus{
+		{PriorIndex: ptr(0), Path: "a.go", Line: 10, Status: "dismissed"},
+		{PriorIndex: ptr(1), Path: "b.go", Line: 20, Status: "gone"},
+	}}
+	mergeRecheckWithFiles(prev, review, rec, nil)
+	for _, pf := range review.PriorFindings {
+		if pf.Status != "unclear" {
+			t.Fatalf("invalid status accepted: %+v", pf)
 		}
 	}
 }

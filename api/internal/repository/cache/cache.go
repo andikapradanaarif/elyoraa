@@ -166,6 +166,68 @@ func (c *Cache) Fetch(ctx context.Context, owner, repo, token string) error {
 	return c.fetch(ctx, bare, tokenFile)
 }
 
+// FetchPR refreshes only what one PR job needs: the PR's head ref and its
+// base branch. A full Fetch pulls every branch and every open PR's head —
+// on a busy repository most of that work is irrelevant to the job paying
+// for it. When baseRef is empty the default branch HEAD is fetched instead.
+func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef string, prNumber int) error {
+	if !c.Registered(owner, repo) {
+		return ErrRepoNotCloned
+	}
+	bare := c.barePath(owner, repo)
+
+	unlock := c.lockFetch(bare)
+	defer unlock()
+
+	release, err := c.repoLock(ctx, bare)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tokenFile, cleanup, err := c.writeToken(token)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if !c.IsCloned(owner, repo) {
+		if err := c.cloneAllowed(ctx, owner, repo, tokenFile); err != nil {
+			return err
+		}
+	}
+	if err := c.ensureFetchRefspecs(ctx, bare); err != nil {
+		return fmt.Errorf("configure fetch refspecs: %w", err)
+	}
+	_ = c.updateLastReviewed(bare) // non-fatal
+
+	refspecs := []string{
+		fmt.Sprintf("+refs/pull/%d/head:refs/remotes/origin/pr/%d", prNumber, prNumber),
+	}
+	if baseRef != "" {
+		refspecs = append(refspecs, "+refs/heads/"+baseRef+":refs/heads/"+baseRef)
+	} else {
+		refspecs = append(refspecs, "HEAD")
+	}
+	for attempt := 0; ; attempt++ {
+		args := append([]string{"-C", bare, "fetch", "--update-head-ok", "origin"}, refspecs...)
+		cmd := c.gitCommand(ctx, tokenFile, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		fetchErr := fmt.Errorf("git fetch: %w\n%s", err, out)
+		if attempt >= len(fetchRetryDelays) || !isFetchRace(out) || ctx.Err() != nil {
+			return fetchErr
+		}
+		slog.Warn("narrow fetch lost a ref race, retrying",
+			"repo", bare, "attempt", attempt+1, "error", strings.TrimSpace(string(out)))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fetchRetryDelays[attempt]):
+		}
+	}
+}
+
 // fetch runs the fetch command, retrying ref-lock races that a cross-process
 // writer (another replica, a manual fetch) can still cause. The retry bounds
 // describe waits between attempts, so the attempt count is one more.

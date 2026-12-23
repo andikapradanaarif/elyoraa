@@ -3,8 +3,7 @@ package usecase
 import (
 	"context"
 	"errors"
-	"net/http/httptest"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,66 +136,74 @@ func TestEnqueueReview_RepoDisabled(t *testing.T) {
 	}
 }
 
-// Reaction on a bot-authored comment is counted; on anyone else's, ignored.
-func TestHandleReaction(t *testing.T) {
-	cfg := p2Config()
+
+// A cancelled webhook HTTP context must not strand the job: admission —
+// TryStart's parent, the durable Put, the visibility writes — is detached
+// from the request lifecycle.
+func TestEnqueueReview_CancelledHTTPContextStillAdmits(t *testing.T) {
+	var posted atomic.Int32
+	var bodies []string
+	srv := commentsRecordingServer(t, &posted, &bodies)
+	defer srv.Close()
 	store := &recordingStore{}
-	m := metrics.New()
-	u := newP2Usecase(cfg, store, m)
+	q := queue.New(1, nil, nil, 8)
+	cfg := p2Config()
+	cfg.CommentTimeout = 5e9
+	u := NewWebhookUsecase(cfg, fixtureClient(t, srv.URL), dedup.New(), q, store, nil, nil)
 
-	botComment := `{
-		"action": "created",
-		"reaction": {"content": "+1", "user": {"login": "alice"}},
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // GitHub already hung up
+
+	j := autoJob()
+	j.InstallationID = 1
+	got, err := u.enqueueReview(ctx, j, nil, domain.RepoConfig{})
+	if err != nil {
+		t.Fatalf("cancelled HTTP context dropped the job: %v", err)
+	}
+	if got.JobKey == "" {
+		t.Fatal("job never assigned a key")
+	}
+	if rec, ok := q.Tracker().Get(context.Background(), got.JobKey); !ok || rec.Status != queue.JobStatusQueued {
+		t.Fatalf("job not admitted to the durable queue: %+v ok=%v", rec, ok)
+	}
+}
+
+// A synchronize push cancels the stale in-flight review without touching
+// the current head or respond jobs — and never enqueues a new review.
+func TestSynchronizeCancelsStaleReview(t *testing.T) {
+	store := &recordingStore{}
+	d := dedup.New()
+	q := queue.New(1, nil, nil, 8)
+	u := NewWebhookUsecase(p2Config(), nil, d, q, store, nil, nil)
+
+	staleJob := domain.Review{
+		Type: "review", Owner: "o", Repo: "r", PRNumber: 7,
+		HeadSHA: "oldhead", JobKey: dedup.JobKey("o", "r", 7, "oldhead"), DeliveryID: "d-old",
+	}
+	if _, _, ok := d.TryStart(context.Background(), staleJob); !ok {
+		t.Fatal("stale job rejected")
+	}
+	if bound, err := d.BindCancel(staleJob, func() {}); err != nil || !bound {
+		t.Fatal("stale job did not bind")
+	}
+
+	payload := []byte(`{
+		"action": "synchronize",
+		"pull_request": {"number": 7, "head": {"sha": "newhead"}, "base": {"sha": "base"}},
 		"repository": {"full_name": "o/r"},
-		"comment": {"body": "review", "user": {"login": "elyoraa[bot]"}}
-	}`
-	if _, err := u.handleReaction(context.Background(), "d1", []byte(botComment)); err != nil {
-		t.Fatalf("handleReaction: %v", err)
+		"installation": {"id": 1}
+	}`)
+	if _, err := u.handlePullRequest(context.Background(), "d-sync", payload); err != nil {
+		t.Fatalf("synchronize: %v", err)
 	}
-	if len(store.events) != 1 || store.events[0].Status != "received" {
-		t.Fatalf("bot reaction should be recorded as received: %+v", store.events)
+	// The stale review is superseded — a queued instance can never bind.
+	if bound, err := d.BindCancel(staleJob, func() {}); err != nil || bound {
+		t.Fatalf("stale review still live after synchronize: bound=%v err=%v", bound, err)
 	}
-
-	humanComment := `{
-		"action": "created",
-		"reaction": {"content": "hooray", "user": {"login": "bob"}},
-		"repository": {"full_name": "o/r"},
-		"comment": {"body": "lgtm", "user": {"login": "carol"}}
-	}`
-	if _, err := u.handleReaction(context.Background(), "d2", []byte(humanComment)); err != nil {
-		t.Fatalf("handleReaction: %v", err)
-	}
-	if store.events[1].Status != "ignored" {
-		t.Fatalf("human reaction should be ignored: %s", store.events[1].Status)
-	}
-
-	// A marker in the body also identifies the comment as ours (covers
-	// replies where login matching is unreliable).
-	markerComment := `{
-		"action": "created",
-		"reaction": {"content": "rocket", "user": {"login": "dan"}},
-		"repository": {"full_name": "o/r"},
-		"comment": {"body": "<!-- elyoraa:respond --> done", "user": {"login": "someone"}}
-	}`
-	if _, err := u.handleReaction(context.Background(), "d3", []byte(markerComment)); err != nil {
-		t.Fatalf("handleReaction: %v", err)
-	}
-	if store.events[2].Status != "received" {
-		t.Fatalf("marker reaction should be received: %s", store.events[2].Status)
-	}
-
-	w := httptest.NewRecorder()
-	m.Handler(w, nil)
-	out := w.Body.String()
-	for _, want := range []string{
-		`elyoraa_reactions_total{reaction="+1",action="created"} 1`,
-		`elyoraa_reactions_total{reaction="rocket",action="created"} 1`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("metrics missing %q\n%s", want, out)
+	// And crucially: no new review auto-enqueued on push.
+	for _, key := range []string{dedup.JobKey("o", "r", 7, "newhead")} {
+		if _, ok := q.Tracker().Get(context.Background(), key); ok {
+			t.Fatalf("push enqueued a review: %s", key)
 		}
-	}
-	if strings.Contains(out, `reaction="hooray"`) {
-		t.Fatal("ignored reaction must not be counted")
 	}
 }

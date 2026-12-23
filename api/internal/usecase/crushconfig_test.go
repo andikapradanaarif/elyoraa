@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -37,11 +38,11 @@ func TestCrushRepositoryBoundary(t *testing.T) {
 	}
 	defer repo.Close()
 	for _, path := range []string{".env", "../secret", "/etc/passwd", "alias", "outside/key", ".git/config"} {
-		if out, err := repo.read(path, 0); err == nil {
+		if out, err := repo.read(path, 0, 0); err == nil {
 			t.Fatalf("read %q succeeded: %s", path, out)
 		}
 	}
-	if out, err := repo.read("code.go", 0); err != nil || !strings.Contains(out, "package example") {
+	if out, err := repo.read("code.go", 0, 0); err != nil || !strings.Contains(out, "package example") {
 		t.Fatalf("read code: %q, %v", out, err)
 	}
 	for _, name := range []string{"list_files", "search"} {
@@ -364,7 +365,7 @@ func TestCrushDiagnosticsRedactSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin}}
-	_, err := r.execCrush(t.Context(), dir, nil, "", 1, 0)
+	_, err := r.execCrush(t.Context(), dir, nil, "", 1, 1, 0)
 	processErr, ok := err.(*crushProcessError)
 	if !ok {
 		t.Fatalf("expected process diagnostics error, got %T %v", err, err)
@@ -384,5 +385,181 @@ func TestRedactedTailDoesNotLeakBoundarySplitSecret(t *testing.T) {
 	}
 	if !strings.Contains(tail, "[redacted]") {
 		t.Fatalf("tail lost the redaction marker: %q", tail)
+	}
+}
+
+func TestReadFileLineNumbersAndPaging(t *testing.T) {
+	dir := t.TempDir()
+	var b strings.Builder
+	for i := 1; i <= 1200; i++ {
+		fmt.Fprintf(&b, "content of line %d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.go"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	page1, err := repo.read("big.go", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(page1, "1: content of line 1\n") {
+		t.Fatalf("missing line numbers: %.60q", page1)
+	}
+	if strings.Count(page1, "\n") > 1001 {
+		t.Fatalf("page exceeds 1,000 lines: %d", strings.Count(page1, "\n"))
+	}
+	if len(page1) > toolPageBytes+200 {
+		t.Fatalf("page exceeds byte budget: %d", len(page1))
+	}
+	if !strings.Contains(page1, "[truncated; continue with start_line=") && !strings.Contains(page1, "continue with offset=") {
+		t.Fatalf("no continuation hint: %.80q", page1[len(page1)-100:])
+	}
+
+	// start_line continuation resumes exactly — no skipped or repeated line.
+	var line int
+	if _, err := fmt.Sscanf(page1[strings.LastIndex(page1, "start_line=")+len("start_line="):], "%d", &line); err == nil && line > 0 {
+		page2, err := repo.read("big.go", 0, int64(line))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("%d: content of line %d\n", line, line)
+		if !strings.HasPrefix(page2, want) {
+			t.Fatalf("continuation misaligned: got %.50q want prefix %q", page2, want)
+		}
+	} else {
+		t.Fatalf("no start_line continuation in page1: %.80q", page1[len(page1)-80:])
+	}
+
+	// Byte-offset continuation is exact and still line-numbered.
+	half, err := repo.read("big.go", 11, 0) // inside line 1
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(half, "1: ") {
+		t.Fatalf("offset read not numbered from correct line: %.40q", half)
+	}
+}
+
+func TestSearchFindsMatchesPast128KiB(t *testing.T) {
+	dir := t.TempDir()
+	// 200 KiB of noise followed by the needle: matches beyond the old
+	// 128 KiB read cap must surface.
+	noise := strings.Repeat("padding line content here\n", 8000)
+	if err := os.WriteFile(filepath.Join(dir, "large.txt"), []byte(noise+"needleTargetXYZ\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	out, err := repo.call(context.Background(), "search", json.RawMessage(`{"pattern":"needleTargetXYZ"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "large.txt:8001:needleTargetXYZ") {
+		t.Fatalf("deep match not found: %.100q", out)
+	}
+}
+
+func TestEnvTemplateAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		".env.example":  "DATABASE_URL=postgres://example\n",
+		".env.sample":   "A=1\n",
+		".env.template": "B=2\n",
+		".env.dist":     "C=3\n",
+		".env":          "SECRET=real\n",
+		".env.local":    "SECRET=real\n",
+		".env.production": "SECRET=real\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	for _, allowed := range []string{".env.example", ".env.sample", ".env.template", ".env.dist"} {
+		if out, err := repo.read(allowed, 0, 0); err != nil {
+			t.Fatalf("template %s blocked: %v", allowed, err)
+		} else if !strings.Contains(out, "1: ") {
+			t.Fatalf("template %s not line-numbered: %.40q", allowed, out)
+		}
+	}
+	for _, blocked := range []string{".env", ".env.local", ".env.production"} {
+		if out, err := repo.read(blocked, 0, 0); err == nil {
+			t.Fatalf("secret %s readable: %q", blocked, out)
+		}
+	}
+	// list_files must not hide the templates either.
+	out, err := repo.call(context.Background(), "list_files", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, ".env.example") {
+		t.Fatalf("template hidden from listing: %q", out)
+	}
+	if strings.Contains(out, ".env.local") || strings.Contains(out, ".env.production") {
+		t.Fatalf("secrets exposed in listing: %q", out)
+	}
+}
+
+func TestCrushConfigPromptOverrideAndHardening(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := startCrushRepo(context.Background(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	if err := writeCrushConfig(dir, repo); err != nil {
+		t.Fatal(err)
+	}
+	// coder.md exists, is concise, and pins the read-only role.
+	coder, err := os.ReadFile(filepath.Join(dir, "coder.md"))
+	if err != nil {
+		t.Fatal("coder.md not written")
+	}
+	if len(coder) > 600 {
+		t.Fatalf("coder prompt not concise: %d bytes", len(coder))
+	}
+	for _, want := range []string{"read-only", "mcp__elyoraa__"} {
+		if !strings.Contains(string(coder), want) {
+			t.Fatalf("coder prompt missing %q: %q", want, coder)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "crush.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	options := cfg["options"].(map[string]any)
+	prompts, ok := options["prompts"].(map[string]any)
+	if !ok || prompts["coder"] != filepath.Join(dir, "coder.md") {
+		t.Fatalf("options.prompts.coder not configured: %v", options["prompts"])
+	}
+	for _, key := range []string{"disable_subagents", "session_memory", "failure_memory", "referent_memory", "notebook_enabled"} {
+		if v, ok := options[key]; !ok {
+			t.Fatalf("options.%s missing", key)
+		} else if key == "disable_subagents" && v != true {
+			t.Fatalf("options.%s = %v", key, v)
+		} else if key != "disable_subagents" && v != false {
+			t.Fatalf("options.%s = %v", key, v)
+		}
+	}
+	hooks := cfg["hooks"].(map[string]any)
+	pre := hooks["PreToolUse"].([]any)[0].(map[string]any)
+	if pre["on_failure"] != "deny" {
+		t.Fatalf("hook missing on_failure deny: %v", pre)
 	}
 }

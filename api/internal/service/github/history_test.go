@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	gh "github.com/google/go-github/v88/github"
@@ -106,5 +107,91 @@ func TestDismissedFindingAndNeutralVerdict(t *testing.T) {
 		if err != nil || prev == nil || len(prev.Findings) != tc.want || tc.neutral && prev.State != "COMMENTED" {
 			t.Errorf("%+v history %+v %v", tc, prev, err)
 		}
+	}
+}
+
+func TestSummaryBodyFindingsTracked(t *testing.T) {
+	// A 422-fallback publication carries every finding in the review body —
+	// no inline comments exist. The next re-review must still re-verify
+	// those findings instead of losing track of its own blockers.
+	summaryBody := "Review notes.\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — unchecked write\n\nFile: `store.go` (reported line 42; not inline-anchored)\n\nThe write fails silently.\n\n**MEDIUM** — missing timeout\n\nFile: `client.go`\n\nNo timeout on the call.\n\n### Suggested follow-up issues (out of scope for this PR)\n\n- **t** — d\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"older","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-01T00:00:00Z"},{"id":2,"commit_id":"latest","state":"CHANGES_REQUESTED","body":%q,"user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-02T00:00:00Z"}]`, summaryBody, summaryBody)
+		case "/repos/o/r/pulls/1/comments":
+			// One genuine inline finding on the latest review plus noise.
+			_, _ = fmt.Fprint(w, `[{"id":11,"pull_request_review_id":2,"user":{"login":"elyoraa[bot]"},"path":"inline.go","line":9,"body":"**HIGH**: inline finding body"}]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil || prev == nil {
+		t.Fatalf("history %v", err)
+	}
+	// Latest round: 1 inline + 2 body findings.
+	if len(prev.Findings) != 3 {
+		t.Fatalf("latest findings: %+v", prev.Findings)
+	}
+	paths := map[string]int{}
+	for _, f := range prev.Findings {
+		paths[f.Path]++
+	}
+	if paths["inline.go"] != 1 || paths["store.go"] != 1 || paths["client.go"] != 1 {
+		t.Fatalf("missing summary findings: %+v", prev.Findings)
+	}
+	for _, f := range prev.Findings {
+		if f.Path == "store.go" {
+			if f.Line != 42 {
+				t.Fatalf("reported line lost: %+v", f)
+			}
+			if f.Body == "" || f.Historical {
+				t.Fatalf("bad latest body finding: %+v", f)
+			}
+		}
+	}
+	// Older round: the same body findings tracked as historical.
+	if len(prev.Older) != 2 {
+		t.Fatalf("older findings: %+v", prev.Older)
+	}
+	for _, f := range prev.Older {
+		if !f.Historical {
+			t.Fatalf("older finding not historical: %+v", f)
+		}
+	}
+	// Round paths include the body-only files.
+	if !prev.Rounds[0].Paths["store.go"] || !prev.Rounds[0].Paths["inline.go"] {
+		t.Fatalf("round paths missing summary files: %+v", prev.Rounds)
+	}
+}
+
+func TestSummaryFindingsParser(t *testing.T) {
+	body := "prose\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — title one\n\nFile: `a.go` (reported line 7; not inline-anchored)\n\nbody one\n\n**LOW** — title two\n\nFile: `b.go`\n\nbody two\n\n<!-- elyoraa-verdict -->\n"
+	fs := ParseSummaryFindings(body)
+	if len(fs) != 2 {
+		t.Fatalf("parsed %d findings: %+v", len(fs), fs)
+	}
+	if fs[0].Path != "a.go" || fs[0].Line != 7 || fs[1].Path != "b.go" || fs[1].Line != 0 {
+		t.Fatalf("bad parse: %+v", fs)
+	}
+	if fs[0].Body == "" || !strings.HasPrefix(fs[0].Body, "**HIGH**: ") {
+		t.Fatalf("severity prefix missing: %q", fs[0].Body)
+	}
+	// No section, no findings.
+	if len(ParseSummaryFindings("just a review")) != 0 {
+		t.Fatal("phantom findings")
+	}
+	// A truncated final finding (no body) drops out rather than fabricating.
+	truncated := "\n### Additional verified findings\n\n**HIGH** — t\n\nFile: `x.go`\n\n"
+	if len(ParseSummaryFindings(truncated)) != 0 {
+		t.Fatal("bodiless finding parsed")
 	}
 }

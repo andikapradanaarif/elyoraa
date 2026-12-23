@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -23,6 +24,9 @@ const (
 const (
 	// outcomesBucket stores one JobRecord per job key.
 	outcomesBucket = "outcomes"
+	// dailyCountsBucket stores monotonic per-repo-day start counters —
+	// repeat runs of one SHA overwrite one job record but must still count.
+	dailyCountsBucket = "daily_counts"
 	// maxJobRecords bounds how many outcome records are retained.
 	maxJobRecords = 2000
 )
@@ -151,6 +155,10 @@ type MemoryJobTracker struct {
 	records map[string]*JobRecord
 	order   []string // insertion order for eviction
 	max     int
+	// dailyCounts is the monotonic per-repo-day job start counter: keyed by
+	// owner/repo/YYYY-MM-DD and incremented on every start, so repeat runs
+	// of one SHA count toward the daily cap instead of overwriting one row.
+	dailyCounts map[string]int
 }
 
 // NewMemoryJobTracker creates an in-memory tracker keeping at most max records.
@@ -229,6 +237,12 @@ func (m *MemoryJobTracker) Started(_ context.Context, j domain.Review) {
 		now := time.Now()
 		r.StartedAt = &now
 	})
+	m.mu.Lock()
+	if m.dailyCounts == nil {
+		m.dailyCounts = map[string]int{}
+	}
+	m.dailyCounts[RepoDayKey(j.Owner, j.Repo, time.Now().UTC())]++
+	m.mu.Unlock()
 }
 
 func (m *MemoryJobTracker) Completed(_ context.Context, j domain.Review, attempts int) {
@@ -342,7 +356,10 @@ func NewBoltJobTracker(db *bolt.DB) (*BoltJobTracker, error) {
 		return nil, nil
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists([]byte(outcomesBucket))
+		if _, err := tx.CreateBucketIfNotExists([]byte(outcomesBucket)); err != nil {
+			return err
+		}
+		_, err := tx.CreateBucketIfNotExists([]byte(dailyCountsBucket))
 		return err
 	}); err != nil {
 		return nil, err
@@ -389,6 +406,15 @@ func (t *BoltJobTracker) Started(_ context.Context, j domain.Review) {
 		r.Status = JobStatusProcessing
 		now := time.Now()
 		r.StartedAt = &now
+	})
+	_ = t.db.Update(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket([]byte(dailyCountsBucket))
+		key := []byte(RepoDayKey(j.Owner, j.Repo, time.Now().UTC()))
+		n := 0
+		if v := bkt.Get(key); v != nil {
+			n, _ = strconv.Atoi(string(v))
+		}
+		return bkt.Put(key, []byte(strconv.Itoa(n+1)))
 	})
 }
 

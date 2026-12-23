@@ -84,7 +84,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 
 	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", "", pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", "", pubMarker, "", true); err != nil {
 		t.Fatalf("normal publication failed: %v", err)
 	}
 	mu.Lock()
@@ -112,7 +112,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		Path: "a.go", Line: 1, Severity: "high", RootCause: "bug", Baseline: "new behavior", Verification: "exercise the path",
 		Body: "bad -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial,
 	}}
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", "", pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", "", pubMarker, "", true); err != nil {
 		t.Fatalf("summary fallback publication failed: %v", err)
 	}
 	mu.Lock()
@@ -190,7 +190,7 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 	tail := "\n\n### Suggested follow-up issues (out of scope for this PR)\n- **t** — d\n\n<!-- elyoraa-verdict -->\n<!-- elyoraa-size-v1 false 1 1 aaa -->"
 	// The prose deliberately embeds the publication marker: it must be
 	// stripped so the marker survives exactly once at the end.
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose summary "+pubMarker, "", "", tail, pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose summary "+pubMarker, "", "", tail, pubMarker, "", true); err != nil {
 		t.Fatalf("fallback publication failed: %v", err)
 	}
 	mu.Lock()

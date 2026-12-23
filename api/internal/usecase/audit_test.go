@@ -153,7 +153,7 @@ func TestCrushChildAndRetryBoundary(t *testing.T) {
 		t.Setenv(key, value)
 	}
 	r := ReviewUsecase{cfg: &config.Config{CrushBin: "env"}}
-	out, err := r.execCrush(t.Context(), t.TempDir(), nil, "", 1, 0)
+	out, err := r.execCrush(t.Context(), t.TempDir(), nil, "", 1, 1, 0)
 	if err != nil {
 		t.Fatalf("env probe: %v", err)
 	}

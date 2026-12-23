@@ -88,7 +88,7 @@ func TestIncrementalReview(t *testing.T) {
 	if err != nil || blob != "original\n" {
 		t.Fatalf("pinned blob: %q %v", blob, err)
 	}
-	recheck, err := r.renderReconcilePrompt(&j, &prev, &domain.Output{}, delta)
+	recheck, err := r.renderReconcilePrompt(&j, nil, &prev, &domain.Output{}, delta)
 	if err != nil || !strings.Contains(recheck, "old regression") || !strings.Contains(recheck, "+after") || strings.Contains(recheck, "private-trigger") {
 		t.Fatal("invalid recheck", err)
 	}
@@ -127,13 +127,26 @@ func TestReviewTarget(t *testing.T) {
 	}
 	for _, change := range []func(*github.PRInfo){
 		func(p *github.PRInfo) { p.HeadSHA = "new" }, func(p *github.PRInfo) { p.BaseSHA = "new" },
-		func(p *github.PRInfo) { p.BaseRef = "new" }, func(p *github.PRInfo) { p.Title = "new" }, func(p *github.PRInfo) { p.Body = "new" },
+		func(p *github.PRInfo) { p.BaseRef = "new" },
 		func(p *github.PRInfo) { p.IsDraft = true }, func(p *github.PRInfo) { p.Closed = true }, func(p *github.PRInfo) { p.Merged = true },
 	} {
 		current := pr
 		change(&current)
 		if sameReviewTarget(&pr, &current) {
 			t.Fatalf("accepted stale review %+v", current)
+		}
+	}
+	// Title and body edits are presentation, not code: they never waste a
+	// finished review.
+	for _, change := range []func(*github.PRInfo){
+		func(p *github.PRInfo) { p.Title = "renamed" },
+		func(p *github.PRInfo) { p.Body = "edited description" },
+		func(p *github.PRInfo) { p.Title = "renamed"; p.Body = "both" },
+	} {
+		current := pr
+		change(&current)
+		if !sameReviewTarget(&pr, &current) {
+			t.Fatalf("title/body edit wasted a finished review %+v", current)
 		}
 	}
 }

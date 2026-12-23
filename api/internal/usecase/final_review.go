@@ -97,7 +97,7 @@ func fitReviewBody(prose, prefix, tail string) string {
 	return prefix + prose + tail
 }
 
-func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, notes, tail, marker, skipLabel string) (reviewPublication, error) {
+func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, notes, tail, marker, skipLabel string, verifiedClean bool) (reviewPublication, error) {
 	if validated.output == nil {
 		return reviewPublication{}, errors.New("missing final review validation")
 	}
@@ -115,5 +115,5 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 		summaryFindings = append(summaryFindings, inline...)
 		comments, inline = nil, nil
 	}
-	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, notes, tail, summaryFindings, comments, inline, validated.state, validated.outcome, marker, skipLabel)
+	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, notes, tail, summaryFindings, comments, inline, validated.state, validated.outcome, marker, skipLabel, verifiedClean)
 }

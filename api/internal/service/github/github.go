@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,10 @@ type PRInfo struct {
 	Body        string
 	Author      string
 	BaseSHA     string
+	// MergeBaseSHA is the true merge-base of base and head — the point the
+	// branch actually diverged at. BaseSHA is the base branch tip, which may
+	// have moved since; all base-side content comparisons must use this.
+	MergeBaseSHA string
 	BaseRef     string
 	HeadSHA     string
 	IsDraft     bool
@@ -912,7 +917,138 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			out.Findings = append(out.Findings, finding)
 		}
 	}
+
+	// Inline comments are only half the publication: verified findings that
+	// could not anchor inline — and every finding on a 422-fallback review —
+	// live in the review body's summary section. Parse them back out so a
+	// re-review re-verifies them like any other prior finding instead of
+	// losing track of its own blockers.
+	inlineKey := func(path string, line int, body string) string {
+		return path + "\x00" + strconv.Itoa(line) + "\x00" + body
+	}
+	// Deduplication is per review: the same defect re-reported on a later
+	// round is a separate round's finding, not a duplicate.
+	byReview := map[int64]map[string]bool{}
+	for _, f := range out.Findings {
+		if byReview[f.ReviewID] == nil {
+			byReview[f.ReviewID] = map[string]bool{}
+		}
+		byReview[f.ReviewID][inlineKey(f.Path, f.Line, f.Body)] = true
+	}
+	for _, f := range out.Older {
+		if byReview[f.ReviewID] == nil {
+			byReview[f.ReviewID] = map[string]bool{}
+		}
+		byReview[f.ReviewID][inlineKey(f.Path, f.Line, f.Body)] = true
+	}
+	for _, v := range reviews {
+		round, tracked := ids[v.GetID()]
+		if !tracked {
+			continue
+		}
+		known := byReview[v.GetID()]
+		if known == nil {
+			known = map[string]bool{}
+		}
+		seen := map[string]bool{}
+		for _, sf := range ParseSummaryFindings(v.GetBody()) {
+			key := inlineKey(sf.Path, sf.Line, sf.Body)
+			if known[key] || seen[key] {
+				continue
+			}
+			seen[key] = true
+			sf.ReviewID = v.GetID()
+			out.Rounds[round].Paths[sf.Path] = true
+			if v.GetID() != latest.GetID() {
+				sf.Historical = true
+				if len(out.Older) < maxFindings {
+					out.Older = append(out.Older, sf)
+				}
+			} else if len(out.Findings) < maxFindings {
+				out.Findings = append(out.Findings, sf)
+			}
+		}
+	}
 	return out, nil
+}
+
+
+var summaryFindingsHeadingRe = regexp.MustCompile("(?m)^### Additional verified findings")
+var summaryFindingHeaderRe = regexp.MustCompile(`(?m)^\*\*(HIGH|MEDIUM|LOW)\*\* \x{2014} `)
+var summaryFileLineRe = regexp.MustCompile("^File: `([^`]+)`(?: \\(reported line (\\d+); not inline-anchored\\))?")
+
+// ParseSummaryFindings extracts findings published in a review body's
+// "### Additional verified findings" section — the rendering produced for
+// verified findings that could not anchor inline (including 422-fallback
+// reviews where every finding landed in the body). Parsing is deterministic
+// against that exact rendering: a finding starts at a line beginning with
+// "**SEVERITY** —", carries a 'File: `path`' line, and its body extends to
+// the next finding header or the end of the section. Bodies are re-wrapped
+// with the same "**SEVERITY**: " prefix inline comments carry so a finding
+// that flips between inline and summary-only across rounds keeps a stable
+// identity.
+func ParseSummaryFindings(body string) []PriorFinding {
+	loc := summaryFindingsHeadingRe.FindStringIndex(body)
+	if loc == nil {
+		return nil
+	}
+	section := body[loc[1]:]
+	// The section ends at the next heading, a hidden HTML marker, or EOF.
+	end := len(section)
+	for _, token := range []string{"\n### ", "\n<!--"} {
+		if i := strings.Index(section, token); i >= 0 && i < end {
+			end = i
+		}
+	}
+	section = section[:end]
+
+	type chunk struct {
+		sev   string
+		start int
+		end   int
+	}
+	var chunks []chunk
+	for _, m := range summaryFindingHeaderRe.FindAllStringSubmatchIndex(section, -1) {
+		sev := section[m[2]:m[3]]
+		if len(chunks) > 0 {
+			chunks[len(chunks)-1].end = m[0]
+		}
+		chunks = append(chunks, chunk{sev: strings.ToUpper(sev), start: m[0], end: len(section)})
+	}
+	var out []PriorFinding
+	for _, ch := range chunks {
+		text := section[ch.start:ch.end]
+		lines := strings.Split(text, "\n")
+		path := ""
+		line := 0
+		fileAt := -1
+		for i, ln := range lines {
+			if fm := summaryFileLineRe.FindStringSubmatch(strings.TrimSpace(ln)); fm != nil {
+				path = fm[1]
+				if fm[2] != "" {
+					line, _ = strconv.Atoi(fm[2])
+				}
+				fileAt = i
+				break
+			}
+			if i > 6 {
+				break
+			}
+		}
+		if path == "" || fileAt < 0 {
+			continue
+		}
+		findingBody := strings.TrimSpace(strings.Join(lines[fileAt+1:], "\n"))
+		if findingBody == "" {
+			continue
+		}
+		out = append(out, PriorFinding{
+			Path: path,
+			Line: line,
+			Body: boundedFeedback("**"+ch.sev+"**: "+findingBody, 4096),
+		})
+	}
+	return out
 }
 
 // isDismissCommand reports whether body starts with an authorized "@bot /dismiss"

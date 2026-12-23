@@ -415,7 +415,7 @@ func TestCheckControllerTerminalLatchAndPublicationRecovery(t *testing.T) {
 	inline := []domain.Comment{{Path: "a.go", Line: 5, Severity: "high", RootCause: "bug", Body: "bad"}}
 
 	publish := func(ctx context.Context, job *domain.Review, target *github.PRInfo, summary string, comments []github.FileComment, inline []domain.Comment, event, outcome, marker string) (int64, string, error) {
-		result, err := r.publishReviewWithRecovery(ctx, job, target, summary, "", "", "", nil, comments, inline, event, outcome, marker, "")
+		result, err := r.publishReviewWithRecovery(ctx, job, target, summary, "", "", "", nil, comments, inline, event, outcome, marker, "", true)
 		return result.id, result.outcome, err
 	}
 	// 1b. A retried/crashed logical delivery reconciles an already committed

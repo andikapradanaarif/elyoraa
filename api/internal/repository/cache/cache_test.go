@@ -843,3 +843,58 @@ func TestWorktreeHeldElsewhereCrashOrphan(t *testing.T) {
 		t.Fatal("crash-orphaned lock file counts as held")
 	}
 }
+
+// FetchPR pulls only the job's PR head and base branch — never every
+// branch and every open PR in the repository.
+func TestFetchPR_NarrowRefspecs(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, src, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	ctx := context.Background()
+
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+
+	// PR head: commit on a feature branch, push it as refs/pull/7/head.
+	gitRun(t, src, "checkout", "-b", "feature")
+	if err := os.WriteFile(filepath.Join(src, "feature.txt"), []byte("pr change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, src, "add", ".")
+	gitRun(t, src, "commit", "-m", "feature work")
+	prSHA := gitSHA(t, src, "HEAD")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/7/head")
+
+	// Noise that a narrow fetch must NOT pull in: an unrelated branch and
+	// a second PR.
+	gitRun(t, src, "push", "origin", "HEAD:refs/heads/unrelated")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/99/head")
+	gitRun(t, src, "checkout", "main")
+
+	// Move the base branch so the base refspec is observable.
+	baseSHA := pushSeedChange(t, src, "base.txt", "v2\n")
+
+	if err := c.FetchPR(ctx, owner, repo, "tok", "main", 7); err != nil {
+		t.Fatalf("FetchPR: %v", err)
+	}
+
+	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got != prSHA {
+		t.Fatalf("pr head missing/stale: got %s want %s", got, prSHA)
+	}
+	if got := gitSHA(t, bare, "refs/heads/main"); got != baseSHA {
+		t.Fatalf("base not refreshed: got %s want %s", got, baseSHA)
+	}
+	cmd := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/unrelated")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("unrelated branch fetched by narrow fetch: %s", strings.TrimSpace(string(out)))
+	}
+	cmd = exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/remotes/origin/pr/99")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("other PR fetched by narrow fetch: %s", strings.TrimSpace(string(out)))
+	}
+
+	// Empty baseRef falls back to HEAD without erroring.
+	if err := c.FetchPR(ctx, owner, repo, "tok", "", 7); err != nil {
+		t.Fatalf("FetchPR empty base: %v", err)
+	}
+}

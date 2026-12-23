@@ -136,10 +136,10 @@ func TestDedupSplitSupersede(t *testing.T) {
 	}
 
 	// The stale split instance must not bind over the new job's slot.
-	if d.BindCancel(split, func() {}) {
+	if bound, _ := d.BindCancel(split, func() {}); bound {
 		t.Fatal("superseded split instance should not bind")
 	}
-	if !d.BindCancel(*got, func() {}) {
+	if bound, _ := d.BindCancel(*got, func() {}); !bound {
 		t.Fatal("superseding review should bind")
 	}
 
@@ -438,7 +438,7 @@ func TestBindCancelRecoveredJobIsTracked(t *testing.T) {
 	// Simulate a restart: nothing in the tracker, worker picks the job from
 	// the durable queue and binds.
 	cancelled := false
-	if !d.BindCancel(recovered, func() { cancelled = true }) {
+	if bound, _ := d.BindCancel(recovered, func() { cancelled = true }); !bound {
 		t.Fatal("recovered job should bind")
 	}
 
@@ -485,7 +485,7 @@ func TestTombstoneSurvivesFirstInstanceDone(t *testing.T) {
 	d.Done(a1)
 	a2 := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "aaa", JobKey: keyA,
 		Type: "review", Origin: domain.OriginMentionKeyword, DeliveryID: "d3"}
-	if d.BindCancel(a2, func() {}) {
+	if bound, _ := d.BindCancel(a2, func() {}); bound {
 		t.Fatal("queued duplicate of superseded key must not bind")
 	}
 
@@ -516,5 +516,68 @@ func TestTombstonesAreBounded(t *testing.T) {
 	d.mu.Unlock()
 	if n > maxTombstones {
 		t.Fatalf("tombstones unbounded: %d > %d", n, maxTombstones)
+	}
+}
+
+func TestCancelPRCancelsStaleHeadOnly(t *testing.T) {
+	d := New()
+	owner, repo, pr := "o", "r", 7
+	mk := func(sha, delivery string) domain.Review {
+		return domain.Review{Owner: owner, Repo: repo, PRNumber: pr, HeadSHA: sha, JobKey: JobKey(owner, repo, pr, sha), DeliveryID: delivery}
+	}
+	stale := mk("oldsha", "d1")
+	current := mk("newsha", "d2")
+	if _, _, ok := d.TryStart(t.Context(), stale); !ok {
+		t.Fatal("stale job rejected")
+	}
+	bound, err := d.BindCancel(stale, func() {})
+	if err != nil || !bound {
+		t.Fatal("stale job did not bind")
+	}
+	// The current-head job is a different key — both can be "in flight"
+	// briefly when a push lands mid-review.
+	if _, _, ok := d.TryStart(t.Context(), current); !ok {
+		t.Fatal("current job rejected")
+	}
+	if _, err := d.BindCancel(current, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	d.CancelPR(t.Context(), owner, repo, pr, "newsha")
+	// The stale job is tombstoned: a queued instance of it can never bind.
+	if bound, err := d.BindCancel(stale, func() {}); err != nil || bound {
+		t.Fatalf("stale job still bindable after synchronize: bound=%v err=%v", bound, err)
+	}
+	// The current-head job is untouched.
+	if bound, err := d.BindCancel(current, func() {}); err != nil || !bound {
+		t.Fatal("current-head job cancelled by synchronize")
+	}
+	// Respond jobs are never interrupted.
+	resp := domain.Review{Owner: owner, Repo: repo, PRNumber: pr, JobKey: RespondKey(owner, repo, pr, 42), Type: "respond", HeadSHA: "oldsha"}
+	if _, _, ok := d.TryStart(t.Context(), resp); !ok {
+		t.Fatal("respond rejected")
+	}
+	d.CancelPR(t.Context(), owner, repo, pr, "newsha")
+	if bound, err := d.BindCancel(resp, func() {}); err != nil || !bound {
+		t.Fatal("respond job cancelled by synchronize")
+	}
+}
+
+func TestBindCancelErrorIsNotSupersession(t *testing.T) {
+	// The in-memory implementation has no failure mode — the contract is
+	// structural: callers must distinguish (false, nil) from (false, err).
+	d := New()
+	j := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "x", JobKey: JobKey("o", "r", 1, "x")}
+	if _, _, ok := d.TryStart(t.Context(), j); !ok {
+		t.Fatal("rejected")
+	}
+	bound, err := d.BindCancel(j, func() {})
+	if err != nil || !bound {
+		t.Fatalf("healthy bind failed: bound=%v err=%v", bound, err)
+	}
+	// Genuine supersession returns (false, nil) — no error.
+	d.CancelPR(t.Context(), "o", "r", 1, "newer")
+	bound, err = d.BindCancel(j, func() {})
+	if err != nil || bound {
+		t.Fatalf("superseded bind: bound=%v err=%v", bound, err)
 	}
 }
