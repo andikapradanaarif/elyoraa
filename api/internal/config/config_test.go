@@ -215,3 +215,30 @@ func TestResolveQueuePath(t *testing.T) {
 		t.Fatalf("legacy fallback and collision must warn, got %d warnings", warnings)
 	}
 }
+
+func TestReviewConvergenceRounds(t *testing.T) {
+	baseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReviewConvergenceRounds != 3 {
+		t.Fatalf("default = %d, want 3", cfg.ReviewConvergenceRounds)
+	}
+
+	baseEnv(t)
+	t.Setenv("REVIEW_CONVERGENCE_ROUNDS", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("0 (disabled) rejected: %v", err)
+	}
+	if cfg.ReviewConvergenceRounds != 0 {
+		t.Fatalf("explicit 0 = %d", cfg.ReviewConvergenceRounds)
+	}
+
+	baseEnv(t)
+	t.Setenv("REVIEW_CONVERGENCE_ROUNDS", "-1")
+	if _, err := Load(); err == nil {
+		t.Fatal("negative REVIEW_CONVERGENCE_ROUNDS accepted")
+	}
+}

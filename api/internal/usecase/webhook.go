@@ -544,14 +544,24 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		applyFileLimit(info, &s, u.cfg.MaxChangedFiles, mode == "deterministic")
 		return s
 	}
+	// The deterministic file cap must not mark counter estimates truncated in
+	// agent mode — there only the true GitHub manifest ceiling truncates.
+	countLimit := u.cfg.MaxChangedFiles
+	if mode == "agent" {
+		countLimit = manifestLimit(countLimit)
+	}
 	var size prSize
 	var counterBased, haveSize bool
+	// fetchedInfo tracks the most recent exact manifest wherever it came
+	// from — the caller or any successful gatePRInfo — so truncation checks
+	// never fall back to absent webhook counters.
+	fetchedInfo := prInfo
 	switch {
 	case prInfo != nil:
 		size = measure(prInfo)
 		haveSize = true
 	case st.additions+st.deletions+st.changedFiles > 0:
-		size = estimateFromCounts(st.additions, st.deletions, st.changedFiles, lpm, u.cfg.MaxChangedFiles)
+		size = estimateFromCounts(st.additions, st.deletions, st.changedFiles, lpm, countLimit)
 		counterBased = true
 		haveSize = true
 	default:
@@ -561,6 +571,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		if info := u.gatePRInfo(ctx, r); info != nil {
 			size = measure(info)
 			haveSize = true
+			fetchedInfo = info
 		}
 	}
 
@@ -633,6 +644,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		if info := u.gatePRInfo(ctx, r); info != nil {
 			size = measure(info)
 			counterBased = false
+			fetchedInfo = info
 		} else if !r.SizeOversize {
 			size.Effort += size.Files * maxFileOverhead
 			size.EstMinutes = (size.Effort + lpm - 1) / lpm
@@ -648,37 +660,31 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 		// change or a large-but-mechanical one. Only three outcomes bypass
 		// the gate at enqueue: trivially small (zero-cost fast path), truly
 		// unfetchable, or extreme effort with no mechanical excuse.
-		if trivialPR(size) {
+		if haveSize && trivialPR(size) {
 			return
 		}
 		// True GitHub manifest truncation means the PR cannot be fetched
 		// completely — no verdict is honest without the full file list.
 		// Counter-based truncation above the deterministic threshold is NOT
-		// evidence of API truncation, so use the raw count.
+		// evidence of API truncation, so use the raw count from the exact
+		// manifest whenever one was fetched. An exactly measured truncated
+		// size is genuine API truncation in agent mode — the deterministic
+		// file cap never sets it here.
 		rawFiles := st.changedFiles
-		if prInfo != nil {
-			rawFiles = prInfo.ChangedFiles
+		if fetchedInfo != nil {
+			rawFiles = fetchedInfo.ChangedFiles
 		}
 		apiTruncated := rawFiles > manifestLimit(u.cfg.MaxChangedFiles)
-		if !counterBased && prInfo != nil {
-			apiTruncated = apiTruncated || prInfo.FilesTruncated
+		if !counterBased && size.Truncated {
+			apiTruncated = true
 		}
 		if apiTruncated {
 			r.Type = "split"
 			return
 		}
-		// Extreme churn: counter-based estimates include generated files, so
-		// an apparent blowout earns one exact re-measure before the ceiling
-		// applies. When the fetch fails the gate re-measures in Process.
-		if counterBased && budget > 0 && size.Additions+size.Deletions > 5*budget*lpm {
-			if info := u.gatePRInfo(ctx, r); info != nil {
-				size = measure(info)
-				counterBased = false
-				r.SizeEstMinutes = size.EstMinutes
-				r.SizeLines = size.Additions + size.Deletions
-				r.SizeOversize = size.tooBig(budget)
-			}
-		}
+		// Extreme churn: the exact-measurement fetch above already fired for
+		// any counter estimate this large, so a still-counter-based estimate
+		// here means the fetch failed — Process re-measures before the model.
 		if !counterBased && extremeChurn(size, budget) {
 			r.Type = "split"
 			return

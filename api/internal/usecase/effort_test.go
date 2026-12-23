@@ -336,3 +336,59 @@ func TestFormatSplitProposalGateReason(t *testing.T) {
 		t.Fatalf("small mixed-topic split misframed as oversize: %s", body)
 	}
 }
+
+func TestCounterlessFailedFetchNeverTrivial(t *testing.T) {
+	// A counterless webhook (e.g. pull_request_review_comment) whose manifest
+	// fetch fails leaves a zero-value size — which must NOT read as a trivial
+	// PR. The job still goes to the gate: Process re-measures exactly before
+	// any model run.
+	u := testWebhookUsecase(&config.Config{PRSizeGate: true, PRReviewBudgetMinutes: 15, PRLinesPerMinute: 100, SizeGateMode: "agent", MaxChangedFiles: 50})
+	u.getPRStats = func(context.Context, int64, string, string, int, int, int) (*github.PRInfo, error) {
+		return nil, fmt.Errorf("api down")
+	}
+	j := domain.Review{}
+	u.applySizeGate(context.Background(), &j, domain.RepoConfig{}, nil, sizeStats{})
+	if j.Type != "gate" {
+		t.Fatalf("counterless webhook with failed fetch: type %q, want gate", j.Type)
+	}
+}
+
+func TestFetchedTruncatedManifestRoutesToSplit(t *testing.T) {
+	// The truncation signal must come from the fetched manifest even when the
+	// webhook carried no counters: gatePRInfo reporting an incomplete file
+	// list routes straight to split.
+	u := testWebhookUsecase(&config.Config{PRSizeGate: true, PRReviewBudgetMinutes: 15, PRLinesPerMinute: 100, SizeGateMode: "agent", MaxChangedFiles: 50})
+	u.getPRStats = func(context.Context, int64, string, string, int, int, int) (*github.PRInfo, error) {
+		pr := &github.PRInfo{ChangedFiles: 350, FilesTruncated: true}
+		for i := range 300 {
+			pr.Files = append(pr.Files, &github.FileInfo{Path: fmt.Sprintf("f/%d.go", i), Additions: 2})
+		}
+		return pr, nil
+	}
+	j := domain.Review{}
+	u.applySizeGate(context.Background(), &j, domain.RepoConfig{}, nil, sizeStats{})
+	if j.Type != "split" {
+		t.Fatalf("truncated fetched manifest: type %q, want split", j.Type)
+	}
+}
+
+func TestExtremeCounterChurnFetchesOnce(t *testing.T) {
+	// A counter-based estimate past the extreme-churn ceiling already
+	// triggers the exact-measurement fetch via mayExceedBudget — a failed
+	// fetch must not be retried a second time in the same pass.
+	u := testWebhookUsecase(&config.Config{PRSizeGate: true, PRReviewBudgetMinutes: 15, PRLinesPerMinute: 100, SizeGateMode: "agent", MaxChangedFiles: 50})
+	calls := 0
+	u.getPRStats = func(context.Context, int64, string, string, int, int, int) (*github.PRInfo, error) {
+		calls++
+		return nil, fmt.Errorf("api down")
+	}
+	j := domain.Review{}
+	// 8000 raw lines > 5 x 15 min x 100 lpm = 7500.
+	u.applySizeGate(context.Background(), &j, domain.RepoConfig{}, nil, sizeStats{changedFiles: 10, additions: 8000})
+	if calls != 1 {
+		t.Fatalf("getPRStats called %d times, want exactly 1", calls)
+	}
+	if j.Type != "gate" {
+		t.Fatalf("failed-fetch extreme counters: type %q, want gate (Process re-measures)", j.Type)
+	}
+}

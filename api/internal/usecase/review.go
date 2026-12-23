@@ -268,18 +268,26 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		"budget_minutes", jobBudget(r.cfg, j), "effective_budget_minutes", effBudget,
 		"job_timeout", r.jobTimeout(&j))
 	// Recheck coarse nominations with the manifest and .gitattributes.
-	// A human request for a split is never demoted. In agent mode a demoted
-	// job still owes the cohesion question an answer — it routes through
-	// the gate rather than straight to review.
+	// A human request for a split is never demoted. In agent mode only the
+	// hard ceilings (true truncation, extreme churn) keep a split — raw
+	// size alone is exactly what the cohesion gate exists to judge, so
+	// everything else routes through it rather than straight to review.
 	if j.IsSplit() {
-		if size.tooBig(jobBudget(r.cfg, j)) || j.HasExplicitIntent() {
+		budget := jobBudget(r.cfg, j)
+		agent := sizeGateModeFor(r.cfg, rc) == "agent"
+		switch {
+		case j.HasExplicitIntent():
 			return r.processOversize(ctx, &j, worktree, prInfo, size, nil)
-		}
-		if sizeGateModeFor(r.cfg, rc) == "agent" {
-			slog.Info("split job demoted to gate: refined estimate under budget",
+		case agent && (size.Truncated || extremeChurn(size, budget)):
+			return r.processOversize(ctx, &j, worktree, prInfo, size, nil)
+		case agent:
+			slog.Info("split job rerouted to gate: cohesion still unanswered",
 				"job", j.JobKey, "files", size.Files, "est_minutes", size.EstMinutes)
 			r.transition(ctx, &j, "gate")
-		} else {
+			r.updatePending(ctx, &j, pendingText(&j, budget))
+		case size.tooBig(budget):
+			return r.processOversize(ctx, &j, worktree, prInfo, size, nil)
+		default:
 			slog.Info("split job demoted to review: refined estimate under budget",
 				"job", j.JobKey, "files", size.Files, "est_minutes", size.EstMinutes)
 			r.transition(ctx, &j, "review")
@@ -1199,7 +1207,6 @@ func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInf
 		"BaseSHA":        j.BaseSHA,
 		"BotHandle":      r.cfg.BotHandle,
 		"TriggerComment": j.TriggerComment,
-		"SyncCmd":        "mcp__elyoraa__sync",
 		"Size":           size,
 		"BudgetMinutes":  jobBudget(r.cfg, *j),
 
