@@ -27,7 +27,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if err := migration.New(pool).Up(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	for _, table := range []string{"job_queue", "job_records", "job_claims"} {
+	for _, table := range []string{"job_queue", "job_records", "job_claims", "daily_job_counts"} {
 		if _, err := pool.Exec(context.Background(), "TRUNCATE "+table); err != nil {
 			t.Fatalf("truncate %s: %v", table, err)
 		}
@@ -366,5 +366,26 @@ func TestPostgresJobTracker_ListFilteredPushdown(t *testing.T) {
 	combo := tr.ListFiltered(ctx, JobFilter{Status: JobStatusQueued, PR: 2})
 	if len(combo) != 1 || combo[0].JobKey != "o/r/2/c" {
 		t.Fatalf("combined filter: %+v", combo)
+	}
+}
+
+// The Postgres monotonic daily counter counts every start — repeat runs of
+// one SHA overwrite the same job_records row but must still consume budget.
+func TestPostgresDailyCapCountsRepeatRuns(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	tr := NewPostgresJobTracker(pool, "inst")
+	j := pgJob("o/r/7/same")
+	j.Owner, j.Repo, j.PRNumber = "o", "r", 7
+	for i := 0; i < 3; i++ {
+		tr.Started(ctx, j)
+	}
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	n, err := CountStartedSince(ctx, tr, "o", "r", midnight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("repeat runs undercounted: got %d want 3", n)
 	}
 }

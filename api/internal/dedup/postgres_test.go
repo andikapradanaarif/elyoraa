@@ -27,7 +27,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if err := migration.New(pool).Up(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(context.Background(), "TRUNCATE job_queue, job_records, job_claims"); err != nil {
+	if _, err := pool.Exec(context.Background(), "TRUNCATE job_queue, job_records, job_claims, daily_job_counts"); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	t.Cleanup(pool.Close)
@@ -244,7 +244,7 @@ func TestPostgresPublicationOwnership(t *testing.T) {
 	if _, _, ok := d.TryStart(ctx, j); !ok || !q.Put(ctx, j) {
 		t.Fatal("could not enqueue owned test job")
 	}
-	if _, ok := q.Next(ctx); !ok || func() bool { b, _ := d.BindCancel(j, cancel); return b }() {
+	if _, ok := q.Next(ctx); !ok || func() bool { b, _ := d.BindCancel(j, cancel); return !b }() {
 		t.Fatal("could not claim owned test job")
 	}
 	if owned, err := d.OwnsPublication(ctx, j); err != nil || !owned {
