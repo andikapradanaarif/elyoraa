@@ -291,8 +291,7 @@ existing job deadline. Findings whose locations cannot be verified are
 dropped with a disclosure in the review body while verified findings still
 publish; approval stays blocked. Complete reviews pass a final validation
 and current-revision check before publication.
-See [recovery architecture](docs/plan/REVIEW_RECOVERY.md) and
-[budget and retry details](docs/plan/REVIEW_BUDGET.md).
+See [budget and retry details](docs/plan/REVIEW_BUDGET.md).
 
 **Custom prompts** should follow the bundled JSON examples. Include
 `root_cause`, `baseline` and `verification` on each blocking comment.
