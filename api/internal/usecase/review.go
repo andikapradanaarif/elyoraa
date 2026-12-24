@@ -532,12 +532,23 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Fresh independent retries never reach this merge — their smaller
 	// finding set is legitimate re-inspection, and repaired stays false.
 	if erasure.repaired {
+		repairHadBlocking := slices.ContainsFunc(review.Comments, func(c domain.Comment) bool {
+			return isBlockingSeverity(rc, c.Severity)
+		})
+		restored := 0
 		for _, c := range erasure.verified {
 			if !containsComment(review.Comments, c) {
 				slog.Warn("format repair dropped a verified blocker; restoring it",
 					"job", j.JobKey, "path", c.Path, "line", c.Line, "severity", c.Severity)
 				review.Comments = append(review.Comments, c)
+				restored++
 			}
+		}
+		if restored > 0 && !repairHadBlocking {
+			// The repair's own prose may declare the PR clean — it was
+			// written before the evidence came back. A change request must
+			// never open with a clean claim it contradicts below.
+			review.Summary = "The format-repair pass omitted previously verified blocking finding(s); those findings are preserved below."
 		}
 	}
 	observation.OriginalFindings = len(review.Comments)
@@ -598,6 +609,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// code-anchor relocation on the same file, or verified summary-only
 	// fallback. Unresolved findings never attach to a guessed line.
 	locPlan := resolveReviewLocations(ctx, prInfo, worktree, review.Comments)
+	// Resolution can land two entries on the same spot: a pre-resolved
+	// restored blocker and the repair's freshly relocated rediscovery of
+	// it are the same finding and must publish once. The plan's All list is
+	// index-parallel to review.Comments, so both filter together.
+	locPlan, review.Comments = dedupeResolvedLocationPlan(locPlan, review.Comments)
 	observation.InlineFindings = len(locPlan.Inline)
 	observation.SummaryFindings = len(locPlan.Summary)
 	observation.UnresolvedFindings = len(locPlan.Unresolved)
@@ -1749,6 +1765,44 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 // git diff BASE...HEAD already applies merge-base semantics to the diff
 // itself, but show BASE:path reads a literal revision — the branch tip's
 // version of a file is NOT the code the PR diverged from.
+// dedupeResolvedLocationPlan drops entries resolution landed on the same
+// (path, side, line, normalized body) — relocation collisions are the same
+// finding seen twice, never two findings. Unresolved entries pass through
+// untouched for diagnostics. The returned comments stay index-parallel to
+// the plan's All list.
+func dedupeResolvedLocationPlan(plan locationPlan, comments []domain.Comment) (locationPlan, []domain.Comment) {
+	keyOf := func(c domain.Comment) string {
+		return fmt.Sprintf("%s\x00%s\x00%d\x00%s", c.Path, c.Side, c.Line,
+			strings.ToLower(strings.Join(strings.Fields(c.Body), " ")))
+	}
+	seen := map[string]bool{}
+	var outAll []resolvedFinding
+	outComments := make([]domain.Comment, 0, len(comments))
+	out := locationPlan{Unresolved: plan.Unresolved}
+	for i, item := range plan.All {
+		resolved := item.Result != locUnresolved && item.Result != locInvalidPath
+		if resolved {
+			k := keyOf(item.Resolved)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+		}
+		outAll = append(outAll, item)
+		if i < len(comments) {
+			outComments = append(outComments, comments[i])
+		}
+		switch item.Result {
+		case locExactInline, locVerifiedRelocatedInline:
+			out.Inline = append(out.Inline, item.Resolved)
+		case locVerifiedSummaryOnly:
+			out.Summary = append(out.Summary, item.Resolved)
+		}
+	}
+	out.All = outAll
+	return out, outComments
+}
+
 // binaryRenameIdentical reports whether a rename's content is provably
 // unchanged. The 0/0 line counters GitHub reports for binary files say
 // nothing about content — a modified binary re-detected as a rename (R098)
@@ -2556,19 +2610,38 @@ type erasureGuard struct {
 func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string, rc domain.RepoConfig, guard *erasureGuard) func(string) error {
 	return func(out string) error {
 		// Evidence collection is independent of this output's overall
-		// validity: even when a sibling finding has a typo'd severity or an
-		// unresolvable location, each individually verified blocker is real
-		// evidence a later repair must never erase. Findings verify one at
-		// a time so a bad sibling cannot taint a good one.
+		// validity: even when a sibling finding has a typo'd severity, a
+		// JSON type error, or an unresolvable location, each individually
+		// verified blocker is real evidence a later repair must never
+		// erase. Elements unmarshal one at a time so a malformed sibling
+		// cannot taint a good one; resolution runs once for the whole
+		// candidate set; and what is preserved is the RESOLVED finding —
+		// canonical path, relocated line — so a faithful repair and the
+		// restore converge on the same location.
 		if guard != nil {
-			if parsed, perr := parseReviewOutput(out); perr == nil && parsed.Comments != nil {
-				for _, c := range parsed.Comments {
-					if findingSemantics(c) != "" || !isBlockingSeverity(rc, c.Severity) {
-						continue
+			if raw, rerr := reviewJSON(out); rerr == nil && uniqueReviewJSON([]byte(raw)) == nil {
+				var envelope struct {
+					Comments []json.RawMessage `json:"comments"`
+				}
+				if json.Unmarshal([]byte(raw), &envelope) == nil && envelope.Comments != nil {
+					var candidates []domain.Comment
+					for _, rawComment := range envelope.Comments {
+						var c domain.Comment
+						if json.Unmarshal(rawComment, &c) != nil {
+							continue
+						}
+						if findingSemantics(c) != "" || !isBlockingSeverity(rc, c.Severity) {
+							continue
+						}
+						candidates = append(candidates, c)
 					}
-					lp := resolveReviewLocations(ctx, prInfo, worktree, []domain.Comment{c})
-					if len(lp.Unresolved) == 0 && len(lp.verifiedFindings()) == 1 && !containsComment(guard.verified, c) {
-						guard.verified = append(guard.verified, c)
+					if len(candidates) > 0 {
+						lp := resolveReviewLocations(ctx, prInfo, worktree, candidates)
+						for _, c := range lp.verifiedFindings() {
+							if !containsComment(guard.verified, c) {
+								guard.verified = append(guard.verified, c)
+							}
+						}
 					}
 				}
 			}

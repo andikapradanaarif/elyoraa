@@ -479,9 +479,9 @@ func TestFindingsOmittedPoisonsHistoryUnconditionally(t *testing.T) {
 			// the summary section, B omitted by the body cap.
 			body := "review body\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — blocker A\n\nFile: `a.go` (reported line 3; not inline-anchored)\n\nA details\n" +
 				"\n_1 additional verified finding(s) omitted due to GitHub's comment size limit._\n\n" + FindingsOmittedMarker
-			fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, body)
+			_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, body)
 		case "/repos/o/r/pulls/1/comments":
-			fmt.Fprint(w, `[]`)
+			_, _ = fmt.Fprint(w, `[]`)
 		default:
 			t.Errorf("unexpected URL %s", r.URL)
 			w.WriteHeader(404)

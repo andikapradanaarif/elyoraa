@@ -1307,7 +1307,7 @@ func TestFindingsOmittedRoundBlocksApproval(t *testing.T) {
 	round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — blocker A\n\nFile: `b.go` (reported line 1; not inline-anchored)\n\nA details\n" +
 		"\n_1 additional verified finding(s) omitted due to GitHub's comment size limit._\n\n" + github.FindingsOmittedMarker
 	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
+		_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
 	}
 	fixtureReviewsGET.Store(&reviewsHandler)
 	defer fixtureReviewsGET.Store(nil)
@@ -1321,7 +1321,7 @@ func TestFindingsOmittedRoundBlocksApproval(t *testing.T) {
 n=$((n + 1))
 echo "$n" > "` + countFile + `"
 if [ "$n" -ge 2 ]; then
-  echo '{"prior_findings_status":[{"prior_index":1,"status":"fixed","evidence":"b.go now handles the error path"}],"additional_comments":[]}'
+  echo '{"prior_findings_status":[{"prior_index":0,"status":"fixed","evidence":"b.go now handles the error path"}],"additional_comments":[]}'
 else
   echo '{"summary":"looks fine","comments":[]}'
 fi
@@ -1534,5 +1534,69 @@ echo '{"summary":"looks fine","comments":[]}'
 				t.Fatal("modified binary rename exempted on line counters alone")
 			}
 		})
+	}
+}
+
+// A sibling finding with a JSON type error ("line":"1") fails strict output
+// validation — but must not taint the verified blocker beside it during
+// evidence collection. The repair erasing everything still publishes the
+// blocker, and the summary can never claim the PR is clean.
+func TestRepairErasureDespiteSiblingTypeError(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"no blocking issues found","comments":[]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"real blocker — unchecked error","code_anchor":"package main"},{"path":"b.go","line":"1","severity":"high","body":"type-error sibling","code_anchor":"package main"}]}'
+    ;;
+esac
+`
+	state, body, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-erasure-typeerr", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("type-error sibling let the repair erase the verified blocker: state=%q", state)
+	}
+	if !strings.Contains(strings.Join(inline, "\n"), "real blocker") {
+		t.Fatalf("verified blocker lost beside type-error sibling: %s", strings.Join(inline, "\n"))
+	}
+	if !strings.Contains(body, "format-repair pass omitted previously verified") {
+		t.Fatalf("clean-claim summary not replaced: %s", body)
+	}
+	if strings.Contains(body, "no blocking issues found") {
+		t.Fatal("published review still carries the repair's clean claim")
+	}
+}
+
+// The guard stores RESOLVED findings: a blocker reported on line 2 but
+// anchor-relocated to line 3 converges with the repair's correct line-3
+// report — the finding publishes exactly once, never as duplicate inline
+// comments on the same line.
+func TestRepairRelocationConvergencePublishesOnce(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"repaired","comments":[{"path":"b.go","line":3,"severity":"high","body":"handler must check the error","code_anchor":"func handler() {}"}]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":2,"severity":"high","body":"handler must check the error","code_anchor":"func handler() {}"},{"path":"b.go","line":999,"severity":"high","body":"hallucinated location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+esac
+`
+	state, _, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-reloc-converge", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("relocated blocker did not earn changes: state=%q", state)
+	}
+	count := 0
+	for _, c := range inline {
+		if strings.Contains(c, "handler must check the error") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("relocated blocker published %d times, want exactly 1: %s", count, strings.Join(inline, "\n"))
 	}
 }
