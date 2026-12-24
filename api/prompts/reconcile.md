@@ -37,7 +37,7 @@ For EACH previous finding:
 
 1. Trace the CURRENT code in the worktree — the diff may have moved or changed lines, or a file may have been renamed. Open the files; do not guess.
 2. Classify the finding with concise code `evidence`:
-   - `fixed` — the current code resolves it and addresses related variants. Only mark fixed when you can point to specific code that resolves it. Never mark fixed merely because the line moved or you can no longer find the old code.
+   - `fixed` — the current code resolves it and addresses related variants. Only mark fixed when you can point to specific code that resolves it. Never mark fixed merely because the line moved or you can no longer find the old code. Marking `fixed` is also correct when the original claim was wrong — if the current code concretely contradicts the original claim (the claimed defect was never actually present), mark `fixed` and cite the contradicting code as evidence instead of defending the false positive.
    - `still_present` — the original condition is still reachable and unfixed in the current code. A prior statement alone is not sufficient evidence.
    - `unclear` — you cannot determine either way because evidence is missing or ambiguous.
 3. For each `still_present` finding, check whether a fresh comment already covers the SAME underlying root cause (same file/rename and mechanism — line numbers or wording may differ). If covered, do not emit a duplicate. If NOT covered, emit a comment anchored to the CURRENT line where the issue lives, meeting the same verification and disproof standard as fresh discovery.

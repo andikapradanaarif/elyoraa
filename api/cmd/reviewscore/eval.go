@@ -638,6 +638,7 @@ func evaluateDataset(ds Dataset, res ReplayResults) EvalReport {
 		failureCauses := map[string]int{}
 		finalRound := -1
 		finalBlocking := 0
+		finalComplete := false
 
 		for _, r := range b.results {
 			c, ok := caseByID[r.CaseID]
@@ -763,6 +764,7 @@ func evaluateDataset(ds Dataset, res ReplayResults) EvalReport {
 			if round >= finalRound {
 				finalRound = round
 				finalBlocking = roundBlocking
+				finalComplete = r.Complete
 			}
 		}
 
@@ -797,7 +799,10 @@ func evaluateDataset(ds Dataset, res ReplayResults) EvalReport {
 			}
 		}
 		finalizeCounts(&prCounts)
-		converged := prCounts.CompleteCases > 0 && finalBlocking == 0
+		// Convergence is a property of the FINAL revision: an earlier
+		// complete round cannot rescue a final round that timed out —
+		// its zero blocking count is censorship, not verification.
+		converged := finalComplete && finalBlocking == 0
 		if converged {
 			rep.Convergence.ConvergedPRs++
 		}

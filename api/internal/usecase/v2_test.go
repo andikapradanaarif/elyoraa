@@ -238,11 +238,11 @@ func TestBudgetCalibrationAndTimeoutCategories(t *testing.T) {
 	}
 	// Non-genuine timeouts must not depress calibration rate.
 	rows := []queue.ReviewAttempt{
-		{Outcome: "approved", Effort: 100, ModelMS: 60000},
-		{Outcome: "approved", Effort: 100, ModelMS: 60000},
-		{Outcome: "approved", Effort: 100, ModelMS: 60000},
-		{Outcome: "timeout", TimeoutCategory: timeoutCancelled, Effort: 100, ModelMS: 60000},
-		{Outcome: "timeout", TimeoutCategory: timeoutProviderError, Effort: 100, ModelMS: 60000},
+		{Outcome: "approved", Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "approved", Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "approved", Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "timeout", TimeoutCategory: timeoutCancelled, Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "timeout", TimeoutCategory: timeoutProviderError, Effort: 100, ModelMS: 60000, EvidenceComplete: true},
 	}
 	if got := historyRate(rows, 150); got != 150 {
 		t.Fatalf("non-genuine timeouts depressed calibration rate: %d", got)
@@ -250,7 +250,7 @@ func TestBudgetCalibrationAndTimeoutCategories(t *testing.T) {
 	// Effective model lookup finds ResolvedModel even when configured model is empty.
 	store := queue.NewJournal(nil)
 	for range calibrationMinJobs {
-		_ = store.Record(t.Context(), queue.ReviewAttempt{Repo: "o/r", Model: "", ResolvedModel: "provider/v2", Outcome: "approved", Effort: 80, ModelMS: 60000})
+		_ = store.Record(t.Context(), queue.ReviewAttempt{Repo: "o/r", Model: "", ResolvedModel: "provider/v2", Outcome: "approved", Effort: 80, ModelMS: 60000, EvidenceComplete: true})
 	}
 	_ = store.Record(t.Context(), queue.ReviewAttempt{Repo: "o/r", Outcome: "cancelled"})
 	if got := calibrationRate(t.Context(), store, "o/r", "", 150); got != 80 {

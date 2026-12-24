@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	ghinst "github.com/bradleyfalzon/ghinstallation/v2"
@@ -740,6 +741,43 @@ func RenderOpenFindingsMarker(o OpenFindings) string {
 	return openFindingsMarkerPrefix + string(raw) + " -->"
 }
 
+// CompactOpenFindings re-renders the carry-over marker inside body with
+// every finding body clipped to maxBody bytes (UTF-8-safe). It is the
+// last-resort budget lever when a review full of verified findings nears
+// GitHub's size cap: the carried metadata is redundancy for future rounds,
+// while the visible findings are evidence that must never be clipped.
+func CompactOpenFindings(body string, maxBody int) string {
+	i := strings.LastIndex(body, openFindingsMarkerPrefix)
+	if i < 0 {
+		return body
+	}
+	rest := body[i+len(openFindingsMarkerPrefix):]
+	end := strings.Index(rest, " -->")
+	if end < 0 {
+		return body
+	}
+	payload, ok := ParseOpenFindings(body)
+	if !ok {
+		return body
+	}
+	changed := false
+	for k := range payload.Findings {
+		b := payload.Findings[k].Body
+		if len(b) > maxBody {
+			cut := maxBody
+			for cut > 0 && !utf8.RuneStart(b[cut]) {
+				cut--
+			}
+			payload.Findings[k].Body = b[:cut]
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	return body[:i] + RenderOpenFindingsMarker(payload) + body[i+len(openFindingsMarkerPrefix)+end+len(" -->"):]
+}
+
 // ParseOpenFindings extracts the carry-over block from a review body.
 func ParseOpenFindings(body string) (OpenFindings, bool) {
 	var out OpenFindings
@@ -980,10 +1018,11 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		}
 		out.Rounds[round].Paths[cm.GetPath()] = true
 		if finding.Historical {
+			// Older-round comments are optional enrichment: overflowing the
+			// cap loses context, never the current open set — it must not
+			// fail the history closed.
 			if len(out.Older) < maxFindings {
 				out.Older = append(out.Older, finding)
-			} else {
-				capped = true
 			}
 		} else if len(out.Findings) < maxFindings {
 			finding.Replies = replies[cm.GetID()]
@@ -1038,8 +1077,6 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 				sf.Historical = true
 				if len(out.Older) < maxFindings {
 					out.Older = append(out.Older, sf)
-				} else {
-					capped = true
 				}
 			} else if len(out.Findings) < maxFindings {
 				out.Findings = append(out.Findings, sf)
@@ -1054,14 +1091,26 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	// or in the body, plus still-open priors the round could not re-verify.
 	// Without it a round that fails to re-read an earlier blocker publishes
 	// only its own findings, and the NEXT round loses the original blocker.
-	bodyKey := func(path, body string) string {
-		norm := strings.ToLower(strings.Join(strings.Fields(body), " "))
-		if len(norm) > 200 {
-			norm = norm[:200]
-		}
-		return path + "\x00" + norm
+	// Identity matching is exact: an explicit comment ID first, otherwise
+	// the unambiguous (review, path, line, full normalized body) tuple. A
+	// truncated-prefix key would collapse two distinct findings that happen
+	// to share a lead-in — and a collision here decides whether a blocker
+	// is carried or dropped.
+	normBody := func(body string) string {
+		return strings.ToLower(strings.Join(strings.Fields(body), " "))
+	}
+	exactKey := func(reviewID int64, path string, line int, body string) string {
+		return fmt.Sprintf("%d\x00%s\x00%d\x00%s", reviewID, path, line, normBody(body))
+	}
+	sameFinding := func(a, b PriorFinding) bool {
+		return a.Path == b.Path && a.Line == b.Line && normBody(a.Body) == normBody(b.Body)
 	}
 	extracted := append(append([]PriorFinding(nil), out.Findings...), out.Older...)
+	// Dismissed threads join the enrichment LOOKUP only: a marker entry
+	// published without its comment ID must still resolve onto the original
+	// dismissed thread so it cannot resurface as open. They are never a
+	// source of open findings themselves.
+	lookup := append(append([]PriorFinding(nil), extracted...), out.Dismissed...)
 	dismissedIDs := map[int64]bool{}
 	for _, d := range out.Dismissed {
 		dismissedIDs[d.CommentID] = true
@@ -1071,12 +1120,15 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	// and routing dismissed threads into out.Dismissed.
 	mergePayload := func(payload OpenFindings, reviewID int64) []PriorFinding {
 		byID := map[int64]PriorFinding{}
+		keyCount := map[string]int{}
 		byKey := map[string]PriorFinding{}
-		for _, f := range extracted {
+		for _, f := range lookup {
 			if f.CommentID != 0 {
 				byID[f.CommentID] = f
 			}
-			byKey[bodyKey(f.Path, f.Body)] = f
+			k := exactKey(f.ReviewID, f.Path, f.Line, f.Body)
+			keyCount[k]++
+			byKey[k] = f
 		}
 		matched := map[string]bool{}
 		var merged []PriorFinding
@@ -1086,13 +1138,16 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 				// The inline/summary extraction carries the uncapped body and
 				// the thread metadata — prefer it, keep the marker's identity.
 				f.Body, f.Replies, f.Outdated = x.Body, x.Replies, x.Outdated
-				matched[bodyKey(x.Path, x.Body)] = true
-			} else if x, ok := byKey[bodyKey(e.Path, e.Body)]; ok {
+				matched[exactKey(x.ReviewID, x.Path, x.Line, x.Body)] = true
+			} else if x, ok := byKey[exactKey(reviewID, e.Path, e.Line, e.Body)]; ok && keyCount[exactKey(reviewID, e.Path, e.Line, e.Body)] == 1 {
+				// Positional enrichment is only trusted when exactly one
+				// extracted finding shares the exact tuple — an ambiguous
+				// match could lend the wrong thread identity to a finding.
 				f.Body, f.Replies, f.Outdated = x.Body, x.Replies, x.Outdated
 				if f.CommentID == 0 {
 					f.CommentID = x.CommentID
 				}
-				matched[bodyKey(x.Path, x.Body)] = true
+				matched[exactKey(x.ReviewID, x.Path, x.Line, x.Body)] = true
 			}
 			if dm, isDismissed := dismissed[f.CommentID]; f.CommentID != 0 && isDismissed {
 				f.DismissedBy, f.DismissedAssoc, f.DismissedAt = dm.by, dm.assoc, dm.at
@@ -1111,13 +1166,13 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			if x.ReviewID != reviewID {
 				continue
 			}
-			k := bodyKey(x.Path, x.Body)
+			k := exactKey(x.ReviewID, x.Path, x.Line, x.Body)
 			if matched[k] {
 				continue
 			}
 			dup := false
 			for _, m := range merged {
-				if bodyKey(m.Path, m.Body) == k {
+				if sameFinding(m, x) {
 					dup = true
 					break
 				}
@@ -1132,10 +1187,9 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	// mergeIntoFindings dedupes additional open findings into out.Findings.
 	mergeIntoFindings := func(extra []PriorFinding) {
 		for _, f := range extra {
-			k := bodyKey(f.Path, f.Body)
 			dup := false
 			for _, m := range out.Findings {
-				if bodyKey(m.Path, m.Body) == k {
+				if sameFinding(m, f) {
 					dup = true
 					break
 				}
@@ -1162,56 +1216,68 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			capped = true
 		}
 		if payload.IncompleteHistory {
-			// The latest review could not recover its own history — reach one
-			// CHANGES_REQUESTED review further back for the still-open set.
-			var preceding *go_github.PullRequestReview
+			// The latest review could not recover its own history — walk back
+			// through earlier reviews until a complete baseline turns up.
+			// Every CHANGES_REQUESTED round contributes its own open findings
+			// along the way; a round that itself admitted incomplete history
+			// can never be the end of the walk, and neither can loose older
+			// comments attributed to it.
+			resolved := false
 			for _, v := range reviews[1:] {
-				if v.GetState() == "CHANGES_REQUESTED" {
-					preceding = v
+				switch {
+				case v.GetState() == "CHANGES_REQUESTED":
+					if pp, ok := ParseOpenFindings(v.GetBody()); ok {
+						mergeIntoFindings(mergePayload(pp, v.GetID()))
+						switch {
+						case pp.Truncated:
+							// The round admits it dropped open findings — the
+							// walk can never reach a complete baseline through
+							// it, and further-back rounds are already merged
+							// into its (truncated) carry-over by construction.
+							out.HistoryIncomplete = true
+							resolved = true
+						case pp.IncompleteHistory:
+							// Keep walking further back.
+						default:
+							resolved = true
+						}
+					} else {
+						// Legacy review without a carry-over marker: only its
+						// own extracted entries can speak for it.
+						var extra []PriorFinding
+						for _, f := range out.Older {
+							if f.ReviewID == v.GetID() {
+								extra = append(extra, f)
+							}
+						}
+						hasEntries := len(extra) > 0
+						for _, d := range out.Dismissed {
+							if d.ReviewID == v.GetID() {
+								hasEntries = true
+								break
+							}
+						}
+						if hasEntries {
+							mergeIntoFindings(extra)
+						} else {
+							out.HistoryIncomplete = true
+						}
+						resolved = true
+					}
+				case v.GetState() == "APPROVED",
+					v.GetState() == "COMMENTED" && strings.Contains(v.GetBody(), "<!-- elyoraa-verdict -->"):
+					// A formal clean verdict is a complete baseline: nothing
+					// before it can still be open.
+					resolved = true
+				}
+				if resolved {
 					break
 				}
 			}
-			if preceding == nil {
-				// No earlier CHANGES_REQUESTED review exists in the fetched
-				// history. When the history is COMPLETE (!gap) nothing is
-				// missing — the incomplete-history flag described a transient
-				// fetch failure of that round, not a lost verdict, and the
-				// review must not be permanently blocked by it. Only skipped
-				// pages can hide an earlier verdict.
-				if gap {
-					out.HistoryIncomplete = true
-				}
-			} else {
-				// Recovery succeeds when the preceding review was READABLE —
-				// even if every one of its findings is already present as a
-				// duplicate: rediscovery is convergence, not data loss.
-				readable := false
-				if pp, ok := ParseOpenFindings(preceding.GetBody()); ok && !pp.IncompleteHistory && !pp.Truncated {
-					mergeIntoFindings(mergePayload(pp, preceding.GetID()))
-					readable = true
-				}
-				if !readable {
-					var extra []PriorFinding
-					for _, f := range out.Older {
-						if f.ReviewID == preceding.GetID() {
-							extra = append(extra, f)
-						}
-					}
-					hasEntries := len(extra) > 0
-					for _, d := range out.Dismissed {
-						if d.ReviewID == preceding.GetID() {
-							hasEntries = true
-							break
-						}
-					}
-					if hasEntries {
-						mergeIntoFindings(extra)
-						readable = true
-					}
-				}
-				if !readable {
-					out.HistoryIncomplete = true
-				}
+			if !resolved && gap {
+				// The fetched pages exhausted without a complete baseline —
+				// skipped pages can still hide one.
+				out.HistoryIncomplete = true
 			}
 		}
 	}

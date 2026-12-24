@@ -723,7 +723,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// must reflect every still-present blocker, and only the post-filtering
 	// verdict proves it does.
 	verdictEvent, _ := verdict(rc, review.Comments)
-	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent)
+	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent, rc, prevReview)
 	observation.RecheckState = recheckState
 	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
 	slog.Info("review reconciliation finished", "job", j.JobKey, "state", recheckState, "elapsed_ms", observation.RecheckMS, "delta_bytes", len(delta), "findings", len(review.PriorFindings))
@@ -749,7 +749,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		priorCount = len(prevReview.Findings)
 	}
 	safety := approvalSafety{
-		priorFixed: allPriorFixed(review, priorCount, recheckState),
+		priorFixed: allPriorFixed(review, priorCount, recheckState, rc, prevReview),
 		withheld:   append(append([]string(nil), withheldDiffs...), uninspectedDiffs...),
 		allSkipped: len(prInfo.Files) > 0 && len(withheldDiffs)+len(uninspectedDiffs) >= len(prInfo.Files),
 		unresolved: unresolvedCount,
@@ -758,7 +758,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		validated.state, validated.outcome = "COMMENT", "commented"
 	}
 	review = validated.output
-	observation.EvidenceComplete = true
+	observation.EvidenceComplete = safety.verifiedClean()
 	verifiedAll := review.Comments
 	reviewEvidence(&observation, review, freshCount)
 	observation.Fresh = observation.OriginalFindings
@@ -865,7 +865,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		// Without it a later round that fails to re-verify an earlier finding
 		// publishes only its own findings — and the round after that loses
 		// track of the original blocker entirely.
-		tail.WriteString("\n\n" + renderOpenFindingsMarker(review, prevReview, recheckState))
+		tail.WriteString("\n\n" + renderOpenFindingsMarker(review, prevReview, recheckState, rc))
 	}
 	publishStart := time.Now()
 	skipLabel := ""
@@ -930,8 +930,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 // still works), deduplicated. Bodies use the exact published form
 // ("**SEVERITY**: markdown") so identity is stable whether a finding
 // publishes inline or in the summary section.
-func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview, recheckState string) string {
-	const maxBody = 512
+func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview, recheckState string, rc domain.RepoConfig) string {
+	// 240 bytes keeps a full 30-finding carry-over around 7–8 KiB — compact
+	// enough that the hidden block never crowds verified findings out of
+	// GitHub's body budget.
+	const maxBody = 240
 	payload := github.OpenFindings{IncompleteHistory: recheckState == "history_unavailable"}
 	seen := map[string]bool{}
 	key := func(path, body string) string {
@@ -962,6 +965,11 @@ func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview
 		return true
 	}
 	for _, c := range review.Comments {
+		// Advisory findings publish in the body but are not carried as open
+		// blockers — a still-open LOW nit must never anchor future rounds.
+		if !isBlockingSeverity(rc, c.Severity) {
+			continue
+		}
 		add(c.Path, c.Line, "**"+strings.ToUpper(c.Severity)+"**: "+c.Markdown(), 0)
 	}
 	if prev != nil {
@@ -970,6 +978,9 @@ func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview
 				continue
 			}
 			f := prev.Findings[i]
+			if !priorFindingBlocking(rc, f.Body) {
+				continue
+			}
 			add(f.Path, f.Line, f.Body, f.CommentID)
 		}
 	}
@@ -1022,7 +1033,14 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 		if marker != "" {
 			body = strings.ReplaceAll(body, marker, "")
 		}
-		return body + "\n\n" + marker
+		full := body + "\n\n" + marker
+		if len(full) > github.MaxOutboundBodyBytes {
+			// Prose has already yielded; the next budget lever is the hidden
+			// carry-over metadata. Future rounds can re-verify from shorter
+			// bodies — clipped visible findings would be lost evidence.
+			full = github.CompactOpenFindings(full, 80)
+		}
+		return full
 	}
 	summary := compose(summaryFindings)
 	// The marker is stable for this logical delivery/head across worker retries.
@@ -1717,7 +1735,7 @@ const crushPreflightTimeout = 60 * time.Second
 // exec), recorded for calibration — pickup→finish includes retry backoffs
 // that would otherwise depress the measured lines-per-minute rate.
 func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error) (string, int, time.Duration, error) {
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil, false)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil, false, nil)
 }
 
 // effectiveBaseSHA is the revision base-side content must be compared
@@ -1739,10 +1757,12 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 	return r.runReviewCrushInspected(ctx, j, worktree, prompt, validate, prInfo, observation, newInspectionSet())
 }
 
-// runReviewCrushInspected is runReviewCrush plus cross-attempt inspection
-// accounting: every repo path the model successfully read or diffed, in any
-// attempt, is aggregated into inspected so approval gating can tell
-// "omitted from the prompt but examined via tools" apart from "never seen".
+// runReviewCrushInspected is runReviewCrush plus inspection accounting:
+// the repo paths the model successfully read or diffed in the winning
+// model session are aggregated into inspected so approval gating can tell
+// "omitted from the prompt but examined via tools" apart from "never
+// seen". Reads from a failed session never carry into a fresh retry's
+// credit — only a --continue repair shares its session's ledger.
 func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet) (string, int, time.Duration, error) {
 	changed := make(map[string]bool, len(prInfo.Files))
 	for _, f := range prInfo.Files {
@@ -1752,14 +1772,9 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 		}
 	}
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
-		repo, err := startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
-		if err != nil {
-			return nil, err
-		}
-		repo.inspect = inspected
-		return repo, nil
+		return startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
 	}
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected)
 }
 
 // runCrushCore invokes the Crush CLI, retrying transient failures with
@@ -1770,7 +1785,7 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 // failure across the full retry chain. It returns the combined output, the
 // number of attempts used, the final attempt's wall time, and the final
 // error (if any).
-func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet) (string, int, time.Duration, error) {
 	tmpDir, err := os.MkdirTemp("", "elyoraa-review-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -1793,8 +1808,18 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 	malformedRetried := false
 	resumeSession := 0 // attempt whose session a validation-repair retry continues
 	repairPrompt := ""
+	// Inspection credit is scoped to the model session that produced the
+	// final output: a fresh (non---continue) attempt starts a new ledger,
+	// and a validation-repair retry keeps accumulating into the session it
+	// resumes. Reads from a session whose output was discarded never
+	// count.
+	var sessionInspect *inspectionSet
 
 	for attempt := 1; ; attempt++ {
+		if resumeSession == 0 {
+			sessionInspect = newInspectionSet()
+		}
+		attemptInspect := newInspectionSet()
 		attemptTimeout := r.attemptTimeout(j)
 		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		attemptDeadline, attemptHasDeadline := attemptCtx.Deadline()
@@ -1863,6 +1888,7 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 			if attemptHasDeadline {
 				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + input
 			}
+			repo.inspect = attemptInspect
 			out, runErr = r.execCrush(attemptCtx, tmpDir, runArgs, input, attempt, sessionAttempt, 0)
 			repoToolCalls = repo.toolCalls.Load()
 			repo.Close()
@@ -1883,6 +1909,7 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 			}
 		}
 		cancel()
+		sessionInspect.union(attemptInspect)
 		if observation != nil {
 			attemptMS := time.Since(attemptStart).Milliseconds()
 			observation.Tries += 1
@@ -1908,6 +1935,9 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 		}
 
 		if runErr == nil {
+			if inspectOut != nil {
+				inspectOut.union(sessionInspect)
+			}
 			return out, attempt, time.Since(attemptStart), nil
 		}
 
@@ -1938,6 +1968,10 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 			return out, attempt, time.Since(attemptStart), &crushRunError{cause: runErr, reason: reason, transient: transient}
 		}
 		if malformed {
+			// A format repair resumes the live session with a one-line
+			// prompt — there is no provider outage to back off from, and
+			// waiting 30s+ before a cheap repair just burns wall clock.
+			wait = 0
 			malformedRetried = true
 			// Only a cleanly exited attempt leaves a resumable session — and
 			// malformed output implies exactly that. Transient crashes and
@@ -2536,14 +2570,20 @@ func validateReconcileOutput(out string) error {
 // degrade to reconciliation_unavailable with every prior finding unclear.
 // And a clean phase 1 summary must never contradict the verdict when phase 2
 // re-adds still-present blockers the fresh pass missed.
-func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string) string {
+func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview) string {
 	if recheckState == "completed" && verdictEvent != "REQUEST_CHANGES" {
 		unaccounted := false
-		for _, pf := range review.PriorFindings {
-			if pf.Status == "still_present" {
-				unaccounted = true
-				break
+		for i, pf := range review.PriorFindings {
+			if pf.Status != "still_present" {
+				continue
 			}
+			// An advisory finding that stays open is disclosure, not a
+			// veto: only blocking priors can contradict the verdict.
+			if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
+				continue
+			}
+			unaccounted = true
+			break
 		}
 		// A still-present blocker must surface in the verdict — normally via
 		// its re-verified additional comment. When it does not (the extra was
@@ -2568,14 +2608,19 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 // accounted for every single finding as fixed. Anything less — unavailable
 // history, degraded reconciliation, a still-present or unclear entry — is
 // not a verified-clean history and can never ground an approval.
-func allPriorFixed(review *domain.Output, priorCount int, recheckState string) bool {
+func allPriorFixed(review *domain.Output, priorCount int, recheckState string, rc domain.RepoConfig, prev *github.PreviousReview) bool {
 	if recheckState == "not_needed" {
 		return true
 	}
 	if recheckState != "completed" || len(review.PriorFindings) != priorCount {
 		return false
 	}
-	for _, pf := range review.PriorFindings {
+	for i, pf := range review.PriorFindings {
+		// Advisory findings are disclosed while open but never gate
+		// approval — the same severity policy as the fresh verdict.
+		if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
+			continue
+		}
 		if pf.Status != "fixed" {
 			return false
 		}
@@ -2604,7 +2649,7 @@ func (s approvalSafety) mayApprove(state string) bool {
 // verdict — safe to mark as a formal verdict that supersedes prior reviews.
 // A degraded or incomplete review never clears earlier blockers on retry.
 func (s approvalSafety) verifiedClean() bool {
-	return s.priorFixed && s.unresolved == 0 && !s.allSkipped
+	return s.priorFixed && len(s.withheld) == 0 && s.unresolved == 0
 }
 
 // cleanPrefixHonest reports whether "No blocking issues found" tells the

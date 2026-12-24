@@ -77,7 +77,7 @@ func TestIssueReplay(t *testing.T) {
 }
 
 func TestTimePressureCalibration(t *testing.T) {
-	a := queue.ReviewAttempt{Effort: 100, ModelMS: 60000, Outcome: "approved", BudgetMinutes: 1}
+	a := queue.ReviewAttempt{Effort: 100, ModelMS: 60000, Outcome: "approved", BudgetMinutes: 1, EvidenceComplete: true}
 	rows := []queue.ReviewAttempt{a, a, a, a, a}
 	if got := historyRate(rows, 150); got != 100 {
 		t.Fatal(got)
@@ -123,7 +123,7 @@ func TestAttemptReport(t *testing.T) {
 func TestSizeGateUsesPressureHistory(t *testing.T) {
 	u := testWebhookUsecase(&config.Config{PRSizeGate: true, PRLinesPerMinute: 100, PRReviewBudgetMinutes: 10})
 	for _, result := range []string{"timeout", "timeout", "approved", "approved", "approved"} {
-		if err := u.q.Journal().Record(t.Context(), queue.ReviewAttempt{Repo: "a/r", Outcome: result, Effort: 900, ModelMS: 600000}); err != nil {
+		if err := u.q.Journal().Record(t.Context(), queue.ReviewAttempt{Repo: "a/r", Outcome: result, Effort: 900, ModelMS: 600000, EvidenceComplete: true}); err != nil {
 			t.Fatal(err)
 		}
 	}

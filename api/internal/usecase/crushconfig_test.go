@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -561,5 +562,34 @@ func TestCrushConfigPromptOverrideAndHardening(t *testing.T) {
 	pre := hooks["PreToolUse"].([]any)[0].(map[string]any)
 	if pre["on_error"] != "deny" {
 		t.Fatalf("hook missing on_error deny: %v", pre)
+	}
+}
+
+// A single multi-megabyte line must not materialize in memory: the bounded
+// reader retains at most one page of prefix while still counting exact
+// consumed bytes for continuation.
+func TestReadPageOversizedSingleLineBounded(t *testing.T) {
+	huge := strings.Repeat("x", 2<<20) + "\nnext\n"
+	page, err := readPage(bufio.NewReader(strings.NewReader(huge)), 1, true, 0)
+	if err != nil {
+		t.Fatalf("readPage: %v", err)
+	}
+	if len(page) > toolPageBytes+4096 {
+		t.Fatalf("page retained %d bytes for a 2 MiB line", len(page))
+	}
+	if !strings.Contains(page, "remainder omitted") {
+		t.Fatalf("oversized line not disclosed: %.200s", page)
+	}
+	// Byte-mode continuation must skip the exact consumed length.
+	pageB, err := readPage(bufio.NewReader(strings.NewReader(huge)), 1, false, 0)
+	if err != nil {
+		t.Fatalf("readPage byte mode: %v", err)
+	}
+	var cont int64
+	if _, err := fmt.Sscanf(pageB[strings.LastIndex(pageB, "offset="):], "offset=%d", &cont); err != nil {
+		t.Fatalf("no continuation offset in %q", pageB[len(pageB)-120:])
+	}
+	if cont != int64(len(huge)-len("next\n")) && cont != int64(2<<20)+1 {
+		t.Fatalf("continuation offset %d does not match consumed bytes", cont)
 	}
 }

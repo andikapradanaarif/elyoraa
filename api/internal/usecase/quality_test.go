@@ -69,7 +69,7 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 	fresh := domain.Comment{Path: "a.go", Line: 20, Body: "new failure"}
 	review := &domain.Output{Comments: []domain.Comment{fresh}}
 	rec, err := parseReconcileOutput("```json\n" + `{
- "prior_findings_status":[{"path":"a.go","line":1,"status":"still_present"},{"path":"b.go","line":2,"status":"fixed"},{"path":"wrong.go","line":3,"status":"fixed"}],
+ "prior_findings_status":[{"path":"a.go","line":1,"status":"still_present"},{"path":"b.go","line":2,"status":"fixed","evidence":"now checks err before commit"},{"path":"wrong.go","line":3,"status":"fixed"}],
  "additional_comments":[
  {"prior_index":0,"path":"a.go","line":20,"severity":"high","body":"unrelated old defect on same line"},
  {"prior_index":0,"path":"a.go","line":20,"severity":"high","body":"duplicate"},
@@ -179,5 +179,33 @@ func TestVerdictFailsClosed(t *testing.T) {
 	}
 	if state, _ := verdict(domain.RepoConfig{}, nil); state != "COMMENT" {
 		t.Fatal("clean review without auto_approve did not comment")
+	}
+}
+
+// A bare "fixed" claim without disproving evidence restores approval for
+// free — it must degrade to unclear and veto allPriorFixed.
+func TestFixedRequiresEvidence(t *testing.T) {
+	ptr := func(i int) *int { return &i }
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "a.go", Line: 1}}}
+	review := &domain.Output{}
+	rec, err := parseReconcileOutput("```json\n" + `{
+ "prior_findings_status":[{"prior_index":0,"path":"a.go","line":1,"status":"fixed"}],
+ "additional_comments":[]
+ }` + "\n```")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.PriorFindings[0].PriorIndex = ptr(0)
+	mergeRecheckWithFiles(prev, review, rec, nil)
+	if len(review.PriorFindings) != 1 || review.PriorFindings[0].Status != "unclear" {
+		t.Fatalf("empty-evidence fixed not degraded: %+v", review.PriorFindings)
+	}
+
+	// The same entry WITH concrete evidence stays fixed.
+	review = &domain.Output{}
+	rec.PriorFindings[0].Evidence = "parse now rejects empty input at line 12"
+	mergeRecheckWithFiles(prev, review, rec, nil)
+	if review.PriorFindings[0].Status != "fixed" {
+		t.Fatalf("evidenced fixed degraded: %+v", review.PriorFindings)
 	}
 }

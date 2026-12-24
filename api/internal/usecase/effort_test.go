@@ -83,7 +83,7 @@ func TestEffortCalibration(t *testing.T) {
 		rate        int
 	}{{"a", "fast", 120}, {"b", "slow", 45}, {"b", "fast", 200}} {
 		for range calibrationMinJobs {
-			if err := store.Record(t.Context(), queue.ReviewAttempt{Repo: sample.repo, Model: sample.model, Outcome: "commented", Effort: sample.rate, ModelMS: 60000}); err != nil {
+			if err := store.Record(t.Context(), queue.ReviewAttempt{Repo: sample.repo, Model: sample.model, Outcome: "commented", Effort: sample.rate, ModelMS: 60000, EvidenceComplete: true}); err != nil {
 				t.Fatal(err)
 			}
 		}

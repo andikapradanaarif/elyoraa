@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
@@ -61,6 +62,11 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 			// reported for a different path can never be evidence about
 			// this finding — mismatching files stay fail-closed unclear.
 			pf.Status, pf.Evidence = rec.PriorFindings[i].Status, rec.PriorFindings[i].Evidence
+		}
+		if pf.Status == "fixed" && strings.TrimSpace(pf.Evidence) == "" {
+			// "fixed" is the only status that restores approval — it must be
+			// earned with concrete disproving evidence, never asserted bare.
+			pf.Status, pf.Evidence = "unclear", ""
 		}
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}
@@ -155,4 +161,37 @@ func verdict(rc domain.RepoConfig, comments []domain.Comment) (event, outcome st
 		return "APPROVE", "approved"
 	}
 	return "COMMENT", "commented"
+}
+
+// isBlockingSeverity mirrors verdict's policy for a single severity: which
+// findings can request changes under this repo's configuration. Unknown
+// severity is blocking — severity confusion never weakens a gate.
+func isBlockingSeverity(rc domain.RepoConfig, severity string) bool {
+	switch severity {
+	case "high":
+		return true
+	case "medium":
+		return rc.BlockOnSeverity != "high"
+	case "low":
+		return rc.BlockOnSeverity == "low"
+	default:
+		return true
+	}
+}
+
+// priorFindingBlocking reports whether a carried prior finding is blocking
+// under the repo's current policy, parsed from the published "**SEVERITY**:"
+// body prefix. An unreadable prefix is blocking — a finding whose severity
+// cannot be determined never earns an approval pass.
+func priorFindingBlocking(rc domain.RepoConfig, body string) bool {
+	body = strings.TrimSpace(body)
+	if !strings.HasPrefix(body, "**") {
+		return true
+	}
+	rest := body[2:]
+	end := strings.Index(rest, "**:")
+	if end < 0 {
+		return true
+	}
+	return isBlockingSeverity(rc, strings.ToLower(rest[:end]))
 }

@@ -144,6 +144,19 @@ func (s *inspectionSet) add(path string) {
 	s.mu.Unlock()
 }
 
+func (s *inspectionSet) union(other *inspectionSet) {
+	if other == nil || other == s {
+		return
+	}
+	other.mu.Lock()
+	defer other.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for path := range other.paths {
+		s.paths[path] = true
+	}
+}
+
 func (s *inspectionSet) has(path string) bool {
 	if s == nil {
 		return false
@@ -376,19 +389,22 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
 
 	if startLine > 0 {
 		scanner := bufio.NewReader(f)
 		for skipped := int64(1); skipped < startLine; skipped++ {
-			if _, err := scanner.ReadBytes('\n'); err != nil {
+			if _, _, err := readLineBounded(scanner); err != nil {
 				if errors.Is(err, io.EOF) {
 					return "", fmt.Errorf("start_line %d beyond end of file", startLine)
 				}
 				return "", err
 			}
 		}
-		return readPage(scanner, startLine, true, 0)
+		page, err := readPage(scanner, startLine, true, 0)
+		if err == nil && page != "" {
+			r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
+		}
+		return page, err
 	}
 	lineNo := int64(1)
 	byteMode := offset > 0
@@ -404,7 +420,11 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 	}
 	// A fresh read continues by line number — the natural coordinate of the
 	// numbered output. Only a byte-addressed read continues by byte offset.
-	return readPage(bufio.NewReader(f), lineNo, !byteMode, offset)
+	page, err := readPage(bufio.NewReader(f), lineNo, !byteMode, offset)
+	if err == nil && page != "" {
+		r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
+	}
+	return page, err
 }
 
 // countNewlines counts newline bytes in the first upto bytes of f, reading
@@ -440,13 +460,39 @@ func countNewlines(f *os.File, upto int64) (int64, error) {
 // the byte offset of the next line start in byte mode. A single line larger
 // than the page budget can never fit any page — it is hard-truncated with an
 // explicit marker rather than silently dropped.
+// readLineBounded reads one line like ReadBytes('\n') but never retains
+// more than toolPageBytes+1 bytes: the remainder of an oversized line is
+// discarded while the exact consumed byte count is still tracked, so
+// byte-offset continuations stay truthful without multi-megabyte
+// allocations for a single minified line.
+func readLineBounded(reader *bufio.Reader) (line []byte, consumed int64, err error) {
+	var buf []byte
+	for {
+		frag, ferr := reader.ReadSlice('\n')
+		consumed += int64(len(frag))
+		if room := toolPageBytes + 1 - len(buf); room > 0 {
+			buf = append(buf, frag[:min(len(frag), room)]...)
+		}
+		switch {
+		case errors.Is(ferr, bufio.ErrBufferFull):
+			continue
+		case ferr != nil:
+			// io.EOF still carries the final newline-less bytes, matching
+			// ReadBytes semantics.
+			return buf, consumed, ferr
+		default:
+			return buf, consumed, nil
+		}
+	}
+}
+
 func readPage(reader *bufio.Reader, lineNo int64, byLine bool, startOffset int64) (string, error) {
 	var out strings.Builder
 	lines := 0
 	consumed := int64(0)
 	truncated := false
 	for !truncated {
-		line, err := reader.ReadBytes('\n')
+		line, lineBytes, err := readLineBounded(reader)
 		if len(line) > 0 {
 			text := strings.TrimRight(string(line), "\r\n")
 			numbered := fmt.Sprintf("%d: %s\n", lineNo, text)
@@ -468,13 +514,13 @@ func readPage(reader *bufio.Reader, lineNo int64, byLine bool, startOffset int64
 				}
 				fmt.Fprintf(&out, "%d: %s\n[line exceeds page budget; remainder omitted]\n", lineNo, text[:room])
 				lines++
-				consumed += int64(len(line))
+				consumed += lineBytes
 				lineNo++
 				truncated = true
 			default:
 				out.WriteString(numbered)
 				lines++
-				consumed += int64(len(line))
+				consumed += lineBytes
 				lineNo++
 			}
 		}
@@ -856,7 +902,6 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 			if err != nil {
 				return "", err
 			}
-			r.inspect.add(path)
 			// Bound the whole-revision read before paging: multi-megabyte
 			// blobs (minified bundles, generated files) would otherwise
 			// land in memory whole, and the model only ever reads pages.
@@ -868,8 +913,14 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 				body = body[:cut] + "\n[file truncated at 2 MiB; remainder omitted]\n"
 			}
 			// Page the file like any other tool output — the model must
-			// never receive more than one page at a time.
-			return diffPage(body, offset)
+			// never receive more than one page at a time. Only reading the
+			// PR's head revision counts as inspection: the base revision
+			// shows pre-change code, not the diff under review.
+			page, err := diffPage(body, offset)
+			if err == nil && page != "" && sha == r.head {
+				r.inspect.add(path)
+			}
+			return page, err
 		}
 		return "", errors.New("fresh review requires diff BASE...HEAD -- path or show SHA:path using the supplied revisions")
 	}
@@ -902,10 +953,13 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 		r.diffPath, r.diffBody = path, patch
 		r.diffMu.Unlock()
 	}
-	// Only a valid served diff counts as inspection — an error above never
-	// reaches here.
-	r.inspect.add(path)
-	return diffPage(patch, offset)
+	// Only a valid served page counts as inspection — an error above never
+	// reaches here, and an empty page teaches the model nothing.
+	page, err := diffPage(patch, offset)
+	if err == nil && page != "" {
+		r.inspect.add(path)
+	}
+	return page, err
 }
 
 // diffPage serves one page of a patch or file, stopping cleanly on a line

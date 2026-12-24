@@ -77,6 +77,10 @@ type WebhookUsecase struct {
 	metrics    *metrics.Registry
 	policyMu   sync.Mutex
 	policyTTL  map[string]remotePolicyCacheEntry
+	// afterPendingPost, when set, runs between the pending-comment write
+	// and the mid-admission cancellation check. It exists so tests can
+	// land a CancelPR inside that microscopic window deterministically.
+	afterPendingPost func()
 }
 
 // NewWebhookUsecase creates a WebhookUsecase.
@@ -1004,7 +1008,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	// Post-admission writes run on a detached bounded context: they must
 	// finish even when the webhook caller is already gone, but never hang
 	// the intake goroutine forever.
-	enqueueCtx, stopEnqueue := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	enqueueCtx, stopEnqueue := context.WithTimeout(ctx, 15*time.Second)
 	defer stopEnqueue()
 
 	// Complete all enqueue-time visibility writes before durable queue
@@ -1016,7 +1020,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		u.acknowledgeMention(enqueueCtx, job)
 	}
 	if job.PendingCommentID == 0 && wantQueuedComment(u.cfg, job, hasCheck) {
-		pendingCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
+		pendingCtx, cancel := context.WithTimeout(ctx, u.cfg.CommentTimeout)
 		id, err := u.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
 			queuedBody(job, jobBudget(u.cfg, *job)))
 		cancel()
@@ -1025,6 +1029,27 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		} else {
 			job.PendingCommentID = id
 		}
+	}
+	if u.afterPendingPost != nil {
+		u.afterPendingPost()
+	}
+	if jobCtx.Err() != nil {
+		// CancelPR landed mid-admission: no worker will ever own this job,
+		// so nothing else can clean up a just-posted status comment. The
+		// comment ID is brand new and was never inherited by a replacement —
+		// editing it on a detached context is safe even though the job
+		// context itself is already dead.
+		if job.PendingCommentID != 0 {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
+			if err := u.gh.EditComment(cleanupCtx, job.InstallationID, job.Owner, job.Repo, job.PendingCommentID,
+				"Review skipped because new commits were pushed. Re-mention me to review the current version."); err != nil {
+				slog.Warn("failed to clean up orphaned pending comment", "job", job.JobKey, "error", err)
+			}
+			cancel()
+		}
+		u.d.Done(*job)
+		_ = u.store.UpdateStatus(context.Background(), review.DeliveryID, "dropped", "cancelled during admission")
+		return *job, ErrDuplicate
 	}
 	syncJobRuntimeFields(u.d, job)
 

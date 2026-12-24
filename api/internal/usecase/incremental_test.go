@@ -162,7 +162,7 @@ func TestRenderOpenFindingsMarkerSetsTruncated(t *testing.T) {
 			Body: fmt.Sprintf("distinct blocker number %d", i),
 		})
 	}
-	marker := renderOpenFindingsMarker(review, nil, "completed")
+	marker := renderOpenFindingsMarker(review, nil, "completed", domain.RepoConfig{BlockOnSeverity: "low"})
 	payload, ok := github.ParseOpenFindings("prose\n\n" + marker)
 	if !ok {
 		t.Fatal("marker not parsed")

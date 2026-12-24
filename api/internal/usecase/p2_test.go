@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -413,5 +414,71 @@ func TestHandleCancelledHTTPContextStillAdmitsMention(t *testing.T) {
 		if s == "dropped" {
 			t.Fatal("job dropped despite valid mention")
 		}
+	}
+}
+
+// A synchronize cancellation landing while the pending comment is still
+// being posted must not leave an orphaned "queued" note on the PR: the job
+// is never submitted and the comment is repurposed to the terminal skip.
+func TestCancelPRMidAdmissionCleansUpOrphanComment(t *testing.T) {
+	var mu sync.Mutex
+	var editedBody string
+	var editCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case path == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case path == "/repos/o/r/issues/7/comments" && r.Method == http.MethodPost:
+			_, _ = fmt.Fprint(w, `{"id":313}`)
+		case path == "/repos/o/r/issues/comments/313" && r.Method == http.MethodPatch:
+			var req struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				mu.Lock()
+				editedBody = req.Body
+				editCount++
+				mu.Unlock()
+			}
+			_, _ = fmt.Fprint(w, `{"id":313}`)
+		default:
+			_, _ = fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := p2Config()
+	cfg.CommentTimeout = 2e9
+	cfg.ReviewThreadAck = true
+	store := &recordingStore{}
+	d := dedup.New()
+	q := queue.New(1, nil, nil, 8)
+	u := NewWebhookUsecase(cfg, fixtureClient(t, srv.URL), d, q, store, nil, nil)
+
+	job := domain.Review{
+		Type: "review", Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1,
+		HeadSHA: "stalehead", JobKey: dedup.JobKey("o", "r", 7, "stalehead"), DeliveryID: "d-race",
+	}
+	rc := domain.RepoConfig{}
+
+	// Land the cancellation after the pending comment posts but before the
+	// admission check — the window a synchronize push hits in production.
+	u.afterPendingPost = func() {
+		d.CancelPR(context.Background(), "o", "r", 7, "stalehead")
+	}
+
+	_, err := u.enqueueReview(context.Background(), job, nil, rc)
+	if err == nil {
+		t.Fatal("cancelled job admitted to the queue")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if editCount != 1 || !strings.Contains(editedBody, "Review skipped because new commits were pushed") {
+		t.Fatalf("orphan comment not cleaned up: edits=%d body=%q", editCount, editedBody)
+	}
+	if rec, ok := q.Tracker().Get(context.Background(), job.JobKey); ok && rec.Status == queue.JobStatusQueued {
+		t.Fatalf("cancelled job submitted to queue: %+v", rec)
 	}
 }

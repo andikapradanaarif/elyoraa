@@ -247,3 +247,99 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 		t.Fatalf("publication marker not at body end:\n%s", body)
 	}
 }
+
+// Thirty large verified summary findings must survive publication intact:
+// when the body nears GitHub's cap, the hidden carry-over metadata yields
+// — never the visible evidence.
+func TestPublicationBudgetCompactsCarryOverNotFindings(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case p == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case p == "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprint(w, `{"number":7,"state":"open","base":{"sha":"base","ref":"main"},"head":{"sha":"head"}}`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `[]`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodPost:
+			var req struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				mu.Lock()
+				bodies = append(bodies, req.Body)
+				mu.Unlock()
+			}
+			_, _ = fmt.Fprint(w, `{"id":42}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gh := fixtureClient(t, srv.URL)
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "elyoraa", CommentTimeout: 2 * time.Second}, gh: gh}
+	j := &domain.Review{InstallationID: 1, Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "head", BaseSHA: "base"}
+	pr := &github.PRInfo{
+		BaseSHA: "base", BaseRef: "main", HeadSHA: "head",
+		Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}},
+	}
+	var findings []domain.Comment
+	for i := 0; i < 30; i++ {
+		findings = append(findings, domain.Comment{
+			Path: fmt.Sprintf("f%02d.go", i), Line: 1, Severity: "high",
+			Verification: strings.Repeat("proof ", 30),
+			Body:         strings.Repeat(fmt.Sprintf("detail-%02d ", i), 160)[:1600],
+		})
+	}
+	// A fat carry-over block, as a CHANGES_REQUESTED tail would render it.
+	var payload github.OpenFindings
+	for i := 0; i < 30; i++ {
+		payload.Findings = append(payload.Findings, github.OpenFinding{
+			Path: fmt.Sprintf("f%02d.go", i), Line: 1, Body: strings.Repeat("carry ", 40)[:240],
+		})
+	}
+	tail := "\n\n" + github.RenderOpenFindingsMarker(payload)
+	validated := validatedReview{
+		output:  &domain.Output{},
+		state:   "REQUEST_CHANGES",
+		outcome: "changes_requested",
+		target:  *j,
+	}
+	validated.locations.Summary = findings
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", tail, "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+		t.Fatalf("publication failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("posts = %d", len(bodies))
+	}
+	body := bodies[0]
+	t.Logf("body len %d cap %d", len(body), github.MaxOutboundBodyBytes)
+	carryIdx := strings.Index(body, "carry carry")
+	if carryIdx < 0 {
+		t.Fatal("carry-over bodies missing")
+	}
+	seg := body[carryIdx:]
+	if end := strings.Index(seg, `"`); end > 100 {
+		t.Fatalf("carry-over body not compacted: segment before close quote %d bytes", end)
+	}
+	if len(body) > github.MaxOutboundBodyBytes {
+		t.Fatalf("body still over budget: %d", len(body))
+	}
+	for i, f := range findings {
+		if !strings.Contains(body, f.Body) {
+			t.Fatalf("summary finding %d clipped or lost", i)
+		}
+	}
+	if !strings.Contains(body, "<!-- elyoraa-pub:m1 -->") {
+		t.Fatal("publication marker lost")
+	}
+	if !strings.Contains(body, "elyoraa-open-v1") {
+		t.Fatal("carry-over marker lost entirely")
+	}
+}

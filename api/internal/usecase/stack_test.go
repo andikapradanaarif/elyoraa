@@ -736,6 +736,17 @@ echo '` + findingJSON + `'
 // after the --version handling; it returns the posted review event and body.
 func fixtureReviewRun(t *testing.T, filesJSON, scriptBody, delivery string) (string, string) {
 	t.Helper()
+	return fixtureReviewRunOpt(t, filesJSON, scriptBody, delivery, nil)
+}
+
+func fixtureReviewRunOpt(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string) {
+	t.Helper()
+	state, body, _ := fixtureReviewRunFull(t, filesJSON, scriptBody, delivery, opt)
+	return state, body
+}
+
+func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string, []queue.ReviewAttempt) {
+	t.Helper()
 	root := t.TempDir()
 	runGit(t, root, "init", "-b", "main")
 	runGit(t, root, "config", "user.email", "fixture@example.com")
@@ -779,7 +790,7 @@ cat > /dev/null
 		case "/app/installations/1/access_tokens":
 			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
 		case "/repos/o/r/pulls/7":
-			_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
+			_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":%d,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, strings.Count(filesJSON, `"filename"`), base, head)
 		case "/repos/o/r/pulls/7/files":
 			_, _ = fmt.Fprint(w, filesJSON)
 		case "/repos/o/r/pulls/7/reviews":
@@ -798,6 +809,14 @@ cat > /dev/null
 			_, _ = fmt.Fprint(w, `[]`)
 		case "/repos/o/r/pulls/7/comments":
 			_, _ = fmt.Fprint(w, `[]`)
+		case "/repos/o/r/issues/7/comments":
+			// Retry and failure paths maintain the pending visibility
+			// comment; successful reviews never reach this endpoint.
+			if r.Method == http.MethodPost {
+				_, _ = fmt.Fprint(w, `{"id":1}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `[]`)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -812,6 +831,9 @@ cat > /dev/null
 		CrushRetryBackoffs: []time.Duration{time.Millisecond},
 		PromptsDir:         "../../prompts",
 	}
+	if opt != nil {
+		opt(cfg)
+	}
 	worker := NewReviewUsecase(cfg, cache.New(workspace, "", t.TempDir(), "file://"), ghc, dedup.New(), nil, nil)
 	worker.SetQueue(queue.New(1, nil, nil, 2))
 	j := domain.Review{
@@ -824,7 +846,8 @@ cat > /dev/null
 	}
 	state, _ := postedState.Load().(string)
 	body, _ := postedBody.Load().(string)
-	return state, body
+	rows, _ := worker.q.Journal().Recent(t.Context(), "o/r", 7, 2)
+	return state, body, rows
 }
 
 // A PR whose only change is a binary file can never approve — the content
@@ -957,5 +980,88 @@ func TestGateReplaySkipsTriageAndComments(t *testing.T) {
 	}
 	if commentsPosted.Load() != 0 {
 		t.Fatalf("gate posted %d comments on an already-reviewed PR", commentsPosted.Load())
+	}
+}
+
+// Item 1a: a read_file past EOF errors and must NOT count as inspection —
+// the omitted file stays unseen and approval stays blocked.
+func TestReadFilePastEOFDoesNotCreditInspection(t *testing.T) {
+	files := `[{"filename":"big.go","additions":900,"patch":""}]`
+	script := `
+URL=$(sed -n "s/.*\"url\": \"\([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+TOKEN=$(sed -n "s/.*Bearer \([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -d '{"id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"big.go","start_line":99999}}}' "$URL" > /dev/null || true
+echo '{"summary":"looks fine","comments":[]}'
+`
+	state, _ := fixtureReviewRun(t, files, script, "delivery-eof-read")
+	if state == "APPROVE" {
+		t.Fatal("past-EOF read credited as inspection")
+	}
+}
+
+// Item 1b: reading the BASE revision of an omitted file is not reviewing
+// the change — only head-side inspection counts.
+func TestBaseRevisionShowDoesNotCreditInspection(t *testing.T) {
+	files := `[{"filename":"big.go","additions":900,"patch":""}]`
+	script := `
+INPUT=$(cat)
+BASE=$(printf '%s' "$INPUT" | sed -n 's/^Base \([0-9a-f]*\) .*/\1/p' | head -1)
+URL=$(sed -n "s/.*\"url\": \"\([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+TOKEN=$(sed -n "s/.*Bearer \([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -d "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"git\",\"arguments\":{\"args\":[\"show\",\"$BASE:big.go\"]}}}" "$URL" > /dev/null || true
+echo '{"summary":"looks fine","comments":[]}'
+`
+	state, _ := fixtureReviewRun(t, files, script, "delivery-base-show")
+	if state == "APPROVE" {
+		t.Fatal("base-revision read credited as reviewing the head diff")
+	}
+}
+
+// Item 1c: reads from a crashed attempt must not carry into a fresh retry —
+// only the session that produced the final output earns credit.
+func TestFailedAttemptReadsDoNotCarryIntoFreshRetry(t *testing.T) {
+	files := `[{"filename":"big.go","additions":900,"patch":""}]`
+	counter := filepath.Join(t.TempDir(), "attempt-count")
+	script := `
+COUNT=0
+[ -f "COUNTERFILE" ] && COUNT=$(cat "COUNTERFILE")
+COUNT=$((COUNT + 1))
+echo "$COUNT" > "COUNTERFILE"
+if [ "$COUNT" = "1" ]; then
+	URL=$(sed -n "s/.*\"url\": \"\([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+	TOKEN=$(sed -n "s/.*Bearer \([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+	curl -sf -X POST -H "Authorization: Bearer $TOKEN" -d '{"id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"big.go"}}}' "$URL" > /dev/null || true
+	echo "error: rate limit exceeded, retry later" >&2
+	exit 1
+fi
+echo '{"summary":"looks fine","comments":[]}'
+`
+	script = strings.ReplaceAll(script, "COUNTERFILE", counter)
+	state, _ := fixtureReviewRunOpt(t, files, script, "delivery-carry", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state == "APPROVE" {
+		t.Fatal("crashed attempt's reads carried into the fresh retry")
+	}
+}
+
+// Completeness is unified: a partial review — one file reviewed, one
+// omitted and never inspected — can neither emit the formal verdict
+// marker nor feed throughput calibration.
+func TestPartialReviewOmitsVerdictAndEvidenceComplete(t *testing.T) {
+	files := `[{"filename":"b.go","additions":2,"patch":"@@ -1 +1,3 @@\n+func handler() {}"},{"filename":"big.go","additions":900,"patch":""}]`
+	out := `echo '{"summary":"looks fine","comments":[]}'`
+	state, body, rows := fixtureReviewRunFull(t, files, out, "delivery-partial", nil)
+	if state == "APPROVE" {
+		t.Fatal("partial review approved")
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted for a partial review")
+	}
+	if len(rows) != 1 {
+		t.Fatalf("journal rows: %d", len(rows))
+	}
+	if rows[0].EvidenceComplete {
+		t.Fatal("partial review recorded as evidence-complete")
 	}
 }
