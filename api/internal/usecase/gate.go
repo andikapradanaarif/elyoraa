@@ -145,7 +145,7 @@ func (r *ReviewUsecase) renderGatePrompt(j *domain.Review, prInfo *github.PRInfo
 		"Body":          j.Body,
 		"Author":        j.Author,
 		"HeadSHA":       j.HeadSHA,
-		"BaseSHA":       j.BaseSHA,
+		"BaseSHA":       effectiveBaseSHA(prInfo, j),
 		"BotHandle":     r.cfg.BotHandle,
 		"Size":          size,
 		"BudgetMinutes": jobBudget(r.cfg, *j),

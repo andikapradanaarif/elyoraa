@@ -15,15 +15,14 @@ implemented — and enforced — in Go.
 - **Automatic PR reviews** on `opened`, `reopened`, and `ready_for_review`.
   Posts a neutral review by default and requests changes for high or medium findings.
   A verdict requires all six checks and every listed file on a complete manifest.
-- **Independent re-review.** Both PR review sessions exclude mem0. Only after
-  it finishes does a separate session recheck previous findings.
-- **Bounded recovery, then honest partials.** Long reviews can save findings
-  and coverage through server-identified in-memory checkpoints. Recoverable
-  validation, evidence, checkpoint, and location failures receive narrowly
-  scoped continuation passes inside the existing job deadline. Only when
-  recovery is unsafe or exhausted does the bot post progress as a PR comment
-  without a verdict. The job stays failed and retryable. See the
-  [recovery architecture](docs/plan/REVIEW_RECOVERY.md),
+- **Independent re-review.** Only after the fresh pass finishes does a
+  separate session recheck previous findings.
+- **Bounded recovery, then honest partials.** Malformed output receives one
+  resumed repair pass inside the job deadline, and unverifiable finding
+  locations are dropped with a disclosure rather than discarding verified
+  work. When the pass still cannot produce a valid review, the bot posts a
+  failure status rather than a verdict it cannot stand behind. The job
+  stays failed and retryable. See the
   [review budget notes](docs/plan/REVIEW_BUDGET.md),
   [Review Intelligence V2](docs/plan/REVIEW_INTELLIGENCE_V2.md),
   [recovery research](docs/plan/REVIEW_RECOVERY_RESEARCH.md), and
@@ -123,8 +122,8 @@ the stale job. Mention the bot again to review the current head.
 
 The fresh session only gets scoped Git diffs and file content at the
 pinned revisions. The server withholds author attribution, the triggering
-comment, discussion and prior findings. Neither PR review phase has mem0
-access. PR text and repository content can still quote earlier feedback.
+comment, discussion and prior findings. PR text and repository content can
+still quote earlier feedback.
 
 The server reads root `.gitattributes` from the registered clone’s default
 branch. Later rules override earlier ones separately for generated and
@@ -230,9 +229,8 @@ A failed metadata check fails the job. Reviews target the exact reviewed SHA.
 | --- | --- |
 | Complete review with no blockers | COMMENT by default. APPROVE only when enabled by repository policy. |
 | Complete review with blockers | Request changes with actionable findings |
-| Incomplete coverage, failed finding checks or unresolved checkpoint blockers after bounded recovery | Partial PR comment with no verdict |
-| Interrupted run with checkpointed work | Targeted continuation when safe; otherwise partial PR comment with saved findings and coverage |
-| Failed run without usable output or a checkpoint | Failure status after applicable retries |
+| Some findings unverifiable after the repair pass | Verified findings publish with a disclosure; approval blocked |
+| Failed run without usable output | Failure status after applicable retries |
 
 Example `.elyoraa.yml` on the default branch
 
@@ -255,8 +253,7 @@ contain misleading text.
 A collaborator can reply exactly `@elyoraa /dismiss` to a bot finding.
 While the reply remains visible in the bounded history window, the
 recheck omits that finding. Discovery can independently report the same
-defect. A checkpoint retraction must identify the server-issued checkpoint
-and provide concrete code evidence in its disproof rationale.
+defect.
 
 A complete review requires a full file manifest, all listed paths, all six
 checks, a summary and the high-impact check. Coverage is self-reported.
@@ -272,23 +269,19 @@ at three minutes within the time still available to the model. With a
 30-minute job and negligible setup, model work can use up to 29 minutes.
 If the fresh pass uses 28 minutes, the recheck has about one minute left.
 
-Long runs can call `mcp__elyoraa__checkpoint` to save assessed paths and
-up to 30 findings in memory. The server returns attempt-scoped checkpoint
-IDs; final findings can confirm or consolidate those records explicitly.
-Validation-incomplete reviews can use bounded targeted recovery for missing
-evidence, checkpoint conflicts, formatting, semantics or finding locations.
-Updates preserve existing findings and evidence obligations. Complete formal
-reviews pass a final validation and current-revision check before publication.
-`REVIEW_RECOVERY_ATTEMPTS=0` disables optional model calls while retaining
-these safeguards.
+Malformed model output gets exactly one resumed repair pass inside the
+existing job deadline. Findings whose locations cannot be verified are
+dropped with a disclosure in the review body while verified findings still
+publish; approval stays blocked. Complete reviews pass a final validation
+and current-revision check before publication.
 See [recovery architecture](docs/plan/REVIEW_RECOVERY.md) and
 [budget and retry details](docs/plan/REVIEW_BUDGET.md).
 
 **Custom prompts** should follow the bundled JSON examples. Include
-`root_cause`, `baseline` and `verification` on each blocking comment and `high_severity_sweep` on every
-complete review. Return prior statuses in the supplied order with their
-original paths and lines. Each additional comment needs the zero-based
-`prior_index` from the recheck prompt.
+`root_cause`, `baseline` and `verification` on each blocking comment.
+Return prior statuses in the supplied order, each carrying its zero-based
+`prior_index` and the defect's current path and line. Each additional
+comment needs the zero-based `prior_index` from the recheck prompt.
 
 ## Research and quality measurement
 
@@ -298,8 +291,8 @@ original paths and lines. Each additional comment needs the zero-based
 | [Anchoring Bias in LLM-as-a-Judge Systems, Kapetanovic et al.](https://arxiv.org/abs/2608.25869) | Prior scores influenced model judgments. This motivates hiding earlier verdicts during discovery. The study evaluated judging tasks, so the benefit for PR review needs separate measurement. |
 | [CR-Bench-v2, Pereira et al.](https://arxiv.org/abs/2611.02566) | The benchmark separates known-defect detection from comment usefulness. Track both so that generating more comments cannot by itself count as improvement. |
 
-These studies motivate the design. The time limits and checkpoint cadence
-are engineering choices. No production accuracy or token savings have been
+These studies motivate the design. The time limits are engineering
+choices. No production accuracy or token savings have been
 established for Elyoraa.
 
 To compare versions, replay the same pinned PRs with the same model and
@@ -318,7 +311,7 @@ findings by failure mechanism. Count each root cause once.
   runs ending without useful output. Include retries and rechecks.
 
 Run the automated checks from `api/` with `go test ./...`. They exercise
-coverage, location checks, checkpoint identity/reconciliation, and bounded recovery. Measuring
+coverage, location checks, reconciliation, and retry behavior. Measuring
 model accuracy requires labeled PRs and actual model runs.
 
 ## Architecture
@@ -335,14 +328,13 @@ Worker ──► bare clone fetch (installation token, GIT_ASKPASS)
    ▼
 Per-job trusted dir: generated crush.json
    │   • all native Crush tools disabled
-   │   • PreToolUse hook limits tools by phase. PR review and recheck exclude mem0.
+   │   • PreToolUse hook limits tools to the elyoraa repository operations.
    ▼
 crush run --quiet (prompt on stdin, stdout = agent text only)
    │
    ▼
 Loopback MCP server (per-run bearer token):
    read_file · list_files · search · git (read-only argv) · sync
-   checkpoint (fresh review only, in memory)
    │
    ▼
 Review posted via the GitHub App (output passes redactSecrets)
@@ -356,7 +348,7 @@ Layered Go layout: `handler > usecase > repository`. See
 
 - **No shell, no writes, no network for the agent.** Native Crush tools are
   disabled and a `PreToolUse` hook denies anything that isn't an elyoraa
-  repository tool, the fresh review checkpoint, or mem0 outside PR review and recheck.
+  repository tool.
 - **Read-only tools, enforced in Go.** The `git` tool takes argv (no shell)
   with a command/flag allowlist; file reads are rooted at the worktree with
   symlink, `.git`, env-file, and private-key filtering; all tool output is
@@ -479,8 +471,7 @@ list. Highlights:
   history and quality counts. See [attempts and replay](docs/plan/REVIEW_SYSTEM_AUDIT.md#review-history-and-scoring)
   for human scoring, retention and issue creation safeguards.
 - `GET /metrics` — Prometheus-style counters, including
-  `elyoraa_review_attempts_total{outcome}` and
-  `elyoraa_reactions_total` for +1/-1 reactions on bot comments.
+  `elyoraa_review_attempts_total{outcome}`.
 
 Jobs are deduplicated by key, retried with backoff on transient Crush
 failures, and reconciled at startup (`processing`/`queued` records with no

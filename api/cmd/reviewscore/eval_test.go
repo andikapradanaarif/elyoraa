@@ -97,3 +97,49 @@ func TestBacktestAttempts(t *testing.T) {
 		t.Fatalf("unexpected recovery backtest telemetry: %+v", bt)
 	}
 }
+
+// A timeout on the final revision is censorship, not a clean bill: even
+// with zero blocking findings recorded, the PR must not score as converged.
+func TestConvergenceRequiresFinalRevisionComplete(t *testing.T) {
+	ds := Dataset{
+		SchemaVersion: datasetSchemaV2,
+		Cases: []Case{
+			{
+				ID:    "c-r1",
+				Round: 1,
+				Input: ModelInput{Repo: "o/r", PRNumber: 1, HeadSHA: "h1", BaseSHA: "b1"},
+			},
+			{
+				ID:    "c-r2",
+				Round: 2,
+				Input: ModelInput{Repo: "o/r", PRNumber: 1, HeadSHA: "h2", BaseSHA: "b1"},
+			},
+		},
+	}
+	results := ReplayResults{
+		SchemaVersion: datasetSchemaV2,
+		Cases: []CaseResult{
+			// Round 1 completes cleanly — no blocking findings.
+			{CaseID: "c-r1", Repo: "o/r", PRNumber: 1, Round: 1, HeadSHA: "h1", Complete: true},
+			// Round 2 (the final revision) times out incomplete.
+			{CaseID: "c-r2", Repo: "o/r", PRNumber: 1, Round: 2, HeadSHA: "h2", Complete: false, TimeoutCategory: "budget_exhausted"},
+		},
+	}
+	rep := evaluateDataset(ds, results)
+	for pk, pr := range rep.ByPR {
+		if pr.Converged {
+			t.Fatalf("final-revision timeout scored as converged: %s %+v", pk, pr)
+		}
+	}
+	if rep.Convergence.ConvergedPRs != 0 {
+		t.Fatalf("converged count %d, want 0", rep.Convergence.ConvergedPRs)
+	}
+
+	// Control: final round complete with no blockers DOES converge.
+	results.Cases[1].Complete = true
+	results.Cases[1].TimeoutCategory = ""
+	rep = evaluateDataset(ds, results)
+	if rep.Convergence.ConvergedPRs != 1 {
+		t.Fatalf("clean final revision not converged: %+v", rep.Convergence)
+	}
+}

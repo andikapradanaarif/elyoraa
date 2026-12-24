@@ -149,7 +149,16 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// PR actually terminates this run (including any backoff sleep).
 	jobCtx, jobCancel := context.WithCancel(ctx)
 	defer jobCancel()
-	if !r.d.BindCancel(j, jobCancel) {
+	bound, bindErr := r.d.BindCancel(j, jobCancel)
+	if bindErr != nil {
+		// The supersession check itself failed — the job is neither confirmed
+		// cancelled nor safe to run. Fail loudly instead of silently
+		// vanishing the work the human asked for.
+		r.updatePending(ctx, &j, "Review failed: could not verify job ownership. Please retry.")
+		r.markFailed(ctx, j, "bind cancel")
+		return attempts, fmt.Errorf("bind cancel: %w", bindErr)
+	}
+	if !bound {
 		r.markStatus(ctx, j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
@@ -201,26 +210,24 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, fmt.Errorf("installation token: %w", err)
 	}
 
-	if err := r.cache.Fetch(ctx, j.Owner, j.Repo, token); err != nil {
-		if errors.Is(err, cache.ErrRepoNotCloned) {
-			// Repo unregistered after enqueue — audit/log only, nothing
-			// posts to GitHub. The pending comment is deleted so no stale
-			// "in progress" is left behind.
-			if j.PendingCommentID != 0 {
-				delCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-				_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
-				cancel()
-			}
-			if r.store != nil && j.DeliveryID != "" {
-				_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo not registered")
-			}
-			slog.Info("skipping job: repo not registered",
-				"job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
-			return attempts, queue.ErrJobCancelled
+	skipUnregistered := func() (int, error) {
+		// Repo unregistered after enqueue — audit/log only, nothing
+		// posts to GitHub. The pending comment is deleted so no stale
+		// "in progress" is left behind.
+		if j.PendingCommentID != 0 {
+			delCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
+			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+			cancel()
 		}
-		r.updatePending(ctx, &j, "Review failed: could not fetch repository.")
-		r.markFailed(ctx, j, "cache fetch")
-		return attempts, fmt.Errorf("cache fetch: %w", err)
+		if r.store != nil && j.DeliveryID != "" {
+			_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo not registered")
+		}
+		slog.Info("skipping job: repo not registered",
+			"job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
+		return attempts, queue.ErrJobCancelled
+	}
+	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
+		return skipUnregistered()
 	}
 
 	prInfo, err := r.gh.GetPR(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, r.cfg.MaxPatchBytes, manifestLimit(r.cfg.MaxChangedFiles))
@@ -228,6 +235,20 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.updatePending(ctx, &j, "Review failed: could not fetch PR details.")
 		r.markFailed(ctx, j, "get pr")
 		return attempts, fmt.Errorf("get pr: %w", err)
+	}
+
+	// Narrow the fetch to what the job reads: the PR head and its base
+	// branch. Issue jobs never reach here — they return into processIssue
+	// before the token exchange.
+	fetchErr := r.cache.FetchPR(ctx, j.Owner, j.Repo, token, prInfo.BaseRef, prInfo.DefaultBranch, j.PRNumber)
+	if fetchErr != nil {
+		err = fetchErr
+		if errors.Is(err, cache.ErrRepoNotCloned) {
+			return skipUnregistered()
+		}
+		r.updatePending(ctx, &j, "Review failed: could not fetch repository.")
+		r.markFailed(ctx, j, "cache fetch")
+		return attempts, fmt.Errorf("cache fetch: %w", err)
 	}
 
 	if prInfo.HeadSHA != "" && j.HeadSHA != prInfo.HeadSHA {
@@ -251,7 +272,35 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	j.Title, j.Body, j.BaseSHA = prInfo.Title, prInfo.Body, prInfo.BaseSHA
 
+	// Resolve the true merge-base for base-side comparisons. The PR's base
+	// SHA is the branch tip, which keeps moving after the branch diverged:
+	// showing the tip's version of a file to verify a LEFT-side finding
+	// compares against code the PR never branched from. Fall back to the
+	// tip when the merge-base is unavailable — never block the review.
+	if reviewSHA.MatchString(j.BaseSHA) && reviewSHA.MatchString(j.HeadSHA) {
+		mbRepo := crushRepo{root: worktree}
+		if mb, err := mbRepo.runReadOnlyGit(ctx, []string{"merge-base", j.BaseSHA, j.HeadSHA}); err == nil {
+			if sha := strings.TrimSpace(mb); reviewSHA.MatchString(sha) {
+				prInfo.MergeBaseSHA = sha
+			}
+		}
+	}
+
 	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
+	if !repoEnabled(rc) {
+		// Policy disabled the repo after the job enqueued. Nothing posts to
+		// GitHub — mirror the unregistered skip and clear the pending note.
+		if j.PendingCommentID != 0 {
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+			cancel()
+		}
+		if r.store != nil && j.DeliveryID != "" {
+			_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo disabled")
+		}
+		slog.Info("skipping job: repo disabled by policy", "job", j.JobKey)
+		return attempts, queue.ErrJobCancelled
+	}
 	gen := reviewExclusions(ctx, r.cache, j.Owner, j.Repo, j.IgnoredPaths)
 	prInfo.ExclusionsResolved = true
 	for _, file := range prInfo.Files {
@@ -259,6 +308,45 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
 	applyFileLimit(prInfo, &size, r.cfg.MaxChangedFiles, sizeGateModeFor(r.cfg, rc) == "deterministic")
+	// Diffs withheld from the model under the generated/ignored policy are
+	// unseen code: they must be disclosed and they block auto-approval.
+	var withheldDiffs []string
+	for _, f := range prInfo.Files {
+		if omitFilePatch(prInfo, f) {
+			withheldDiffs = append(withheldDiffs, f.Path)
+		}
+	}
+	// A worker retry of this same delivery regenerates the same publication
+	// marker — and a previous attempt may already have published the review
+	// before crashing. The replay check runs BEFORE the split/gate branches:
+	// a redelivered gate or split on an already-reviewed PR must never spend
+	// model tokens on triage nor post a fresh "Full review paused" comment.
+	// Replaying the outcome is free and correct while re-running the model
+	// is neither. The check inside publishReviewWithRecovery stays as
+	// defense-in-depth for the crash-mid-publish window.
+	pubMarker := buildPublicationMarker(j.Owner+"/"+j.Repo, j.PRNumber, j.HeadSHA, j.DeliveryID)
+	if found, markerErr := r.findMarkedPublicationOnce(ctx, &j, pubMarker); markerErr == nil && found.ID != 0 {
+		slog.Info("review already published for this delivery, replaying outcome",
+			"job", j.JobKey, "review_id", found.ID, "type", j.Type)
+		replayed := queue.ReviewAttempt{Model: r.jobModel(&j),
+			ChangedLines: size.Additions + size.Deletions, Truncated: size.Truncated,
+			Repo: j.Owner + "/" + j.Repo, Number: j.PRNumber, Head: j.HeadSHA, Base: j.BaseSHA,
+			Delivery: j.DeliveryID, Started: start, Outcome: found.Outcome, Effort: size.Effort,
+			Rate: j.SizeRate, BudgetMinutes: jobBudget(r.cfg, j), Files: max(len(prInfo.Files), prInfo.ChangedFiles),
+			BinaryFiles: size.BinaryFiles, PredictedMinutes: size.EstMinutes,
+			PublicationReplayed: true, ReviewID: found.ID,
+		}
+		r.recordAttempt(replayed, nil)
+		if j.PendingCommentID != 0 {
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+			cancel()
+		}
+		checkCtrl.finish("neutral", "An existing review for this delivery was found on GitHub.")
+		r.markStatus(ctx, j, "completed")
+		return attempts, nil
+	}
+
 	effBudget := effectiveBudgetMinutes(jobBudget(r.cfg, j), r.jobTimeout(&j))
 	slog.Info("review sizing", "job", j.JobKey, "delivery", j.DeliveryID,
 		"type", j.Type, "origin", j.Origin, "changed_files", prInfo.ChangedFiles,
@@ -336,6 +424,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	checkCtrl.setJob(j)
 	checkCtrl.start(formatRunningCheckSummary(j.HeadSHA, max(0, len(prInfo.Files)-size.GeneratedFiles), jobBudget(r.cfg, j)))
 	defer func() { r.recordAttempt(observation, err) }()
+
 	// Overrides can bypass estimates, but fullCoverage always rejects a
 	// truncated manifest. Offer a split before spending any review tokens.
 	if body := r.incompleteManifestBodyWith(prInfo, size.BinaryFiles); body != "" {
@@ -373,10 +462,28 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	freshStart := time.Now()
 	observation.PrepMS = freshStart.Sub(start).Milliseconds()
 	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree)
-	out, attempts, _, err := r.runReviewCrush(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation)
+	inspected := newInspectionSet()
+	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	discoveryMS := observation.ModelMS
 	observation.DiscoveryModelMS = &discoveryMS
+
+	if err != nil && crushErrorReason(err) == "malformed output" && out != "" {
+		// The repair retry still fails validation when even one finding's
+		// location stays unresolvable — but the output may carry verified
+		// findings worth publishing. Salvage it when it parses and at least
+		// one finding verifies; the partial-resolution filtering downstream
+		// drops the unanchored ones and fails closed on approval.
+		if validateReviewOutput(out) == nil {
+			if parsed, perr := parseReviewOutput(out); perr == nil {
+				if lp := resolveReviewLocations(ctx, prInfo, worktree, parsed.Comments); len(lp.verifiedFindings()) > 0 {
+					slog.Warn("salvaging verified findings from validation-failed output",
+						"job", j.JobKey, "verified", len(lp.verifiedFindings()), "unresolved", len(lp.Unresolved))
+					err = nil
+				}
+			}
+		}
+	}
 
 	if err != nil {
 		if ctx.Err() == context.Canceled {
@@ -421,6 +528,44 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	observation.OriginalFindings = len(review.Comments)
 	review.Comments = dedupeExactFindings(review.Comments)
 
+	// Binary files and omitted-but-uninspected diffs are unseen code and
+	// must block approval exactly like policy-withheld diffs. Binary content
+	// can never be reviewed as text — it joins the disclosure
+	// unconditionally. An omitted text diff the model actually inspected
+	// through the repository tools WAS reviewed; one it never touched was
+	// not, no matter what the verdict claims.
+	_, omittedDiffs, binaryDiffs := reviewPatchDetailed(prInfo, r.cfg.MaxPatchBytes)
+	byPath := map[string]*github.FileInfo{}
+	for _, f := range prInfo.Files {
+		byPath[f.Path] = f
+	}
+	withheldSet := map[string]bool{}
+	for _, w := range withheldDiffs {
+		withheldSet[w] = true
+	}
+	for _, path := range binaryDiffs {
+		if f := byPath[path]; f != nil && f.PreviousPath != "" && f.Additions == 0 && f.Deletions == 0 {
+			continue // pure rename — no content change to review
+		}
+		if !withheldSet[path] {
+			withheldSet[path] = true
+			withheldDiffs = append(withheldDiffs, path)
+		}
+	}
+	var uninspectedDiffs []string
+	for _, path := range omittedDiffs {
+		if inspected.has(path) {
+			continue
+		}
+		if f := byPath[path]; f != nil && f.PreviousPath != "" && inspected.has(f.PreviousPath) {
+			continue
+		}
+		if !withheldSet[path] {
+			withheldSet[path] = true
+			uninspectedDiffs = append(uninspectedDiffs, path)
+		}
+	}
+
 	failValidation := func(reason, category string) (int, error) {
 		observation.Outcome = "invalid_output"
 		if r.metrics != nil {
@@ -433,12 +578,72 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if reason := checkFindingSemantics(review); reason != "" {
 		return failValidation(reason, "semantic")
 	}
+	// Deterministic location resolution: exact diff line, conservative
+	// code-anchor relocation on the same file, or verified summary-only
+	// fallback. Unresolved findings never attach to a guessed line.
+	locPlan := resolveReviewLocations(ctx, prInfo, worktree, review.Comments)
+	observation.InlineFindings = len(locPlan.Inline)
+	observation.SummaryFindings = len(locPlan.Summary)
+	observation.UnresolvedFindings = len(locPlan.Unresolved)
+	observation.LocationRecovery = locPlan.diagnostics()
+	if r.metrics != nil {
+		for _, rf := range locPlan.All {
+			r.metrics.IncLocationValidation(rf.Diagnostic.Result)
+			if rf.Result != locExactInline {
+				r.metrics.IncLocationRecovery(rf.Diagnostic.Result)
+			}
+		}
+		for range locPlan.Summary {
+			r.metrics.IncSummaryFinding()
+		}
+	}
+
+	// Partial location failure: when some findings verified and some did
+	// not, the verified ones still publish — silently dropping verified
+	// evidence because a sibling finding hallucinated its line would waste
+	// the whole pass. The unanchored findings are disclosed in the body and
+	// the verdict fails closed on approval below. Only when NOTHING verified
+	// is the review a write-off.
+	unresolvedCount := 0
+	var unanchored []string
+	if len(locPlan.Unresolved) > 0 {
+		if len(locPlan.verifiedFindings()) == 0 {
+			return failValidation(locPlan.Unresolved[0].ReasonDetail, "location")
+		}
+		unresolvedCount = len(locPlan.Unresolved)
+		var keptAll []resolvedFinding
+		var keptComments []domain.Comment
+		filtered := locationPlan{}
+		for i, item := range locPlan.All {
+			if item.Result == locUnresolved || item.Result == locInvalidPath {
+				unanchored = append(unanchored, fmt.Sprintf("`%s:%d`", item.Original.Path, item.Original.Line))
+				continue
+			}
+			keptAll = append(keptAll, item)
+			keptComments = append(keptComments, review.Comments[i])
+			switch item.Result {
+			case locExactInline, locVerifiedRelocatedInline:
+				filtered.Inline = append(filtered.Inline, item.Resolved)
+			case locVerifiedSummaryOnly:
+				filtered.Summary = append(filtered.Summary, item.Resolved)
+			}
+		}
+		filtered.All = keptAll
+		locPlan = filtered
+		review.Comments = keptComments
+		slog.Warn("dropping unanchored findings, preserving verified ones",
+			"job", j.JobKey, "dropped", unresolvedCount, "kept", len(keptComments))
+	}
+
 	freshCount := len(review.Comments)
 	freshSnapshot := append([]domain.Comment(nil), review.Comments...)
 
 	// Phase 2 begins only now: previous-review history is fetched strictly
 	// after the blind pass completed, and reconciliation runs in a separate
-	// isolated Crush session.
+	// isolated Crush session. Phase 1's verified-only comment set is what
+	// the reconcile pass sees — unanchored findings are already filtered
+	// out, so nothing the model claimed but could not verify leaks into the
+	// published verdict through re-verification.
 	priorCtx, stopPrior := context.WithTimeout(modelCtx, min(3*time.Minute, r.jobTimeout(&j)/5))
 	recheckStart := time.Now()
 	var prevReview *github.PreviousReview
@@ -459,42 +664,68 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			recheckState = "completed"
 		}
 	}
+	// A CHANGES_REQUESTED review whose findings cannot be read back — or
+	// whose own history recovery failed — is unverified history, never a
+	// clean slate: "not_needed" here is what used to let round 3 approve
+	// over a blocker it simply could not see. The one legitimate exception
+	// is a review whose findings were all dismissed by authorized humans.
+	if prevReview != nil && prevReview.State == "CHANGES_REQUESTED" {
+		unread := prevReview.HistoryIncomplete
+		if len(prevReview.Findings) == 0 && !slices.ContainsFunc(prevReview.Dismissed, func(d github.PriorFinding) bool {
+			return !d.Historical
+		}) {
+			unread = true
+		}
+		if unread {
+			recheckState = "history_unavailable"
+		}
+	}
+	preReconcileCount := len(review.Comments)
 	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation)
 	stopPrior()
 	if recheckState == "completed" && !recOK {
 		recheckState = "reconciliation_unavailable"
 	}
-	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState)
-	observation.RecheckState = recheckState
-	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
-	slog.Info("review reconciliation finished", "job", j.JobKey, "state", recheckState, "elapsed_ms", observation.RecheckMS, "delta_bytes", len(delta), "findings", len(review.PriorFindings))
 	if ctx.Err() == context.Canceled {
 		observation.TimeoutCategory = timeoutCancelled
 		return attempts, queue.ErrJobCancelled
 	}
 
-	// Deterministic location resolution: exact diff line, conservative
-	// code-anchor relocation on the same file, or verified summary-only
-	// fallback. Unresolved findings mean no verdict — never a guess.
-	locPlan := resolveReviewLocations(ctx, prInfo, worktree, review.Comments)
-	observation.InlineFindings = len(locPlan.Inline)
-	observation.SummaryFindings = len(locPlan.Summary)
-	observation.UnresolvedFindings = len(locPlan.Unresolved)
-	observation.LocationRecovery = locPlan.diagnostics()
-	if r.metrics != nil {
-		for _, rf := range locPlan.All {
-			r.metrics.IncLocationValidation(rf.Diagnostic.Result)
-			if rf.Result != locExactInline {
-				r.metrics.IncLocationRecovery(rf.Diagnostic.Result)
+	// Phase 2 can contribute additional comments for still-present blockers.
+	// Locations were resolved before the reconcile pass, so the extras are
+	// resolved here with the same rules — unanchored ones drop out with a
+	// warning and block approval, never attach to a guessed line.
+	if len(review.Comments) > preReconcileCount {
+		extras := review.Comments[preReconcileCount:]
+		extraPlan := resolveReviewLocations(ctx, prInfo, worktree, extras)
+		var kept []domain.Comment
+		for i, item := range extraPlan.All {
+			if item.Result == locUnresolved || item.Result == locInvalidPath {
+				unanchored = append(unanchored, fmt.Sprintf("`%s:%d`", item.Original.Path, item.Original.Line))
+				unresolvedCount++
+				continue
 			}
+			kept = append(kept, extras[i])
+			switch item.Result {
+			case locExactInline, locVerifiedRelocatedInline:
+				locPlan.Inline = append(locPlan.Inline, item.Resolved)
+			case locVerifiedSummaryOnly:
+				locPlan.Summary = append(locPlan.Summary, item.Resolved)
+			}
+			locPlan.All = append(locPlan.All, item)
 		}
-		for range locPlan.Summary {
-			r.metrics.IncSummaryFinding()
-		}
+		review.Comments = append(review.Comments[:preReconcileCount], kept...)
+		observation.UnresolvedFindings = unresolvedCount
 	}
-	if len(locPlan.Unresolved) > 0 {
-		return failValidation(locPlan.Unresolved[0].ReasonDetail, "location")
-	}
+
+	// Reconciliation accounting runs on the FINAL comment set: the verdict
+	// must reflect every still-present blocker, and only the post-filtering
+	// verdict proves it does.
+	verdictEvent, _ := verdict(rc, review.Comments)
+	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent, rc, prevReview)
+	observation.RecheckState = recheckState
+	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
+	slog.Info("review reconciliation finished", "job", j.JobKey, "state", recheckState, "elapsed_ms", observation.RecheckMS, "delta_bytes", len(delta), "findings", len(review.PriorFindings))
 
 	// Lifecycle observations are telemetry and transparency notes only.
 	lifecycleCounts, rediscovered := classifyLifecycle(prInfo.Files, freshSnapshot, prevReview, review.PriorFindings)
@@ -507,9 +738,26 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 		return failValidation(validationErr.Error(), "semantic")
 	}
-	validated.state, validated.outcome = failClosedVerdict(validated.state, validated.outcome, recheckState)
+
+	// The universal fail-closed invariant: APPROVE asserts every prior
+	// finding verified fixed, zero diffs withheld unseen, and zero findings
+	// unresolved. Anything less downgrades to a plain comment, and a degraded
+	// comment never carries the verdict marker that would clear prior blockers.
+	priorCount := 0
+	if prevReview != nil {
+		priorCount = len(prevReview.Findings)
+	}
+	safety := approvalSafety{
+		priorFixed: allPriorFixed(review, priorCount, recheckState, rc, prevReview),
+		withheld:   append(append([]string(nil), withheldDiffs...), uninspectedDiffs...),
+		allSkipped: len(prInfo.Files) > 0 && len(withheldDiffs)+len(uninspectedDiffs) >= len(prInfo.Files),
+		unresolved: unresolvedCount,
+	}
+	if !safety.mayApprove(validated.state) && validated.state == "APPROVE" {
+		validated.state, validated.outcome = "COMMENT", "commented"
+	}
 	review = validated.output
-	observation.EvidenceComplete = true
+	observation.EvidenceComplete = safety.verifiedClean()
 	verifiedAll := review.Comments
 	reviewEvidence(&observation, review, freshCount)
 	observation.Fresh = observation.OriginalFindings
@@ -547,12 +795,44 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if len(rediscovered) > 0 {
 		fmt.Fprintf(&notes, "\n_Note: %d finding(s) matched an earlier dismissal and were independently rediscovered on the current revision; current evidence is preserved without suppression._", len(rediscovered))
 	}
+	if len(unanchored) > 0 {
+		fmt.Fprintf(&notes, "\n_Warning: %d reported finding(s) could not be anchored to verified code and were withheld: %s. Treat the review as incomplete._", len(unanchored), strings.Join(unanchored, ", "))
+	}
+	if len(withheldDiffs) > 0 {
+		shown := withheldDiffs
+		more := ""
+		if len(shown) > 20 {
+			more = fmt.Sprintf(" (+%d more)", len(shown)-20)
+			shown = shown[:20]
+		}
+		quoted := make([]string, len(shown))
+		for i, w := range shown {
+			quoted[i] = "`" + w + "`"
+		}
+		fmt.Fprintf(&notes, "\n_Skipped diffs (generated/ignored policy or binary content): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
+	}
+	if len(uninspectedDiffs) > 0 {
+		shown := uninspectedDiffs
+		more := ""
+		if len(shown) > 20 {
+			more = fmt.Sprintf(" (+%d more)", len(shown)-20)
+			shown = shown[:20]
+		}
+		quoted := make([]string, len(shown))
+		for i, w := range shown {
+			quoted[i] = "`" + w + "`"
+		}
+		fmt.Fprintf(&notes, "\n_Uninspected diffs (omitted from the prompt and never examined): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
+	}
+	if len(withheldDiffs)+len(uninspectedDiffs) > 0 && safety.allSkipped {
+		notes.WriteString("\n_All changed files were skipped or left uninspected — no code was reviewed. Manual review is required._")
+	}
 
 	var tail strings.Builder
 	if len(review.FollowUps) > 0 {
 		tail.WriteString("\n\n### Suggested follow-up issues (out of scope for this PR)\n")
 		for _, f := range review.FollowUps {
-			fmt.Fprintf(&tail, "- **%s** — %s\n", f.Title, f.Description)
+			fmt.Fprintf(&tail, "- **%s** — %s\n", stripProtocolMarkers(f.Title), stripProtocolMarkers(f.Description))
 		}
 	}
 
@@ -561,14 +841,17 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Verdict runs across ALL verified findings (both inline and summary-only).
 	state := validated.state
 	prefix := ""
-	// The clean-prefix asserts verification. When prior findings could not be
-	// re-verified the assertion is unproven — the degradation note in the
-	// body speaks for itself instead.
-	verifiedHistory := recheckState == "completed" || recheckState == "not_needed"
-	if state != "REQUEST_CHANGES" && verifiedHistory {
+	// The clean-prefix asserts verified completeness: verified history,
+	// nothing unresolved, and no withheld unseen diffs. When any of those
+	// fail, the body notes speak for themselves instead.
+	if state != "REQUEST_CHANGES" && safety.cleanPrefixHonest() {
 		prefix = "**No blocking issues found.**\n\n"
 	}
-	if state == "COMMENT" {
+	// The verdict marker makes a COMMENT count as a formal verdict for
+	// future prior-finding tracking. A degraded comment — unverified
+	// history, unresolved findings, or nothing reviewed at all — must never
+	// clear an earlier CHANGES_REQUESTED on retry.
+	if state == "COMMENT" && safety.verifiedClean() {
 		tail.WriteString("\n\n<!-- elyoraa-verdict -->")
 	}
 	growth := scopeSummary(modelCtx, worktree, prevReview, prInfo, j.OpeningRevision, state == "REQUEST_CHANGES", gen)
@@ -576,14 +859,20 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.metrics.IncGrowthAdvisory()
 	}
 	tail.WriteString(growth)
-	pubMarker := buildPublicationMarker(observation.Repo, observation.Number, j.HeadSHA, j.DeliveryID)
-
+	if state == "REQUEST_CHANGES" && !safety.priorFixed {
+		// The round could not fully account for its own prior history —
+		// unavailable, degraded, or left unverified. Admit it with the
+		// one-line hidden marker so the next round walks further back
+		// instead of trusting this review alone. GitHub already stores the
+		// findings themselves; no payload rides along.
+		tail.WriteString("\n\n" + github.HistoryIncompleteMarker)
+	}
 	publishStart := time.Now()
 	skipLabel := ""
 	if j.TriggerAuthor == "" && j.TriggerComment == "" && (j.Origin == "" || j.Origin == domain.OriginAuto) {
 		skipLabel = skipLabelFor(r.cfg, rc)
 	}
-	publication, pubErr := r.publishValidatedReview(ctx, &j, prInfo, validated, prose, prefix, notes.String(), tail.String(), pubMarker, skipLabel)
+	publication, pubErr := r.publishValidatedReview(ctx, &j, prInfo, validated, prose, prefix, notes.String(), tail.String(), pubMarker, skipLabel, safety.verifiedClean())
 	observation.PublishMS = time.Since(publishStart).Milliseconds()
 	if pubErr != nil {
 		if errors.Is(pubErr, queue.ErrJobCancelled) {
@@ -634,6 +923,21 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	return attempts, nil
 }
 
+// protocolMarkerPattern matches every hidden elyoraa-* HTML comment the
+// server itself uses for machine-readable state (history admission, verdict
+// marker, size metadata, publication reconciliation). Go's
+// json.Marshal escapes angle brackets, so a genuine marker never contains
+// a raw ">" inside its payload.
+var protocolMarkerPattern = regexp.MustCompile(`(?s)<!--\s*elyoraa-[^>]*-->`)
+
+// stripProtocolMarkers removes protocol markers from untrusted model text:
+// a summary or finding body quoting <!-- elyoraa-verdict --> or a fake
+// history admission must never smuggle machine-readable state into the
+// published review.
+func stripProtocolMarkers(s string) string {
+	return protocolMarkerPattern.ReplaceAllString(s, "")
+}
+
 // publishReviewWithRecovery posts the formal review and recovers safely from
 // confirmed invalid-location rejections (retrying once as summary-only without
 // re-running the model) and uncertain network outcomes (reconciling via the
@@ -647,6 +951,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	fileComments []github.FileComment,
 	inlineFindings []domain.Comment,
 	state, outcome, marker, skipLabel string,
+	verifiedClean bool,
 ) (reviewPublication, error) {
 	// The body is composed as prefix + prose + notes + one findings section +
 	// structural tail. It is refit whenever its composition changes (inline
@@ -655,7 +960,12 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	// and only free-form prose is trimmed. The publication marker appears
 	// exactly once at the end even if model prose happens to contain it.
 	compose := func(findings []domain.Comment) string {
-		body := fitReviewBody(prose, prefix, notes+formatSummaryFindings(findings)+tail)
+		cleaned := make([]domain.Comment, len(findings))
+		for i, f := range findings {
+			f.Body = stripProtocolMarkers(f.Body)
+			cleaned[i] = f
+		}
+		body := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(cleaned)+tail)
 		if marker != "" {
 			body = strings.ReplaceAll(body, marker, "")
 		}
@@ -695,7 +1005,13 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 		}
 		state = "COMMENT"
 		outcome = "commented"
-		summary = "<!-- elyoraa-verdict -->\n" + summary
+		// The malformed-approval fallback republishes as a comment. Only a
+		// verified clean review earns the formal-verdict marker — a degraded
+		// downgrade must never masquerade as a verdict that clears prior
+		// blockers on the next pass.
+		if verifiedClean {
+			summary = "<!-- elyoraa-verdict -->\n" + summary
+		}
 		id, err = r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
 	}
 	if err == nil {
@@ -1204,7 +1520,7 @@ func (r *ReviewUsecase) renderSplitPrompt(j *domain.Review, prInfo *github.PRInf
 		"Body":           j.Body,
 		"Author":         j.Author,
 		"HeadSHA":        j.HeadSHA,
-		"BaseSHA":        j.BaseSHA,
+		"BaseSHA":        effectiveBaseSHA(prInfo, j),
 		"BotHandle":      r.cfg.BotHandle,
 		"TriggerComment": j.TriggerComment,
 		"Size":           size,
@@ -1311,7 +1627,7 @@ func (r *ReviewUsecase) renderPrompt(j *domain.Review, prInfo *github.PRInfo, gu
 		"Title":       j.Title,
 		"Body":        j.Body,
 		"HeadSHA":     j.HeadSHA,
-		"BaseSHA":     j.BaseSHA,
+		"BaseSHA":     effectiveBaseSHA(prInfo, j),
 		"RepoKey":     fmt.Sprintf("%s/%s", j.Owner, j.Repo),
 		"Guidelines":  guidelines,
 		"Intent":      intent,
@@ -1348,13 +1664,35 @@ const crushPreflightTimeout = 60 * time.Second
 // exec), recorded for calibration — pickup→finish includes retry backoffs
 // that would otherwise depress the measured lines-per-minute rate.
 func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error) (string, int, time.Duration, error) {
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil, false)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil, false, nil)
+}
+
+// effectiveBaseSHA is the revision base-side content must be compared
+// against: the true merge-base when resolved, the base branch tip otherwise.
+// git diff BASE...HEAD already applies merge-base semantics to the diff
+// itself, but show BASE:path reads a literal revision — the branch tip's
+// version of a file is NOT the code the PR diverged from.
+func effectiveBaseSHA(prInfo *github.PRInfo, j *domain.Review) string {
+	if prInfo != nil && reviewSHA.MatchString(prInfo.MergeBaseSHA) {
+		return prInfo.MergeBaseSHA
+	}
+	return j.BaseSHA
 }
 
 // runReviewCrush runs a review-phase Crush session: pinned read-only git
 // against the PR's exact base/head revisions and no sync tool. Used by both
 // the blind fresh review and the post-discovery reconciliation pass.
 func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt) (string, int, time.Duration, error) {
+	return r.runReviewCrushInspected(ctx, j, worktree, prompt, validate, prInfo, observation, newInspectionSet())
+}
+
+// runReviewCrushInspected is runReviewCrush plus inspection accounting:
+// the repo paths the model successfully read or diffed in the winning
+// model session are aggregated into inspected so approval gating can tell
+// "omitted from the prompt but examined via tools" apart from "never
+// seen". Reads from a failed session never carry into a fresh retry's
+// credit — only a --continue repair shares its session's ledger.
+func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet) (string, int, time.Duration, error) {
 	changed := make(map[string]bool, len(prInfo.Files))
 	for _, f := range prInfo.Files {
 		changed[f.Path] = true
@@ -1363,9 +1701,9 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 		}
 	}
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
-		return startReviewRepo(attemptCtx, worktree, j.BaseSHA, j.HeadSHA, changed)
+		return startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
 	}
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected)
 }
 
 // runCrushCore invokes the Crush CLI, retrying transient failures with
@@ -1376,7 +1714,7 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 // failure across the full retry chain. It returns the combined output, the
 // number of attempts used, the final attempt's wall time, and the final
 // error (if any).
-func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet) (string, int, time.Duration, error) {
 	tmpDir, err := os.MkdirTemp("", "elyoraa-review-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -1397,8 +1735,20 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 
 	maxRetries := max(r.cfg.CrushMaxRetries, 0)
 	malformedRetried := false
+	resumeSession := 0 // attempt whose session a validation-repair retry continues
+	repairPrompt := ""
+	// Inspection credit is scoped to the model session that produced the
+	// final output: a fresh (non---continue) attempt starts a new ledger,
+	// and a validation-repair retry keeps accumulating into the session it
+	// resumes. Reads from a session whose output was discarded never
+	// count.
+	var sessionInspect *inspectionSet
 
 	for attempt := 1; ; attempt++ {
+		if resumeSession == 0 {
+			sessionInspect = newInspectionSet()
+		}
+		attemptInspect := newInspectionSet()
 		attemptTimeout := r.attemptTimeout(j)
 		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		attemptDeadline, attemptHasDeadline := attemptCtx.Deadline()
@@ -1409,6 +1759,7 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 
 		var out string
 		var runErr error
+		var repoToolCalls int64
 		transient := true
 		reason := "preflight"
 
@@ -1450,10 +1801,25 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 			}
 			log.Info("crush run started")
 			input := prompt
-			if attemptHasDeadline {
-				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + prompt
+			runArgs := args
+			sessionAttempt := attempt
+			if resumeSession != 0 {
+				// A validation failure means the model DID the work but
+				// formatted it wrong. Continuing the same session lets it
+				// repair the output with full knowledge of what it already
+				// inspected, instead of re-running the entire review — and
+				// burning the entire token budget — from scratch.
+				runArgs = append(append([]string{}, args...), "--continue")
+				input = repairPrompt
+				sessionAttempt = resumeSession
+				log.Info("resuming crush session for validation repair", "session_attempt", resumeSession)
 			}
-			out, runErr = r.execCrush(attemptCtx, tmpDir, args, input, attempt, 0)
+			if attemptHasDeadline {
+				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + input
+			}
+			repo.inspect = attemptInspect
+			out, runErr = r.execCrush(attemptCtx, tmpDir, runArgs, input, attempt, sessionAttempt, 0)
+			repoToolCalls = repo.toolCalls.Load()
 			repo.Close()
 			switch {
 			case runErr != nil:
@@ -1464,22 +1830,43 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 			case validate != nil:
 				if verr := validate(out); verr != nil {
 					// Malformed output is fail-closed: never approve, retry at
-					// most once as a plain re-attempt.
+					// most once as a session-resumed repair attempt.
 					transient = false
 					runErr, reason = verr, "malformed output"
+					repairPrompt = fmt.Sprintf("Your previous response did not satisfy the required output format. Validation error: %s\n\nEmit the complete corrected output now, exactly in the required format. You have already inspected the repository in this session — do not repeat the analysis, just produce conforming output.", verr.Error())
 				}
 			}
 		}
 		cancel()
+		sessionInspect.union(attemptInspect)
 		if observation != nil {
 			attemptMS := time.Since(attemptStart).Milliseconds()
 			observation.Tries += 1
 			observation.ModelMS += attemptMS
 			observation.ModelTriesMS = append(observation.ModelTriesMS, attemptMS)
+			observation.ToolCalls += int(repoToolCalls)
 			readUsage(tmpDir, attempt, observation)
+		} else {
+			// Non-review jobs (gate, respond, issue, split) have no journal
+			// observation — but their cost is just as real. Recover the
+			// token usage into the metrics registry and the logs so every
+			// job type's spend is observable.
+			tmp := &queue.ReviewAttempt{}
+			readUsage(tmpDir, attempt, tmp)
+			if r.metrics != nil {
+				r.metrics.IncReviewTokens("input", tmp.InputTokens)
+				r.metrics.IncReviewTokens("output", tmp.OutputTokens)
+				r.metrics.IncReviewTokens("cached", tmp.CachedTokens)
+			}
+			slog.Info("crush attempt usage", "job", j.JobKey, "type", j.Type, "attempt", attempt,
+				"input_tokens", tmp.InputTokens, "output_tokens", tmp.OutputTokens,
+				"cached_tokens", tmp.CachedTokens, "tool_calls", repoToolCalls)
 		}
 
 		if runErr == nil {
+			if inspectOut != nil {
+				inspectOut.union(sessionInspect)
+			}
 			return out, attempt, time.Since(attemptStart), nil
 		}
 
@@ -1510,7 +1897,19 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 			return out, attempt, time.Since(attemptStart), &crushRunError{cause: runErr, reason: reason, transient: transient}
 		}
 		if malformed {
+			// A format repair resumes the live session with a one-line
+			// prompt — there is no provider outage to back off from, and
+			// waiting 30s+ before a cheap repair just burns wall clock.
+			wait = 0
 			malformedRetried = true
+			// Only a cleanly exited attempt leaves a resumable session — and
+			// malformed output implies exactly that. Transient crashes and
+			// timeouts start fresh attempt dirs without --continue.
+			if resumeSession == 0 {
+				resumeSession = attempt
+			}
+		} else {
+			resumeSession = 0
 		}
 
 		log.Warn("crush attempt failed, will retry", "error", runErr, "reason", reason, "output", tail, "retry_in", wait.String())
@@ -1693,8 +2092,8 @@ func (r *ReviewUsecase) crushPreflight(ctx context.Context, dir string) error {
 
 // execCrush sends the prompt on stdin and parses stdout alone: diagnostics on
 // stderr must never be mistaken for an agent's JSON review or action block.
-func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt int, waitDelay time.Duration) (string, error) {
-	cmd := r.crushCommand(ctx, dir, args, attempt)
+func (r *ReviewUsecase) execCrush(ctx context.Context, dir string, args []string, prompt string, attempt, sessionAttempt int, waitDelay time.Duration) (string, error) {
+	cmd := r.crushCommand(ctx, dir, args, sessionAttempt)
 	if waitDelay > 0 {
 		cmd.WaitDelay = waitDelay
 	}
@@ -2051,7 +2450,18 @@ func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string
 			return err
 		}
 		if lp := resolveReviewLocations(ctx, prInfo, worktree, parsed.Comments); len(lp.Unresolved) > 0 {
-			return fmt.Errorf("unresolvable finding location: %s", lp.Unresolved[0].ReasonDetail)
+			// Every unresolved reason goes into the validation error so the
+			// single repair turn can fix all bad locations at once instead
+			// of discovering them one retry at a time.
+			reasons := make([]string, 0, len(lp.Unresolved))
+			for i, u := range lp.Unresolved {
+				if i >= 5 {
+					reasons = append(reasons, fmt.Sprintf("(%d more)", len(lp.Unresolved)-5))
+					break
+				}
+				reasons = append(reasons, u.ReasonDetail)
+			}
+			return fmt.Errorf("unresolvable finding location: %s", strings.Join(reasons, "; "))
 		}
 		return nil
 	}
@@ -2089,15 +2499,26 @@ func validateReconcileOutput(out string) error {
 // degrade to reconciliation_unavailable with every prior finding unclear.
 // And a clean phase 1 summary must never contradict the verdict when phase 2
 // re-adds still-present blockers the fresh pass missed.
-func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState string) string {
-	if recheckState == "completed" && len(review.Comments) == 0 {
+func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview) string {
+	if recheckState == "completed" && verdictEvent != "REQUEST_CHANGES" {
 		unaccounted := false
-		for _, pf := range review.PriorFindings {
-			if pf.Status == "still_present" {
-				unaccounted = true
-				break
+		for i, pf := range review.PriorFindings {
+			if pf.Status != "still_present" {
+				continue
 			}
+			// An advisory finding that stays open is disclosure, not a
+			// veto: only blocking priors can contradict the verdict.
+			if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
+				continue
+			}
+			unaccounted = true
+			break
 		}
+		// A still-present blocker must surface in the verdict — normally via
+		// its re-verified additional comment. When it does not (the extra was
+		// missing, invalid, or unverifiable, or the fresh pass emitted only a
+		// low nit), reconciliation cannot be trusted to have accounted for
+		// the blocker: degrade instead of letting the verdict contradict it.
 		if unaccounted {
 			for i := range review.PriorFindings {
 				review.PriorFindings[i].Status = "unclear"
@@ -2111,15 +2532,59 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 	return recheckState
 }
 
-// failClosedVerdict keeps auto-approval honest: APPROVE asserts no blockers
-// exist, and when prior findings could not be verified (history or
-// reconciliation unavailable) that assertion is unproven — downgrade to a
-// plain comment. Fail closed, never silent.
-func failClosedVerdict(state, outcome, recheckState string) (string, string) {
-	if state == "APPROVE" && recheckState != "completed" && recheckState != "not_needed" {
-		return "COMMENT", "commented"
+// allPriorFixed reports whether every prior finding is verified resolved:
+// either there was nothing to re-check, or reconciliation completed and
+// accounted for every single finding as fixed. Anything less — unavailable
+// history, degraded reconciliation, a still-present or unclear entry — is
+// not a verified-clean history and can never ground an approval.
+func allPriorFixed(review *domain.Output, priorCount int, recheckState string, rc domain.RepoConfig, prev *github.PreviousReview) bool {
+	if recheckState == "not_needed" {
+		return true
 	}
-	return state, outcome
+	if recheckState != "completed" || len(review.PriorFindings) != priorCount {
+		return false
+	}
+	for i, pf := range review.PriorFindings {
+		// Advisory findings are disclosed while open but never gate
+		// approval — the same severity policy as the fresh verdict.
+		if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
+			continue
+		}
+		if pf.Status != "fixed" {
+			return false
+		}
+	}
+	return true
+}
+
+// approvalSafety collects the post-discovery facts that decide whether the
+// verdict may approve, whether the clean-prefix assertion is honest, and
+// whether the publication counts as a formal verdict for future tracking.
+// The universal invariant: APPROVE requires a clean verdict AND verified
+// history AND zero withheld unseen diffs AND zero unresolved findings.
+type approvalSafety struct {
+	priorFixed bool
+	withheld   []string
+	allSkipped bool
+	unresolved int
+}
+
+// mayApprove is the universal fail-closed approval invariant.
+func (s approvalSafety) mayApprove(state string) bool {
+	return state == "APPROVE" && s.priorFixed && len(s.withheld) == 0 && s.unresolved == 0
+}
+
+// verifiedClean reports whether a COMMENT verdict is a fully verified clean
+// verdict — safe to mark as a formal verdict that supersedes prior reviews.
+// A degraded or incomplete review never clears earlier blockers on retry.
+func (s approvalSafety) verifiedClean() bool {
+	return s.priorFixed && len(s.withheld) == 0 && s.unresolved == 0
+}
+
+// cleanPrefixHonest reports whether "No blocking issues found" tells the
+// truth: verified history, nothing unresolved, and nothing withheld unseen.
+func (s approvalSafety) cleanPrefixHonest() bool {
+	return s.priorFixed && s.unresolved == 0 && len(s.withheld) == 0
 }
 
 // validReconcileExtras validates phase 2's candidate additional comments
@@ -2159,7 +2624,7 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		}
 	}
 
-	prompt, err := r.renderReconcilePrompt(j, prev, review, delta)
+	prompt, err := r.renderReconcilePrompt(j, prInfo, prev, review, delta)
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
@@ -2173,6 +2638,7 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, validateReconcileOutput, prInfo, recheckObs)
 	observation.InputTokens += recheckObs.InputTokens
 	observation.OutputTokens += recheckObs.OutputTokens
+	observation.ToolCalls += recheckObs.ToolCalls
 	observation.CachedTokens += recheckObs.CachedTokens
 	observation.UsageReports += recheckObs.UsageReports
 	if err != nil {
@@ -2187,6 +2653,16 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	rec, err := parseReconcileOutput(out)
 	if err != nil {
 		slog.Warn("reconcile output parse failed", "job", j.JobKey, "error", err)
+		markUnclear()
+		return false
+	}
+
+	// An empty object or missing prior_findings_status is not verification:
+	// with real findings to re-check, the reconcile pass must account for
+	// every one of them or the reconciliation degrades instead of silently
+	// treating silence as completed work.
+	if len(rec.PriorFindings) == 0 {
+		slog.Warn("reconcile output omitted all prior findings", "job", j.JobKey)
 		markUnclear()
 		return false
 	}
@@ -2227,7 +2703,7 @@ func parseReconcileOutput(out string) (*reconcileOutput, error) {
 	return &rec, nil
 }
 
-func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.PreviousReview, review *domain.Output, delta string) (string, error) {
+func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string) (string, error) {
 	tmpl, err := template.ParseFiles(filepath.Join(r.cfg.PromptsDir, "reconcile.md"))
 	if err != nil {
 		return "", err
@@ -2239,7 +2715,7 @@ func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prev *github.Pre
 		"Title":         j.Title,
 		"HeadSHA":       j.HeadSHA,
 		"Findings":      prev.Findings,
-		"BaseSHA":       j.BaseSHA,
+		"BaseSHA":       effectiveBaseSHA(prInfo, j),
 		"Delta":         delta,
 		"FreshComments": review.Comments,
 	}

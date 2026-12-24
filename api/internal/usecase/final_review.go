@@ -97,7 +97,7 @@ func fitReviewBody(prose, prefix, tail string) string {
 	return prefix + prose + tail
 }
 
-func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, notes, tail, marker, skipLabel string) (reviewPublication, error) {
+func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, notes, tail, marker, skipLabel string, verifiedClean bool) (reviewPublication, error) {
 	if validated.output == nil {
 		return reviewPublication{}, errors.New("missing final review validation")
 	}
@@ -107,7 +107,18 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 		return reviewPublication{}, queue.ErrJobCancelled
 	}
 	summaryFindings := append([]domain.Comment(nil), validated.locations.Summary...)
-	inline := validated.locations.Inline
+	inline := append([]domain.Comment(nil), validated.locations.Inline...)
+	// Every model-controlled text field is untrusted: a marker quoted into a
+	// cause/baseline/verification line smuggles machine-readable state into
+	// the published thread exactly like a finding body would. Stripping here
+	// covers both the inline rendering and any summary fallback below.
+	for i := range inline {
+		inline[i].Body = stripProtocolMarkers(inline[i].Body)
+		inline[i].RootCause = stripProtocolMarkers(inline[i].RootCause)
+		inline[i].Baseline = stripProtocolMarkers(inline[i].Baseline)
+		inline[i].Verification = stripProtocolMarkers(inline[i].Verification)
+		inline[i].RegressionTest = stripProtocolMarkers(inline[i].RegressionTest)
+	}
 	comments := r.gh.MapCommentsToPositions(pr.Files, inline)
 	if len(comments) != len(inline) {
 		// A position-mapping failure demotes every inline finding into the
@@ -115,5 +126,5 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 		summaryFindings = append(summaryFindings, inline...)
 		comments, inline = nil, nil
 	}
-	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, notes, tail, summaryFindings, comments, inline, validated.state, validated.outcome, marker, skipLabel)
+	return r.publishReviewWithRecovery(ctx, j, pr, prose, prefix, notes, tail, summaryFindings, comments, inline, validated.state, validated.outcome, marker, skipLabel, verifiedClean)
 }

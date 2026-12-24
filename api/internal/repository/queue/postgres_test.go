@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -366,5 +367,37 @@ func TestPostgresJobTracker_ListFilteredPushdown(t *testing.T) {
 	combo := tr.ListFiltered(ctx, JobFilter{Status: JobStatusQueued, PR: 2})
 	if len(combo) != 1 || combo[0].JobKey != "o/r/2/c" {
 		t.Fatalf("combined filter: %+v", combo)
+	}
+}
+
+// The Postgres monotonic daily counter counts every start — repeat runs of
+// one SHA overwrite the same job_records row but must still consume budget.
+func TestPostgresDailyCapCountsRepeatRuns(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	tr := NewPostgresJobTracker(pool, "inst")
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	// Before the day's first job the scalar read returns (0, nil) — a bare
+	// SELECT would scan zero rows and the ErrNoRows would fail the cap
+	// closed, rejecting every job as ErrCapped.
+	if n, err := CountStartedSince(ctx, tr, "o", "r", midnight); err != nil || n != 0 {
+		t.Fatalf("unseen repo/day: got (%d, %v), want (0, nil)", n, err)
+	}
+	for i := 0; i < 3; i++ {
+		j := pgJob(fmt.Sprintf("o/r/7/sha%d", i))
+		j.Owner, j.Repo, j.PRNumber = "o", "r", 7
+		tr.Started(ctx, j)
+	}
+	// A repeat run of the same SHA updates the same record — one unit of
+	// work, not a new one.
+	j := pgJob("o/r/7/sha0")
+	j.Owner, j.Repo, j.PRNumber = "o", "r", 7
+	tr.Started(ctx, j)
+	n, err := CountStartedSince(ctx, tr, "o", "r", midnight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("started jobs undercounted: got %d want 3", n)
 	}
 }

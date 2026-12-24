@@ -34,11 +34,11 @@ func TestCrushRepoRejectsTraversalAndSymlinkedAncestors(t *testing.T) {
 		"./sub/real/config",
 		"sub/link/config",
 	} {
-		if out, err := repo.read(path, 0); err == nil {
+		if out, err := repo.read(path, 0, 0); err == nil {
 			t.Fatalf("read %q succeeded: %q", path, out)
 		}
 	}
-	if out, err := repo.read("sub/real/config", 0); err != nil || !strings.Contains(out, "safe") {
+	if out, err := repo.read("sub/real/config", 0, 0); err != nil || !strings.Contains(out, "safe") {
 		t.Fatalf("valid file rejected: %q, %v", out, err)
 	}
 }

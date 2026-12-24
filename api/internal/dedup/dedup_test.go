@@ -136,10 +136,10 @@ func TestDedupSplitSupersede(t *testing.T) {
 	}
 
 	// The stale split instance must not bind over the new job's slot.
-	if d.BindCancel(split, func() {}) {
+	if bound, _ := d.BindCancel(split, func() {}); bound {
 		t.Fatal("superseded split instance should not bind")
 	}
-	if !d.BindCancel(*got, func() {}) {
+	if bound, _ := d.BindCancel(*got, func() {}); !bound {
 		t.Fatal("superseding review should bind")
 	}
 
@@ -438,7 +438,7 @@ func TestBindCancelRecoveredJobIsTracked(t *testing.T) {
 	// Simulate a restart: nothing in the tracker, worker picks the job from
 	// the durable queue and binds.
 	cancelled := false
-	if !d.BindCancel(recovered, func() { cancelled = true }) {
+	if bound, _ := d.BindCancel(recovered, func() { cancelled = true }); !bound {
 		t.Fatal("recovered job should bind")
 	}
 
@@ -485,7 +485,7 @@ func TestTombstoneSurvivesFirstInstanceDone(t *testing.T) {
 	d.Done(a1)
 	a2 := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "aaa", JobKey: keyA,
 		Type: "review", Origin: domain.OriginMentionKeyword, DeliveryID: "d3"}
-	if d.BindCancel(a2, func() {}) {
+	if bound, _ := d.BindCancel(a2, func() {}); bound {
 		t.Fatal("queued duplicate of superseded key must not bind")
 	}
 
@@ -516,5 +516,147 @@ func TestTombstonesAreBounded(t *testing.T) {
 	d.mu.Unlock()
 	if n > maxTombstones {
 		t.Fatalf("tombstones unbounded: %d > %d", n, maxTombstones)
+	}
+}
+
+func TestCancelPRCancelsStaleHeadOnly(t *testing.T) {
+	d := New()
+	owner, repo, pr := "o", "r", 7
+	mk := func(sha, delivery string) domain.Review {
+		return domain.Review{Owner: owner, Repo: repo, PRNumber: pr, HeadSHA: sha, JobKey: JobKey(owner, repo, pr, sha), DeliveryID: delivery}
+	}
+	stale := mk("oldsha", "d1")
+	current := mk("newsha", "d2")
+	if _, _, ok := d.TryStart(t.Context(), stale); !ok {
+		t.Fatal("stale job rejected")
+	}
+	bound, err := d.BindCancel(stale, func() {})
+	if err != nil || !bound {
+		t.Fatal("stale job did not bind")
+	}
+	// The current-head job is a different key — both can be "in flight"
+	// briefly when a push lands mid-review.
+	if _, _, ok := d.TryStart(t.Context(), current); !ok {
+		t.Fatal("current job rejected")
+	}
+	if _, err := d.BindCancel(current, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	// Cancellation is keyed by the exact superseded (before) head.
+	d.CancelPR(t.Context(), owner, repo, pr, "oldsha")
+	// The stale job is tombstoned: a queued instance of it can never bind.
+	if bound, err := d.BindCancel(stale, func() {}); err != nil || bound {
+		t.Fatalf("stale job still bindable after synchronize: bound=%v err=%v", bound, err)
+	}
+	// The current-head job is untouched.
+	if bound, err := d.BindCancel(current, func() {}); err != nil || !bound {
+		t.Fatal("current-head job cancelled by synchronize")
+	}
+	// A cancellation keyed by anything else — including the new head —
+	// touches nothing.
+	if ids := d.CancelPR(t.Context(), owner, repo, pr, "newsha"); len(ids) != 0 {
+		t.Fatal("cancel keyed by the new head cancelled jobs")
+	}
+}
+
+func TestCancelPRExactHeadNeverKillsNewerReview(t *testing.T) {
+	// A late, out-of-order synchronize for commit B must not cancel the
+	// in-flight review of newer commit C.
+	d := New()
+	owner, repo, pr := "o", "r", 7
+	jobC := domain.Review{Owner: owner, Repo: repo, PRNumber: pr, HeadSHA: "commitC", JobKey: JobKey(owner, repo, pr, "commitC"), DeliveryID: "d-c"}
+	if _, _, ok := d.TryStart(t.Context(), jobC); !ok {
+		t.Fatal("job C rejected")
+	}
+	cancelled := false
+	if bound, err := d.BindCancel(jobC, func() { cancelled = true }); err != nil || !bound {
+		t.Fatal("job C did not bind")
+	}
+	// The event says "before: B, after: B'" — B is what gets cancelled, not C.
+	d.CancelPR(t.Context(), owner, repo, pr, "commitB")
+	if cancelled {
+		t.Fatal("late synchronize cancelled the newer review")
+	}
+	if bound, err := d.BindCancel(jobC, func() {}); err != nil || !bound {
+		t.Fatal("job C tombstoned by unrelated cancellation")
+	}
+}
+
+func TestCancelPRReturnsPendingCommentID(t *testing.T) {
+	d := New()
+	j := domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "a", JobKey: JobKey("o", "r", 7, "a"), DeliveryID: "d", PendingCommentID: 4242}
+	if _, _, ok := d.TryStart(t.Context(), j); !ok {
+		t.Fatal("rejected")
+	}
+	ids := d.CancelPR(t.Context(), "o", "r", 7, "a")
+	if len(ids) != 1 || ids[0] != 4242 {
+		t.Fatalf("pending comment id not returned: %v", ids)
+	}
+}
+
+func TestBindCancelErrorIsNotSupersession(t *testing.T) {
+	// The in-memory implementation has no failure mode — the contract is
+	// structural: callers must distinguish (false, nil) from (false, err).
+	d := New()
+	j := domain.Review{Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "x", JobKey: JobKey("o", "r", 1, "x")}
+	if _, _, ok := d.TryStart(t.Context(), j); !ok {
+		t.Fatal("rejected")
+	}
+	bound, err := d.BindCancel(j, func() {})
+	if err != nil || !bound {
+		t.Fatalf("healthy bind failed: bound=%v err=%v", bound, err)
+	}
+	// Genuine supersession returns (false, nil) — no error.
+	d.CancelPR(t.Context(), "o", "r", 1, "x")
+	bound, err = d.BindCancel(j, func() {})
+	if err != nil || bound {
+		t.Fatalf("superseded bind: bound=%v err=%v", bound, err)
+	}
+}
+
+// Accepted work must survive a synchronize cancellation: a human approved
+// the split's issue creation and a push race must not silently drop it.
+func TestCancelPRKeepsAcceptedSplit(t *testing.T) {
+	d := New()
+	head := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	split := domain.Review{
+		Type: "split", Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: head,
+		JobKey: JobKey("o", "r", 7, head), DeliveryID: "d-split",
+		SplitCreate: true, Origin: domain.OriginAccepted,
+		PendingCommentID: 4242,
+	}
+	if _, _, ok := d.TryStart(context.Background(), split); !ok {
+		t.Fatal("accepted split rejected")
+	}
+	cancelled := false
+	if bound, err := d.BindCancel(split, func() { cancelled = true }); err != nil || !bound {
+		t.Fatal("accepted split did not bind")
+	}
+	if ids := d.CancelPR(context.Background(), "o", "r", 7, head); len(ids) != 0 {
+		t.Fatalf("accepted split cancellation returned comments: %v", ids)
+	}
+	if cancelled {
+		t.Fatal("accepted split was cancelled by synchronize")
+	}
+	// The claim is still live: a redelivery cannot take it over.
+	if _, _, ok := d.TryStart(context.Background(), split); ok {
+		t.Fatal("cancelled claim allowed a duplicate takeover")
+	}
+
+	// A plain review job on the same key shape still cancels normally.
+	plain := domain.Review{
+		Type: "review", Owner: "o", Repo: "r", PRNumber: 9, HeadSHA: head,
+		JobKey: JobKey("o", "r", 9, head), DeliveryID: "d-review",
+	}
+	if _, _, ok := d.TryStart(context.Background(), plain); !ok {
+		t.Fatal("plain review rejected")
+	}
+	plainCancelled := false
+	if bound, err := d.BindCancel(plain, func() { plainCancelled = true }); err != nil || !bound {
+		t.Fatal("plain review did not bind")
+	}
+	d.CancelPR(context.Background(), "o", "r", 9, head)
+	if !plainCancelled {
+		t.Fatal("plain review was not cancelled — cancellation regressed")
 	}
 }

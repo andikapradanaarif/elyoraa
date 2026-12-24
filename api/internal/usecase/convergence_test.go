@@ -93,7 +93,7 @@ func TestReconcilePromptHasNoStabilization(t *testing.T) {
 		_ = i
 	}
 	review := &domain.Output{Comments: []domain.Comment{{Path: "x"}}}
-	prompt, err := r.renderReconcilePrompt(j, prev, review, "")
+	prompt, err := r.renderReconcilePrompt(j, nil, prev, review, "")
 	if err != nil {
 		t.Fatalf("reconcile prompt: %v", err)
 	}

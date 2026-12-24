@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
@@ -19,18 +20,56 @@ type recheckedComment struct {
 // canonical path, line, and normalized text — everything semantic is the
 // reconcile model's explicit responsibility (it is told what phase 1 found).
 func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) {
+	// Match each status entry to its prior finding by prior_index — the
+	// finding's identity — since a defect's line number legitimately moves
+	// between revisions. Duplicate or out-of-range indices are rejected
+	// (the entry is ignored, leaving the finding fail-closed unclear), and
+	// entries without an index fall back to positional matching. A valid
+	// status is never dropped merely because the model reported the moved
+	// line; the original path/line stays the canonical published identity.
+	validStatus := func(s string) bool {
+		return s == "fixed" || s == "still_present" || s == "unclear"
+	}
+	claims := map[int]int{}
+	for _, got := range rec.PriorFindings {
+		if got.PriorIndex != nil {
+			claims[*got.PriorIndex]++
+		}
+	}
+	byIndex := map[int]domain.PriorFindingStatus{}
+	for _, got := range rec.PriorFindings {
+		if got.PriorIndex == nil || !validStatus(got.Status) {
+			continue
+		}
+		i := *got.PriorIndex
+		if i < 0 || i >= len(prev.Findings) || claims[i] != 1 {
+			continue
+		}
+		if _, taken := byIndex[i]; !taken {
+			byIndex[i] = got
+		}
+	}
+	renames := buildRenameMap(files)
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
-		if i < len(rec.PriorFindings) {
-			got := rec.PriorFindings[i]
-			if got.Path == f.Path && got.Line == f.Line && (got.Status == "fixed" || got.Status == "still_present" || got.Status == "unclear") {
-				pf = got
-			}
+		if got, ok := byIndex[i]; ok {
+			pf.Status, pf.Evidence = got.Status, got.Evidence
+		} else if i < len(rec.PriorFindings) && rec.PriorFindings[i].PriorIndex == nil && validStatus(rec.PriorFindings[i].Status) &&
+			canonicalPath(rec.PriorFindings[i].Path, renames) == canonicalPath(f.Path, renames) {
+			// Indexless positional fallback is only trusted when the entry
+			// agrees on the file: a moved line still matches, but a status
+			// reported for a different path can never be evidence about
+			// this finding — mismatching files stay fail-closed unclear.
+			pf.Status, pf.Evidence = rec.PriorFindings[i].Status, rec.PriorFindings[i].Evidence
+		}
+		if pf.Status == "fixed" && strings.TrimSpace(pf.Evidence) == "" {
+			// "fixed" is the only status that restores approval — it must be
+			// earned with concrete disproving evidence, never asserted bare.
+			pf.Status, pf.Evidence = "unclear", ""
 		}
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}
-	renames := buildRenameMap(files)
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
 		// Same lightweight schema check as the fresh pass. An invalid extra
@@ -122,4 +161,37 @@ func verdict(rc domain.RepoConfig, comments []domain.Comment) (event, outcome st
 		return "APPROVE", "approved"
 	}
 	return "COMMENT", "commented"
+}
+
+// isBlockingSeverity mirrors verdict's policy for a single severity: which
+// findings can request changes under this repo's configuration. Unknown
+// severity is blocking — severity confusion never weakens a gate.
+func isBlockingSeverity(rc domain.RepoConfig, severity string) bool {
+	switch severity {
+	case "high":
+		return true
+	case "medium":
+		return rc.BlockOnSeverity != "high"
+	case "low":
+		return rc.BlockOnSeverity == "low"
+	default:
+		return true
+	}
+}
+
+// priorFindingBlocking reports whether a carried prior finding is blocking
+// under the repo's current policy, parsed from the published "**SEVERITY**:"
+// body prefix. An unreadable prefix is blocking — a finding whose severity
+// cannot be determined never earns an approval pass.
+func priorFindingBlocking(rc domain.RepoConfig, body string) bool {
+	body = strings.TrimSpace(body)
+	if !strings.HasPrefix(body, "**") {
+		return true
+	}
+	rest := body[2:]
+	end := strings.Index(rest, "**:")
+	if end < 0 {
+		return true
+	}
+	return isBlockingSeverity(rc, strings.ToLower(rest[:end]))
 }

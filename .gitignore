@@ -23,3 +23,4 @@ queue.db
 node_modules/
 admin/dist/
 api/server
+api/reviewscore

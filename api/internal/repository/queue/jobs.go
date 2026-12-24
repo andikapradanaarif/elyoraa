@@ -342,8 +342,10 @@ func NewBoltJobTracker(db *bolt.DB) (*BoltJobTracker, error) {
 		return nil, nil
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists([]byte(outcomesBucket))
-		return err
+		if _, err := tx.CreateBucketIfNotExists([]byte(outcomesBucket)); err != nil {
+			return err
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}

@@ -166,6 +166,143 @@ func (c *Cache) Fetch(ctx context.Context, owner, repo, token string) error {
 	return c.fetch(ctx, bare, tokenFile)
 }
 
+// FetchPR refreshes only what one PR job needs: the PR's head ref and its
+// base branch. A full Fetch pulls every branch and every open PR's head —
+// on a busy repository most of that work is irrelevant to the job paying
+// for it. When baseRef is empty the default branch HEAD is fetched instead.
+func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaultBranchHint string, prNumber int) error {
+	if !c.Registered(owner, repo) {
+		return ErrRepoNotCloned
+	}
+	bare := c.barePath(owner, repo)
+
+	unlock := c.lockFetch(bare)
+	defer unlock()
+
+	release, err := c.repoLock(ctx, bare)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tokenFile, cleanup, err := c.writeToken(token)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if !c.IsCloned(owner, repo) {
+		if err := c.cloneAllowed(ctx, owner, repo, tokenFile); err != nil {
+			return err
+		}
+	}
+	if err := c.ensureFetchRefspecs(ctx, bare); err != nil {
+		return fmt.Errorf("configure fetch refspecs: %w", err)
+	}
+	_ = c.updateLastReviewed(bare) // non-fatal
+
+	// Repo policy (.elyoraa.yml) and exclusions (.gitattributes) are read
+	// from the default branch — it must stay fresh even when the PR targets
+	// a different base, or a policy change on main is silently missed.
+	defBranch := ""
+	if out, err := serverGitCommand(ctx, "-C", bare, "symbolic-ref", "--short", "-q", "HEAD").Output(); err == nil {
+		defBranch = strings.TrimSpace(string(out))
+	}
+	updateHEAD := func(branch string) {
+		if err := serverGitCommand(ctx, "-C", bare, "symbolic-ref", "HEAD", "refs/heads/"+branch).Run(); err == nil {
+			defBranch = branch
+		}
+	}
+	// GitHub knows the remote's default branch authoritatively. A rename
+	// (master → main) leaves the bare HEAD pointing at a ref the remote
+	// deleted, so trust the hint over the stale symref.
+	if defaultBranchHint != "" && defaultBranchHint != defBranch {
+		updateHEAD(defaultBranchHint)
+	}
+	buildRefspecs := func() []string {
+		rs := []string{
+			fmt.Sprintf("+refs/pull/%d/head:refs/remotes/origin/pr/%d", prNumber, prNumber),
+		}
+		switch {
+		case baseRef != "":
+			rs = append(rs, "+refs/heads/"+baseRef+":refs/heads/"+baseRef)
+			if defBranch != "" && defBranch != baseRef {
+				rs = append(rs, "+refs/heads/"+defBranch+":refs/heads/"+defBranch)
+			}
+		case defBranch != "":
+			rs = append(rs, "+refs/heads/"+defBranch+":refs/heads/"+defBranch)
+		default:
+			rs = append(rs, "HEAD")
+		}
+		return rs
+	}
+	refspecs := buildRefspecs()
+	resolvedRemote := false
+	for attempt := 0; ; {
+		args := append([]string{"-C", bare, "fetch", "--update-head-ok", "origin"}, refspecs...)
+		cmd := c.gitCommand(ctx, tokenFile, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		fetchErr := fmt.Errorf("git fetch: %w\n%s", err, out)
+		if ctx.Err() != nil {
+			return fetchErr
+		}
+		msg := strings.ToLower(string(out))
+		// A deleted branch replaced by a branch "directory" (release →
+		// release/1.0) is a D/F conflict the narrow fetch can never repair:
+		// the stale ref blocks creating the new hierarchy. This is not a
+		// transient ref-lock race — retrying the same refspecs cannot help.
+		// The full pruned fetch removes the stale ref and converges.
+		if strings.Contains(msg, "exists; cannot create") || strings.Contains(msg, "some local refs could not be updated") {
+			slog.Warn("narrow fetch hit a ref conflict, falling back to full pruned fetch", "repo", bare)
+			if ferr := c.fetch(ctx, bare, tokenFile); ferr != nil {
+				return ferr
+			}
+			return nil
+		}
+		// The remote default branch may have been renamed without the hint
+		// (or the hint was absent): discover it once via ls-remote and retry
+		// with corrected refspecs.
+		if strings.Contains(msg, "couldn't find remote ref") && !resolvedRemote {
+			resolvedRemote = true
+			if branch := c.remoteDefaultBranch(ctx, bare, tokenFile); branch != "" {
+				updateHEAD(branch)
+				refspecs = buildRefspecs()
+				continue
+			}
+		}
+		if attempt >= len(fetchRetryDelays) || !isFetchRace(out) {
+			return fetchErr
+		}
+		slog.Warn("narrow fetch lost a ref race, retrying",
+			"repo", bare, "attempt", attempt+1, "error", strings.TrimSpace(string(out)))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fetchRetryDelays[attempt]):
+		}
+		attempt++
+	}
+}
+
+// remoteDefaultBranch discovers the remote's actual default branch with one
+// authenticated ls-remote — the only reliable answer when the bare clone's
+// HEAD symref predates a rename.
+func (c *Cache) remoteDefaultBranch(ctx context.Context, bare, tokenFile string) string {
+	out, err := c.gitCommand(ctx, tokenFile, "-C", bare, "ls-remote", "--symref", "origin", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	for line := range strings.Lines(string(out)) {
+		if branch, ok := strings.CutPrefix(line, "ref: refs/heads/"); ok {
+			// The line is "ref: refs/heads/<branch>\tHEAD" — the tab, not
+			// the newline, terminates the branch name.
+			return strings.TrimSpace(strings.SplitN(branch, "\t", 2)[0])
+		}
+	}
+	return ""
+}
+
 // fetch runs the fetch command, retrying ref-lock races that a cross-process
 // writer (another replica, a manual fetch) can still cause. The retry bounds
 // describe waits between attempts, so the attempt count is one more.

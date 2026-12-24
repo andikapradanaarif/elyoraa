@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,22 +30,30 @@ type Client struct {
 
 // PRInfo holds pull request metadata and patch data.
 type PRInfo struct {
-	Owner       string
-	Repo        string
-	Number      int
-	Title       string
-	Body        string
-	Author      string
-	BaseSHA     string
-	BaseRef     string
-	HeadSHA     string
-	IsDraft     bool
-	Merged      bool
-	Closed      bool
-	Labels      []string
-	Files       []*FileInfo
-	PatchText   string
-	PatchTooBig bool
+	Owner   string
+	Repo    string
+	Number  int
+	Title   string
+	Body    string
+	Author  string
+	BaseSHA string
+	// MergeBaseSHA is the true merge-base of base and head — the point the
+	// branch actually diverged at. BaseSHA is the base branch tip, which may
+	// have moved since; all base-side content comparisons must use this.
+	MergeBaseSHA string
+	BaseRef      string
+	// DefaultBranch is the repository's default branch reported by the API
+	// on the PR payload itself — zero extra calls. It authoritatively
+	// overrides a stale bare-clone HEAD symref after a branch rename.
+	DefaultBranch string
+	HeadSHA       string
+	IsDraft       bool
+	Merged        bool
+	Closed        bool
+	Labels        []string
+	Files         []*FileInfo
+	PatchText     string
+	PatchTooBig   bool
 	// FilesTruncated is true when the changed-file list hit the maxFiles cap,
 	// so the real PR size is larger than what Files describes.
 	ReviewableFiles    int
@@ -173,19 +182,20 @@ func (c *Client) GetPRMetadata(ctx context.Context, installationID int64, owner,
 	}
 
 	info := &PRInfo{
-		Owner:        owner,
-		Repo:         repo,
-		Number:       number,
-		Title:        pr.GetTitle(),
-		Body:         pr.GetBody(),
-		Author:       pr.GetUser().GetLogin(),
-		BaseSHA:      pr.GetBase().GetSHA(),
-		BaseRef:      pr.GetBase().GetRef(),
-		HeadSHA:      pr.GetHead().GetSHA(),
-		IsDraft:      pr.GetDraft(),
-		ChangedFiles: pr.GetChangedFiles(),
-		Merged:       pr.GetMerged(),
-		Closed:       pr.GetState() == "closed",
+		Owner:         owner,
+		Repo:          repo,
+		Number:        number,
+		Title:         pr.GetTitle(),
+		Body:          pr.GetBody(),
+		Author:        pr.GetUser().GetLogin(),
+		BaseSHA:       pr.GetBase().GetSHA(),
+		BaseRef:       pr.GetBase().GetRef(),
+		DefaultBranch: pr.GetBase().GetRepo().GetDefaultBranch(),
+		HeadSHA:       pr.GetHead().GetSHA(),
+		IsDraft:       pr.GetDraft(),
+		ChangedFiles:  pr.GetChangedFiles(),
+		Merged:        pr.GetMerged(),
+		Closed:        pr.GetState() == "closed",
 	}
 
 	for _, label := range pr.Labels {
@@ -692,6 +702,15 @@ type PriorReply struct {
 }
 
 // PriorFinding is one inline comment left by a previous bot review.
+// HistoryIncompleteMarker is the one-line hidden admission appended to a
+// CHANGES_REQUESTED review whose round could not fully account for its own
+// prior history. It carries no data — GitHub already stores every inline
+// comment, summary finding, and dismissal reply — it only tells the next
+// round to walk further back instead of trusting the latest review alone.
+// The stripProtocolMarkers pattern covers every elyoraa-* comment, so model
+// prose can never spoof it.
+const HistoryIncompleteMarker = "<!-- elyoraa-history-incomplete -->"
+
 type PriorFinding struct {
 	CommentID      int64
 	ReviewID       int64
@@ -728,6 +747,10 @@ type PreviousReview struct {
 	Findings    []PriorFinding
 	Older       []PriorFinding
 	Dismissed   []PriorFinding // kept strictly for post-discovery transparency; never sent to discovery
+	// HistoryIncomplete is set when the latest review declares it could not
+	// recover its own prior history AND the preceding review's open findings
+	// could not be recovered either — the open-finding set is unknowable.
+	HistoryIncomplete bool
 }
 
 // GetPreviousReview returns the most recent bot-authored review on the PR
@@ -874,6 +897,9 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			replies[parent] = append(replies[parent], PriorReply{Author: author, Body: boundedFeedback(cm.GetBody(), 1024), IsBot: strings.HasSuffix(strings.ToLower(author), "[bot]")})
 		}
 	}
+	// capped records any finding dropped by the maxFindings budget: an
+	// incomplete picture of open findings must fail closed downstream.
+	capped := false
 	seen := map[int64]bool{}
 	for _, cm := range comments {
 		id := cm.GetPullRequestReviewID()
@@ -904,15 +930,240 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		}
 		out.Rounds[round].Paths[cm.GetPath()] = true
 		if finding.Historical {
+			// Older-round comments are optional enrichment: overflowing the
+			// cap loses context, never the current open set — it must not
+			// fail the history closed.
 			if len(out.Older) < maxFindings {
 				out.Older = append(out.Older, finding)
 			}
 		} else if len(out.Findings) < maxFindings {
 			finding.Replies = replies[cm.GetID()]
 			out.Findings = append(out.Findings, finding)
+		} else {
+			capped = true
 		}
 	}
+
+	// Inline comments are only half the publication: verified findings that
+	// could not anchor inline — and every finding on a 422-fallback review —
+	// live in the review body's summary section. Parse them back out so a
+	// re-review re-verifies them like any other prior finding instead of
+	// losing track of its own blockers.
+	inlineKey := func(path string, line int, body string) string {
+		return path + "\x00" + strconv.Itoa(line) + "\x00" + body
+	}
+	// Deduplication is per review: the same defect re-reported on a later
+	// round is a separate round's finding, not a duplicate.
+	byReview := map[int64]map[string]bool{}
+	for _, f := range out.Findings {
+		if byReview[f.ReviewID] == nil {
+			byReview[f.ReviewID] = map[string]bool{}
+		}
+		byReview[f.ReviewID][inlineKey(f.Path, f.Line, f.Body)] = true
+	}
+	for _, f := range out.Older {
+		if byReview[f.ReviewID] == nil {
+			byReview[f.ReviewID] = map[string]bool{}
+		}
+		byReview[f.ReviewID][inlineKey(f.Path, f.Line, f.Body)] = true
+	}
+	for _, v := range reviews {
+		round, tracked := ids[v.GetID()]
+		if !tracked {
+			continue
+		}
+		known := byReview[v.GetID()]
+		if known == nil {
+			known = map[string]bool{}
+		}
+		seen := map[string]bool{}
+		for _, sf := range ParseSummaryFindings(v.GetBody()) {
+			key := inlineKey(sf.Path, sf.Line, sf.Body)
+			if known[key] || seen[key] {
+				continue
+			}
+			seen[key] = true
+			sf.ReviewID = v.GetID()
+			out.Rounds[round].Paths[sf.Path] = true
+			if v.GetID() != latest.GetID() {
+				sf.Historical = true
+				if len(out.Older) < maxFindings {
+					out.Older = append(out.Older, sf)
+				}
+			} else if len(out.Findings) < maxFindings {
+				out.Findings = append(out.Findings, sf)
+			} else {
+				capped = true
+			}
+		}
+	}
+
+	// A CHANGES_REQUESTED review that could not fully account for its own
+	// prior history carries the history-incomplete admission. GitHub already
+	// stores every inline comment, summary finding, and dismissal reply —
+	// the marker only says "do not trust the latest review alone". Walk
+	// backwards, promoting each earlier rejection's open findings into the
+	// active set, until a complete baseline turns up: a rejection without
+	// the admission, or a formal clean verdict.
+	normBody := func(body string) string {
+		return strings.ToLower(strings.Join(strings.Fields(body), " "))
+	}
+	sameFinding := func(a, b PriorFinding) bool {
+		return a.Path == b.Path && a.Line == b.Line && normBody(a.Body) == normBody(b.Body)
+	}
+	if latest.GetState() == "CHANGES_REQUESTED" && strings.Contains(latest.GetBody(), HistoryIncompleteMarker) {
+		window := reviews[:min(10, len(reviews))]
+		resolved := false
+		for _, v := range window[1:] {
+			switch {
+			case v.GetState() == "CHANGES_REQUESTED":
+				// Only this review's own extracted entries can speak for it.
+				// A rejection whose findings are unreadable — outside the
+				// comment window or never captured — fails the walk closed.
+				var extra []PriorFinding
+				for _, f := range out.Older {
+					if f.ReviewID == v.GetID() {
+						extra = append(extra, f)
+					}
+				}
+				hasEntries := len(extra) > 0
+				for _, d := range out.Dismissed {
+					if d.ReviewID == v.GetID() {
+						hasEntries = true
+						break
+					}
+				}
+				if !hasEntries {
+					out.HistoryIncomplete = true
+					resolved = true
+					break
+				}
+				// Promote the round's open findings into the active set:
+				// they were never verified fixed, only carried forward.
+				for _, f := range extra {
+					dup := false
+					for _, m := range out.Findings {
+						if sameFinding(m, f) {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						continue
+					}
+					if len(out.Findings) < maxFindings {
+						out.Findings = append(out.Findings, f)
+					} else {
+						capped = true
+					}
+				}
+				if !strings.Contains(v.GetBody(), HistoryIncompleteMarker) {
+					// A rejection without the admission fully accounted for
+					// its own history — the complete baseline.
+					resolved = true
+				}
+			case v.GetState() == "APPROVED",
+				v.GetState() == "COMMENTED" && strings.Contains(v.GetBody(), "<!-- elyoraa-verdict -->"):
+				// A formal clean verdict is a complete baseline: nothing
+				// before it can still be open.
+				resolved = true
+			}
+			if resolved {
+				break
+			}
+		}
+		if !resolved && (gap || len(reviews) > 10) {
+			// The tracked window exhausted without a baseline, and earlier
+			// reviews can still hide one. When the complete short history is
+			// visible there IS no earlier rejection — a transient failure on
+			// round one must not poison approval forever.
+			out.HistoryIncomplete = true
+		}
+	}
+	if capped {
+		out.HistoryIncomplete = true
+	}
 	return out, nil
+}
+
+var summaryFindingsHeadingRe = regexp.MustCompile("(?m)^### Additional verified findings")
+var summaryFindingHeaderRe = regexp.MustCompile(`(?m)^\*\*(HIGH|MEDIUM|LOW)\*\* \x{2014} `)
+var summaryFileLineRe = regexp.MustCompile("^File: `([^`]+)`(?: \\(reported line (\\d+); not inline-anchored\\))?")
+
+// ParseSummaryFindings extracts findings published in a review body's
+// "### Additional verified findings" section — the rendering produced for
+// verified findings that could not anchor inline (including 422-fallback
+// reviews where every finding landed in the body). Parsing is deterministic
+// against that exact rendering: a finding starts at a line beginning with
+// "**SEVERITY** —", carries a 'File: `path`' line, and its body extends to
+// the next finding header or the end of the section. Bodies are re-wrapped
+// with the same "**SEVERITY**: " prefix inline comments carry so a finding
+// that flips between inline and summary-only across rounds keeps a stable
+// identity.
+func ParseSummaryFindings(body string) []PriorFinding {
+	loc := summaryFindingsHeadingRe.FindStringIndex(body)
+	if loc == nil {
+		return nil
+	}
+	section := body[loc[1]:]
+	// The section ends only at a known footer — a finding body may itself
+	// contain "###" headings or HTML comments, and cutting there would hide
+	// every finding after it.
+	end := len(section)
+	for _, token := range []string{"\n### Suggested follow-up", "\n<!-- elyoraa-"} {
+		if i := strings.Index(section, token); i >= 0 && i < end {
+			end = i
+		}
+	}
+	section = section[:end]
+
+	type chunk struct {
+		sev   string
+		start int
+		end   int
+	}
+	var chunks []chunk
+	for _, m := range summaryFindingHeaderRe.FindAllStringSubmatchIndex(section, -1) {
+		sev := section[m[2]:m[3]]
+		if len(chunks) > 0 {
+			chunks[len(chunks)-1].end = m[0]
+		}
+		chunks = append(chunks, chunk{sev: strings.ToUpper(sev), start: m[0], end: len(section)})
+	}
+	var out []PriorFinding
+	for _, ch := range chunks {
+		text := section[ch.start:ch.end]
+		lines := strings.Split(text, "\n")
+		path := ""
+		line := 0
+		fileAt := -1
+		for i, ln := range lines {
+			if fm := summaryFileLineRe.FindStringSubmatch(strings.TrimSpace(ln)); fm != nil {
+				path = fm[1]
+				if fm[2] != "" {
+					line, _ = strconv.Atoi(fm[2])
+				}
+				fileAt = i
+				break
+			}
+			if i > 6 {
+				break
+			}
+		}
+		if path == "" || fileAt < 0 {
+			continue
+		}
+		findingBody := strings.TrimSpace(strings.Join(lines[fileAt+1:], "\n"))
+		if findingBody == "" {
+			continue
+		}
+		out = append(out, PriorFinding{
+			Path: path,
+			Line: line,
+			Body: boundedFeedback("**"+ch.sev+"**: "+findingBody, 4096),
+		})
+	}
+	return out
 }
 
 // isDismissCommand reports whether body starts with an authorized "@bot /dismiss"

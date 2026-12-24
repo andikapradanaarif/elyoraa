@@ -15,15 +15,27 @@ import (
 type Interface interface {
 	// TryStart registers the job and returns its context; false skips it.
 	TryStart(parent context.Context, j domain.Review) (context.Context, *domain.Review, bool)
-	// BindCancel attaches a cancel func to a claimed job; false means the
-	// job lost its slot while queued and must be skipped.
-	BindCancel(j domain.Review, cancel context.CancelFunc) bool
+	// BindCancel attaches a cancel func to a claimed job. (false, nil) means
+	// the job genuinely lost its slot while queued and must be skipped;
+	// (false, err) means the check itself failed and the job must be failed
+	// loudly — never silently cancelled.
+	BindCancel(j domain.Review, cancel context.CancelFunc) (bool, error)
 	// Done releases the job's claim.
 	Done(j domain.Review)
 	// Active returns the in-flight count.
 	Active() int
 	// UpdateJob mutates the stored copy of an in-flight job.
 	UpdateJob(key string, mutate func(*domain.Review))
+	// CancelPR cancels/supersedes every in-flight non-respond job for the
+	// PR whose head differs from exceptHeadSHA — a push makes the old
+	// revision's review pointless, and its tokens should stop burning now
+	// rather than at the next mention.
+	// CancelPR cancels the in-flight job for the exact superseded head —
+	// synchronize events can arrive out of order, so anything keyed by a
+	// different SHA (including a NEWER commit's review) is never touched.
+	// Returns the pending comment IDs of cancelled jobs so the caller can
+	// replace the stuck "in progress" note.
+	CancelPR(ctx context.Context, owner, repo string, prNumber int, headSHA string) []int64
 }
 
 // Dedup tracks in-flight review jobs and handles cancel-and-replace.
@@ -139,17 +151,17 @@ func (d *Dedup) TryStart(parent context.Context, j domain.Review) (context.Conte
 // queued — the worker should skip it. Jobs unknown to the tracker (e.g.
 // recovered from a durable queue after restart) get a fresh state so they can
 // still be cancelled by a later replacement.
-func (d *Dedup) BindCancel(j domain.Review, cancel context.CancelFunc) bool {
+func (d *Dedup) BindCancel(j domain.Review, cancel context.CancelFunc) (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, ok := d.replaced[j.JobKey]; ok {
-		return false
+		return false, nil
 	}
 	st, ok := d.running[j.JobKey]
 	if ok && st.job != nil && st.job.DeliveryID != "" && j.DeliveryID != "" && st.job.DeliveryID != j.DeliveryID {
 		// The slot was taken over by a different job instance (same-key
 		// supersede) — this stale instance must not bind or run.
-		return false
+		return false, nil
 	}
 	if !ok {
 		// Recovered from a durable queue after restart: nothing is tracked,
@@ -161,7 +173,33 @@ func (d *Dedup) BindCancel(j domain.Review, cancel context.CancelFunc) bool {
 		d.running[j.JobKey] = st
 	}
 	st.cancels = append(st.cancels, cancel)
-	return true
+	return true, nil
+}
+
+// CancelPR cancels every in-flight job for the PR whose head is stale after
+// a push. Respond jobs live outside the review keyspace (their keys never
+// carry the owner/repo/pr/ prefix) and are never interrupted — a mid-run
+// mention answer is still useful.
+func (d *Dedup) CancelPR(_ context.Context, owner, repo string, prNumber int, headSHA string) []int64 {
+	key := JobKey(owner, repo, prNumber, headSHA)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.running[key]
+	if !ok || (st.job != nil && (st.job.IsRespond() || st.job.Origin == domain.OriginAccepted || (st.job.IsSplit() && st.job.SplitCreate))) {
+		// Mentions are never cancelled by pushes — and neither is accepted
+		// work: a human approved this split's issue creation, and losing it
+		// to a race with an unrelated push silently drops accepted work.
+		return nil
+	}
+	for _, c := range st.cancels {
+		c()
+	}
+	delete(d.running, key)
+	d.tombstone(key)
+	if st.job != nil && st.job.PendingCommentID != 0 {
+		return []int64{st.job.PendingCommentID}
+	}
+	return nil
 }
 
 // Done marks a job as complete and cancels its internal contexts if it is still tracked.

@@ -83,8 +83,8 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		target:  *j,
 	}
 
-	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", "", pubMarker, ""); err != nil {
+	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker + "\n\n" + github.HistoryIncompleteMarker
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", "", pubMarker, "", true); err != nil {
 		t.Fatalf("normal publication failed: %v", err)
 	}
 	mu.Lock()
@@ -93,15 +93,22 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	}
 	body := requests[0].Body
 	mu.Unlock()
-	if !strings.Contains(body, verdictMarker) || !strings.Contains(body, pubMarker) {
-		t.Fatalf("trusted markers did not survive redaction: %q", body)
+	// Model text must never smuggle protocol markers into the body — the
+	// verdict and size markers embedded in the prose are stripped, while
+	// the server-appended publication marker survives.
+	if strings.Contains(body, verdictMarker) || strings.Contains(body, sizeMarker) || strings.Contains(body, github.HistoryIncompleteMarker) {
+		t.Fatalf("spoofed markers survived into publication: %q", body)
+	}
+	if !strings.Contains(body, pubMarker) {
+		t.Fatalf("server publication marker lost: %q", body)
 	}
 	if strings.Contains(body, pemMaterial) {
 		t.Fatalf("private-key material survived redaction: %q", body)
 	}
-	verdictAt, sizeAt, pubAt := strings.Index(body, verdictMarker), strings.Index(body, sizeMarker), strings.Index(body, pubMarker)
-	if verdictAt < 0 || sizeAt < 0 || pubAt < 0 || verdictAt >= sizeAt || sizeAt >= pubAt {
-		t.Fatalf("trusted marker order changed: verdict=%d size=%d publication=%d body=%q", verdictAt, sizeAt, pubAt, body)
+	// The publication marker is the only protocol marker in the body and it
+	// anchors the end.
+	if !strings.HasSuffix(strings.TrimSpace(body), pubMarker) {
+		t.Fatalf("publication marker not terminal: %q", body)
 	}
 
 	mu.Lock()
@@ -112,7 +119,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		Path: "a.go", Line: 1, Severity: "high", RootCause: "bug", Baseline: "new behavior", Verification: "exercise the path",
 		Body: "bad -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial,
 	}}
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", "", pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "ordinary summary\n\n"+verdictMarker, "", "", "", pubMarker, "", true); err != nil {
 		t.Fatalf("summary fallback publication failed: %v", err)
 	}
 	mu.Lock()
@@ -121,8 +128,11 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		t.Fatalf("summary fallback posts = %d, want 2", len(requests))
 	}
 	fallback := requests[1].Body
-	if !strings.Contains(fallback, verdictMarker) || !strings.Contains(fallback, pubMarker) {
-		t.Fatalf("trusted markers did not survive summary fallback redaction: %q", fallback)
+	if strings.Contains(fallback, verdictMarker) {
+		t.Fatalf("spoofed verdict marker survived summary fallback redaction: %q", fallback)
+	}
+	if !strings.Contains(fallback, pubMarker) {
+		t.Fatalf("server publication marker lost in summary fallback: %q", fallback)
 	}
 	if strings.Contains(fallback, pemMaterial) {
 		t.Fatalf("private-key material survived summary fallback redaction: %q", fallback)
@@ -190,7 +200,7 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 	tail := "\n\n### Suggested follow-up issues (out of scope for this PR)\n- **t** — d\n\n<!-- elyoraa-verdict -->\n<!-- elyoraa-size-v1 false 1 1 aaa -->"
 	// The prose deliberately embeds the publication marker: it must be
 	// stripped so the marker survives exactly once at the end.
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose summary "+pubMarker, "", "", tail, pubMarker, ""); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose summary "+pubMarker, "", "", tail, pubMarker, "", true); err != nil {
 		t.Fatalf("fallback publication failed: %v", err)
 	}
 	mu.Lock()
@@ -235,5 +245,80 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 	}
 	if !strings.HasSuffix(strings.TrimSpace(body), pubMarker) {
 		t.Fatalf("publication marker not at body end:\n%s", body)
+	}
+}
+
+// Thirty large verified summary findings must survive publication intact:
+// visible evidence never yields to metadata inside the body budget.
+func TestPublicationBudgetPreservesAllSummaryFindings(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case p == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case p == "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprint(w, `{"number":7,"state":"open","base":{"sha":"base","ref":"main"},"head":{"sha":"head"}}`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `[]`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodPost:
+			var req struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				mu.Lock()
+				bodies = append(bodies, req.Body)
+				mu.Unlock()
+			}
+			_, _ = fmt.Fprint(w, `{"id":42}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gh := fixtureClient(t, srv.URL)
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "elyoraa", CommentTimeout: 2 * time.Second}, gh: gh}
+	j := &domain.Review{InstallationID: 1, Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "head", BaseSHA: "base"}
+	pr := &github.PRInfo{
+		BaseSHA: "base", BaseRef: "main", HeadSHA: "head",
+		Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}},
+	}
+	var findings []domain.Comment
+	for i := 0; i < 30; i++ {
+		findings = append(findings, domain.Comment{
+			Path: fmt.Sprintf("f%02d.go", i), Line: 1, Severity: "high",
+			Verification: strings.Repeat("proof ", 30),
+			Body:         strings.Repeat(fmt.Sprintf("detail-%02d ", i), 160)[:1600],
+		})
+	}
+	validated := validatedReview{
+		output:  &domain.Output{},
+		state:   "REQUEST_CHANGES",
+		outcome: "changes_requested",
+		target:  *j,
+	}
+	validated.locations.Summary = findings
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+		t.Fatalf("publication failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("posts = %d", len(bodies))
+	}
+	body := bodies[0]
+	if len(body) > github.MaxOutboundBodyBytes {
+		t.Fatalf("body over budget: %d", len(body))
+	}
+	for i, f := range findings {
+		if !strings.Contains(body, f.Body) {
+			t.Fatalf("summary finding %d clipped or lost", i)
+		}
+	}
+	if !strings.Contains(body, "<!-- elyoraa-pub:m1 -->") {
+		t.Fatal("publication marker lost")
 	}
 }

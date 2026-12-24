@@ -843,3 +843,208 @@ func TestWorktreeHeldElsewhereCrashOrphan(t *testing.T) {
 		t.Fatal("crash-orphaned lock file counts as held")
 	}
 }
+
+// FetchPR pulls only the job's PR head and base branch — never every
+// branch and every open PR in the repository.
+func TestFetchPR_NarrowRefspecs(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, src, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	ctx := context.Background()
+
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+
+	// PR head: commit on a feature branch, push it as refs/pull/7/head.
+	gitRun(t, src, "checkout", "-b", "feature")
+	if err := os.WriteFile(filepath.Join(src, "feature.txt"), []byte("pr change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, src, "add", ".")
+	gitRun(t, src, "commit", "-m", "feature work")
+	prSHA := gitSHA(t, src, "HEAD")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/7/head")
+
+	// Noise that a narrow fetch must NOT pull in: an unrelated branch and
+	// a second PR.
+	gitRun(t, src, "push", "origin", "HEAD:refs/heads/unrelated")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/99/head")
+	gitRun(t, src, "checkout", "main")
+
+	// Move the base branch so the base refspec is observable.
+	baseSHA := pushSeedChange(t, src, "base.txt", "v2\n")
+
+	if err := c.FetchPR(ctx, owner, repo, "tok", "main", "", 7); err != nil {
+		t.Fatalf("FetchPR: %v", err)
+	}
+
+	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got != prSHA {
+		t.Fatalf("pr head missing/stale: got %s want %s", got, prSHA)
+	}
+	if got := gitSHA(t, bare, "refs/heads/main"); got != baseSHA {
+		t.Fatalf("base not refreshed: got %s want %s", got, baseSHA)
+	}
+	cmd := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/unrelated")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("unrelated branch fetched by narrow fetch: %s", strings.TrimSpace(string(out)))
+	}
+	cmd = exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/remotes/origin/pr/99")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("other PR fetched by narrow fetch: %s", strings.TrimSpace(string(out)))
+	}
+
+	// Empty baseRef falls back to HEAD without erroring.
+	if err := c.FetchPR(ctx, owner, repo, "tok", "", "", 7); err != nil {
+		t.Fatalf("FetchPR empty base: %v", err)
+	}
+}
+
+// FetchPR on a non-default base still refreshes the default branch — repo
+// policy and exclusions are read from it — while never widening to
+// unrelated branches or other PRs.
+func TestFetchPR_RefreshesDefaultBranch(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, src, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	ctx := context.Background()
+
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+
+	// A develop branch the PR targets.
+	gitRun(t, src, "checkout", "-b", "develop")
+	if err := os.WriteFile(filepath.Join(src, "dev.txt"), []byte("dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, src, "add", ".")
+	gitRun(t, src, "commit", "-m", "develop work")
+	gitRun(t, src, "push", "origin", "develop")
+	// What the origin has for develop — local develop moves on with the PR
+	// commit below, so capture the pushed value now.
+	devSHA := gitSHA(t, src, "HEAD")
+
+	// The PR head on top of develop.
+	if err := os.WriteFile(filepath.Join(src, "feature.txt"), []byte("pr\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, src, "add", ".")
+	gitRun(t, src, "commit", "-m", "pr work")
+	prSHA := gitSHA(t, src, "HEAD")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/7/head")
+
+	// Noise that must never arrive.
+	gitRun(t, src, "push", "origin", "HEAD:refs/heads/unrelated")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/99/head")
+
+	// Advance main AFTER the clone — policy reads must see this.
+	gitRun(t, src, "checkout", "main")
+	mainSHA := pushSeedChange(t, src, "policy.txt", "enabled: false\n")
+
+	if err := c.FetchPR(ctx, owner, repo, "tok", "develop", "", 7); err != nil {
+		t.Fatalf("FetchPR: %v", err)
+	}
+	if got := gitSHA(t, bare, "refs/heads/main"); got != mainSHA {
+		t.Fatalf("default branch not refreshed: got %s want %s", got, mainSHA)
+	}
+	if got := gitSHA(t, bare, "refs/heads/develop"); got != devSHA {
+		t.Fatalf("base branch not refreshed: got %s want %s", got, devSHA)
+	}
+	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got != prSHA {
+		t.Fatalf("pr head missing: got %s want %s", got, prSHA)
+	}
+	for _, ref := range []string{"refs/heads/unrelated", "refs/remotes/origin/pr/99"} {
+		cmd := exec.Command("git", "-C", bare, "rev-parse", "--verify", ref)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("%s fetched by narrow fetch: %s", ref, strings.TrimSpace(string(out)))
+		}
+	}
+}
+
+// Renaming the remote default branch master → main leaves the bare clone's
+// HEAD pointing at a deleted ref. The narrow fetch must discover the new
+// default via ls-remote, repair HEAD, and still succeed.
+func TestFetchPR_DefaultBranchRenamed(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, src, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	ctx := context.Background()
+	origin := filepath.Join(seedDir, owner, repo+".git")
+
+	// Origin starts with master as default; the cache clones in that state.
+	gitRun(t, src, "checkout", "-b", "master")
+	gitRun(t, src, "push", "origin", "master")
+	gitRun(t, origin, "symbolic-ref", "HEAD", "refs/heads/master")
+	gitRun(t, src, "push", "origin", ":main")
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+	if got := gitSHA(t, bare, "HEAD"); got == "" {
+		t.Fatal("bare HEAD missing")
+	}
+	out, err := exec.Command("git", "-C", bare, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "master" {
+		t.Fatalf("precondition: bare HEAD = %q err %v", strings.TrimSpace(string(out)), err)
+	}
+
+	// The rename: master → main on the remote, master deleted. The local
+	// main branch still exists from seeding — check it out, don't create it.
+	gitRun(t, src, "checkout", "main")
+	gitRun(t, src, "push", "origin", "main")
+	gitRun(t, origin, "symbolic-ref", "HEAD", "refs/heads/main")
+	gitRun(t, src, "push", "origin", ":master")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/7/head")
+
+	if err := c.FetchPR(ctx, owner, repo, "tok", "main", "", 7); err != nil {
+		t.Fatalf("FetchPR after rename: %v", err)
+	}
+	out, err = exec.Command("git", "-C", bare, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "main" {
+		t.Fatalf("bare HEAD not repaired: %q err %v", strings.TrimSpace(string(out)), err)
+	}
+	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got == "" {
+		t.Fatal("pr head missing after rename recovery")
+	}
+}
+
+// Deleting branch release and creating release/1.0 is a D/F conflict the
+// narrow fetch cannot repair locally — it must fall back to the full pruned
+// fetch and converge.
+func TestFetchPR_RefDFConflictFallsBack(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, src, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	ctx := context.Background()
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+
+	// Publish release and get it into the cache clone.
+	gitRun(t, src, "checkout", "-b", "release")
+	gitRun(t, src, "push", "origin", "release")
+	if err := c.Fetch(ctx, owner, repo, "tok"); err != nil {
+		t.Fatalf("initial fetch: %v", err)
+	}
+	if got := gitSHA(t, bare, "refs/heads/release"); got == "" {
+		t.Fatal("precondition: release not in bare clone")
+	}
+
+	// Replace release with release/1.0 on the remote — the local release
+	// ref file blocks the release/ directory hierarchy. The same conflict
+	// applies inside src, so push through a temporary branch name.
+	gitRun(t, src, "checkout", "-b", "r10")
+	gitRun(t, src, "push", "origin", ":release")
+	gitRun(t, src, "push", "origin", "r10:refs/heads/release/1.0")
+	gitRun(t, src, "push", "origin", "HEAD:refs/pull/7/head")
+
+	if err := c.FetchPR(ctx, owner, repo, "tok", "release/1.0", "", 7); err != nil {
+		t.Fatalf("FetchPR with D/F conflict: %v", err)
+	}
+	if got := gitSHA(t, bare, "refs/heads/release/1.0"); got == "" {
+		t.Fatal("release/1.0 missing after fallback")
+	}
+	cmd := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/release")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("stale release ref survived: %s", strings.TrimSpace(string(out)))
+	}
+	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got == "" {
+		t.Fatal("pr head missing after fallback")
+	}
+}

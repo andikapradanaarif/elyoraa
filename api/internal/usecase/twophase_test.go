@@ -58,7 +58,7 @@ echo '{"summary":"clean","comments":[]}'
 `
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
-	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
 	if err != nil || attempts != 2 || !strings.Contains(out, "clean") {
 		t.Fatalf("out=%q attempts=%d err=%v", out, attempts, err)
 	}
@@ -73,7 +73,7 @@ echo 'the code seems fine, nothing to report'
 `
 	bin, dir = writeFakeCrush(t, script)
 	r = testCrushUsecase(bin, dir)
-	out, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true)
+	out, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
 	if err == nil || attempts != 2 {
 		t.Fatalf("malformed output not bounded: out=%q attempts=%d err=%v", out, attempts, err)
 	}
@@ -117,44 +117,99 @@ func TestFitReviewBodyFallbackPreservesFindings(t *testing.T) {
 // --- Bug 1: unaccounted still_present never approves; clean summary replaced ---
 
 func TestUnaccountedStillPresentNeverApproves(t *testing.T) {
-	// A still-present prior finding with no surviving output finding is an
-	// unaccounted blocker: reconciliation degrades and every prior finding
-	// becomes unclear.
-	review := &domain.Output{
-		PriorFindings: []domain.PriorFindingStatus{
-			{Path: "a.go", Line: 1, Status: "still_present"},
-			{Path: "b.go", Line: 2, Status: "fixed"},
-		},
-	}
-	state := enforceReconciliationAccounting(review, 0, "completed")
-	if state != "reconciliation_unavailable" {
-		t.Fatalf("unaccounted still_present did not degrade reconciliation: %s", state)
-	}
-	for _, pf := range review.PriorFindings {
-		if pf.Status != "unclear" {
-			t.Fatalf("prior finding not unclear after degrade: %+v", pf)
+	// A still-present prior finding without a corresponding REQUEST_CHANGES
+	// verdict is an unaccounted blocker: reconciliation degrades and every
+	// prior finding becomes unclear. This covers an empty output AND the
+	// subtler case where phase 1 emitted only a fresh low nit.
+	for _, comments := range [][]domain.Comment{
+		nil,
+		{{Path: "x.go", Line: 9, Severity: "low", Body: "nit"}},
+	} {
+		review := &domain.Output{
+			Comments: comments,
+			PriorFindings: []domain.PriorFindingStatus{
+				{Path: "a.go", Line: 1, Status: "still_present"},
+				{Path: "b.go", Line: 2, Status: "fixed"},
+			},
 		}
-	}
-	// And the verdict is fail-closed: no auto-approve without verification.
-	if s, _ := failClosedVerdict("APPROVE", "approved", state); s != "COMMENT" {
-		t.Fatalf("approve not downgraded under %s: %s", state, s)
-	}
-	if s, _ := failClosedVerdict("APPROVE", "approved", "history_unavailable"); s != "COMMENT" {
-		t.Fatal("approve not downgraded under history_unavailable")
-	}
-	for _, ok := range []string{"completed", "not_needed"} {
-		if s, o := failClosedVerdict("APPROVE", "approved", ok); s != "APPROVE" || o != "approved" {
-			t.Fatalf("approve wrongly downgraded under %s", ok)
+		// The verdict on such an output is never REQUEST_CHANGES.
+		state := enforceReconciliationAccounting(review, 0, "completed", "COMMENT", domain.RepoConfig{}, nil)
+		if state != "reconciliation_unavailable" {
+			t.Fatalf("unaccounted still_present did not degrade reconciliation: %s", state)
+		}
+		for _, pf := range review.PriorFindings {
+			if pf.Status != "unclear" {
+				t.Fatalf("prior finding not unclear after degrade: %+v", pf)
+			}
+		}
+		// And the universal invariant blocks approval: unclear entries mean
+		// allPriorFixed is false.
+		if allPriorFixed(review, len(review.PriorFindings), state, domain.RepoConfig{}, nil) {
+			t.Fatal("degraded reconciliation counted as verified")
+		}
+		safety := approvalSafety{priorFixed: allPriorFixed(review, len(review.PriorFindings), state, domain.RepoConfig{}, nil)}
+		if safety.mayApprove("APPROVE") {
+			t.Fatal("approve allowed with unaccounted still_present")
+		}
+		if safety.verifiedClean() || safety.cleanPrefixHonest() {
+			t.Fatal("degraded review counted as verified clean")
 		}
 	}
 
-	// When findings DO survive into the output, the blocker is accounted and
+	// allPriorFixed truth table across recheck states.
+	fixed := &domain.Output{PriorFindings: []domain.PriorFindingStatus{{Path: "a.go", Line: 1, Status: "fixed"}}}
+	if !allPriorFixed(fixed, 1, "completed", domain.RepoConfig{}, nil) {
+		t.Fatal("all-fixed completed recheck not verified")
+	}
+	if !allPriorFixed(&domain.Output{}, 0, "not_needed", domain.RepoConfig{}, nil) {
+		t.Fatal("not_needed not verified")
+	}
+	for _, state := range []string{"history_unavailable", "reconciliation_unavailable"} {
+		if allPriorFixed(fixed, 1, state, domain.RepoConfig{}, nil) {
+			t.Fatalf("%s counted as verified", state)
+		}
+	}
+	if allPriorFixed(fixed, 2, "completed", domain.RepoConfig{}, nil) {
+		t.Fatal("missing status entry counted as verified")
+	}
+	unclear := &domain.Output{PriorFindings: []domain.PriorFindingStatus{{Path: "a.go", Line: 1, Status: "unclear"}}}
+	if allPriorFixed(unclear, 1, "completed", domain.RepoConfig{}, nil) {
+		t.Fatal("unclear entry counted as verified")
+	}
+
+	// The universal approval invariant: withheld diffs or unresolved findings
+	// veto approval even with fully verified history.
+	clean := approvalSafety{priorFixed: true}
+	if !clean.mayApprove("APPROVE") || !clean.verifiedClean() || !clean.cleanPrefixHonest() {
+		t.Fatal("fully verified review blocked from approving")
+	}
+	if (approvalSafety{priorFixed: true, withheld: []string{"x.gen.go"}}).mayApprove("APPROVE") {
+		t.Fatal("withheld diff did not veto approval")
+	}
+	if (approvalSafety{priorFixed: true, unresolved: 1}).mayApprove("APPROVE") {
+		t.Fatal("unresolved finding did not veto approval")
+	}
+	if (approvalSafety{priorFixed: true}).mayApprove("COMMENT") {
+		t.Fatal("non-approve state passed mayApprove")
+	}
+	// All-skipped still permits the marker on nothing? No: in practice every
+	// file is withheld unseen, and withheld vetoes verified clean.
+	if (approvalSafety{priorFixed: true, allSkipped: true, withheld: []string{"x.wasm"}}).verifiedClean() {
+		t.Fatal("all-skipped review counted as verified clean")
+	}
+	// A single uninspected omitted diff degrades completeness even when
+	// everything else was verified.
+	if (approvalSafety{priorFixed: true, withheld: []string{"big.go"}}).verifiedClean() {
+		t.Fatal("partial review counted as verified clean")
+	}
+
+	// When the blocker IS reflected in a REQUEST_CHANGES verdict, the
 	// reconciliation stands.
 	accounted := &domain.Output{
 		Comments:      []domain.Comment{{Path: "a.go", Line: 1, Severity: "high", Body: "b"}},
 		PriorFindings: []domain.PriorFindingStatus{{Path: "a.go", Line: 1, Status: "still_present"}},
 	}
-	if state := enforceReconciliationAccounting(accounted, 1, "completed"); state != "completed" {
+	if state := enforceReconciliationAccounting(accounted, 1, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil); state != "completed" {
 		t.Fatalf("accounted still_present wrongly degraded: %s", state)
 	}
 }
@@ -164,7 +219,7 @@ func TestPhase2BlockerReplacesCleanSummary(t *testing.T) {
 		Summary:  "Looks clean, no issues found.",
 		Comments: []domain.Comment{{Path: "a.go", Line: 1, Severity: "high", Body: "b"}},
 	}
-	enforceReconciliationAccounting(review, 0, "completed")
+	enforceReconciliationAccounting(review, 0, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil)
 	if strings.HasPrefix(review.Summary, "Looks clean") {
 		t.Fatalf("clean phase 1 summary contradicts phase 2 blockers: %q", review.Summary)
 	}
@@ -176,7 +231,7 @@ func TestPhase2BlockerReplacesCleanSummary(t *testing.T) {
 		Summary:  "Looks clean, no issues found.",
 		Comments: []domain.Comment{{Path: "a.go", Line: 1, Severity: "high", Body: "b"}},
 	}
-	enforceReconciliationAccounting(fresh, 1, "completed")
+	enforceReconciliationAccounting(fresh, 1, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil)
 	if fresh.Summary != "Looks clean, no issues found." {
 		t.Fatalf("fresh-defect summary rewritten: %q", fresh.Summary)
 	}
@@ -219,7 +274,7 @@ echo '{"summary":"s","comments":[]}'
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
 	validate := phase1Validator(context.Background(), pr, worktree)
-	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validate, nil, nil, true)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validate, nil, nil, true, nil)
 	if err != nil || attempts != 2 {
 		t.Fatalf("bad location did not earn exactly one repair retry: attempts=%d err=%v", attempts, err)
 	}
@@ -308,15 +363,188 @@ echo 'the code seems fine, nothing to report'
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
 	r.cfg.CrushMaxRetries = 0
-	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true)
+	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
 	if err == nil || attempts != 1 {
 		t.Fatalf("maxRetries=0 still retried malformed output: attempts=%d err=%v", attempts, err)
 	}
 
 	// The default budget still gets exactly one repair retry.
 	r = testCrushUsecase(bin, dir)
-	_, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true)
+	_, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
 	if err == nil || attempts != 2 {
 		t.Fatalf("malformed output not bounded to one repair retry: attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestValidationRetryResumesSession(t *testing.T) {
+	worktree := t.TempDir()
+	logDir := t.TempDir()
+	// Record each invocation's argv and stdin so the resume contract is
+	// directly observable.
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+n=$(ls "` + logDir + `"/args-* 2>/dev/null | wc -l | tr -d ' ')
+n=$((n + 1))
+echo "$@" > "` + logDir + `/args-$n"
+cat > "` + logDir + `/stdin-$n"
+if [ "$n" = "1" ]; then
+  echo 'sure, looks good to me'
+  exit 0
+fi
+echo '{"summary":"clean","comments":[]}'
+`
+	bin, dir := writeFakeCrush(t, script)
+	r := testCrushUsecase(bin, dir)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	if err != nil || attempts != 2 || !strings.Contains(out, "clean") {
+		t.Fatalf("out=%q attempts=%d err=%v", out, attempts, err)
+	}
+	args1, _ := os.ReadFile(filepath.Join(logDir, "args-1"))
+	args2, _ := os.ReadFile(filepath.Join(logDir, "args-2"))
+	if strings.Contains(string(args1), "--continue") {
+		t.Fatalf("first attempt passed --continue: %q", args1)
+	}
+	if !strings.Contains(string(args2), "--continue") {
+		t.Fatalf("validation retry did not resume the session: %q", args2)
+	}
+	stdin2, _ := os.ReadFile(filepath.Join(logDir, "stdin-2"))
+	if !strings.Contains(string(stdin2), "Validation error") {
+		t.Fatalf("repair prompt missing validation error: %.200q", stdin2)
+	}
+	// The repair prompt must NOT repeat the whole review prompt.
+	if strings.Contains(string(stdin2), "test prompt") {
+		t.Fatalf("repair re-ran the full review prompt: %.200q", stdin2)
+	}
+}
+
+func TestUnchangedCallerResolvesSummaryOnly(t *testing.T) {
+	// A finding on a file the PR does not touch — an unchanged caller broken
+	// by the PR's callee change — verifies against the pinned worktree and
+	// publishes as a summary-only finding instead of failing validation.
+	worktree := t.TempDir()
+	caller := "package main\n\nfunc handler() {\n\tresult := process(input)\n\twriteOut(result)\n}\n"
+	if err := os.WriteFile(filepath.Join(worktree, "caller.go"), []byte(caller), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pr := &github.PRInfo{Files: []*github.FileInfo{
+		{Path: "callee.go", Patch: "@@ -1 +1 @@\n-old\n+new"},
+	}}
+	finding := domain.Comment{
+		Path: "caller.go", Line: 4, Severity: "high", Body: "process now returns two values; caller ignores the error",
+		CodeAnchor: "result := process(input)",
+	}
+	plan := resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{finding})
+	if len(plan.Summary) != 1 {
+		t.Fatalf("unchanged caller not verified summary-only: %+v", plan)
+	}
+	if len(plan.Unresolved) != 0 {
+		t.Fatalf("valid caller defect unresolved: %+v", plan.Unresolved)
+	}
+	// Inline is impossible — unchanged files have no diff position.
+	if len(plan.Inline) != 0 {
+		t.Fatal("unchanged file resolved inline")
+	}
+
+	// An empty anchor never verifies: verifySourceLine treats it as
+	// vacuously true, so requiring it is the only content check.
+	noAnchor := finding
+	noAnchor.CodeAnchor = ""
+	plan = resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{noAnchor})
+	if len(plan.Unresolved) != 1 {
+		t.Fatalf("anchorless untouched-file finding verified: %+v", plan)
+	}
+
+	// An unverifiable claim on the same file stays unresolved — the escape
+	// hatch never validates hallucinations.
+	bogus := finding
+	bogus.CodeAnchor = "this line does not exist anywhere"
+	plan = resolveReviewLocations(t.Context(), pr, worktree, []domain.Comment{bogus})
+	if len(plan.Unresolved) != 1 {
+		t.Fatalf("hallucinated caller finding verified: %+v", plan)
+	}
+}
+
+// Format-repair retries resume the session immediately — the provider
+// backoff exists for outages, not for a one-line repair prompt.
+func TestMalformedRepairSkipsProviderBackoff(t *testing.T) {
+	worktree := t.TempDir()
+	marker := filepath.Join(worktree, "attempted")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+cat >/dev/null
+if [ ! -f "` + marker + `" ]; then
+  touch "` + marker + `"
+  echo 'sure, looks good to me'
+  exit 0
+fi
+echo '{"summary":"clean","comments":[]}'
+`
+	bin, dir := writeFakeCrush(t, script)
+	r := testCrushUsecase(bin, dir)
+	r.cfg.CrushRetryBackoffs = []time.Duration{time.Hour}
+	start := time.Now()
+	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	if err != nil || attempts != 2 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("format repair waited on the provider backoff: %v", elapsed)
+	}
+}
+
+// Advisory findings disclose but never gate: under block_on_severity medium,
+// a still-present LOW prior must neither veto approval nor drag verified
+// fixed blockers down into unclear.
+func TestAdvisoryPriorFindingDoesNotVetoApproval(t *testing.T) {
+	rc := domain.RepoConfig{BlockOnSeverity: "medium", AutoApprove: true}
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{
+		{Path: "a.go", Line: 1, Body: "**HIGH**: blocker A"},
+		{Path: "b.go", Line: 2, Body: "**LOW**: nit B"},
+	}}
+	review := &domain.Output{
+		PriorFindings: []domain.PriorFindingStatus{
+			{Path: "a.go", Line: 1, Status: "fixed", Evidence: "now validated"},
+			{Path: "b.go", Line: 2, Status: "still_present"},
+		},
+	}
+	state := enforceReconciliationAccounting(review, 0, "completed", "COMMENT", rc, prev)
+	if state != "completed" {
+		t.Fatalf("advisory still_present degraded reconciliation: %s", state)
+	}
+	if review.PriorFindings[0].Status != "fixed" {
+		t.Fatalf("verified fixed blocker degraded: %+v", review.PriorFindings)
+	}
+	if !allPriorFixed(review, 2, state, rc, prev) {
+		t.Fatal("advisory still_present vetoed verified history")
+	}
+	safety := approvalSafety{priorFixed: allPriorFixed(review, 2, state, rc, prev)}
+	if !safety.mayApprove("APPROVE") {
+		t.Fatal("approval blocked by an advisory finding")
+	}
+
+	// Control: a HIGH prior in the same position DOES veto.
+	review2 := &domain.Output{
+		PriorFindings: []domain.PriorFindingStatus{
+			{Path: "a.go", Line: 1, Status: "fixed", Evidence: "now validated"},
+			{Path: "b.go", Line: 2, Status: "still_present"},
+		},
+	}
+	prevHigh := &github.PreviousReview{Findings: []github.PriorFinding{
+		{Path: "a.go", Line: 1, Body: "**HIGH**: blocker A"},
+		{Path: "b.go", Line: 2, Body: "**HIGH**: blocker B"},
+	}}
+	state2 := enforceReconciliationAccounting(review2, 0, "completed", "COMMENT", rc, prevHigh)
+	if state2 == "completed" || allPriorFixed(review2, 2, state2, rc, prevHigh) {
+		t.Fatal("blocking still_present failed to veto")
+	}
+
+	// Severity-prefix parsing: unknown or missing prefixes fail closed.
+	if !priorFindingBlocking(rc, "no prefix here") || !priorFindingBlocking(rc, "**UNKNOWN**: x") {
+		t.Fatal("unparseable severity not fail-closed")
+	}
+	if priorFindingBlocking(rc, "**LOW**: x") || !priorFindingBlocking(rc, "**MEDIUM**: x") {
+		t.Fatal("medium policy misclassified")
 	}
 }

@@ -102,7 +102,7 @@ func calibrationRate(ctx context.Context, store *queue.Journal, repo, model stri
 	// Estimate the global fallback from completed work alone. Apply time
 	// pressure only once, using the target repository's observations.
 	eligible := func(a queue.ReviewAttempt) bool {
-		return !a.Truncated && !a.PublicationReplayed && a.RecoveryModelCalls == 0 && a.Effort > 0 && a.ModelMS > 0 && (a.Outcome == "approved" || a.Outcome == "commented" || a.Outcome == "changes_requested")
+		return !a.Truncated && !a.PublicationReplayed && a.RecoveryModelCalls == 0 && a.EvidenceComplete && a.Effort > 0 && a.ModelMS > 0 && (a.Outcome == "approved" || a.Outcome == "commented" || a.Outcome == "changes_requested")
 	}
 	count := 0
 	for _, a := range local {
@@ -129,7 +129,7 @@ func historyRate(history []queue.ReviewAttempt, baseline int) int {
 		if len(rates)+pressure == calibrationWindow {
 			break
 		}
-		if a.Truncated || a.PublicationReplayed || a.RecoveryModelCalls > 0 || a.Effort <= 0 || a.ModelMS <= 0 {
+		if a.Truncated || a.PublicationReplayed || a.RecoveryModelCalls > 0 || !a.EvidenceComplete || a.Effort <= 0 || a.ModelMS <= 0 {
 			continue
 		}
 		switch a.Outcome {

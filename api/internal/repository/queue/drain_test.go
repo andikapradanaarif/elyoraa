@@ -298,10 +298,10 @@ func TestTerminalWritesSurviveJobOutlivingBudget(t *testing.T) {
 	go func() { q.Start(ctx); close(done) }()
 
 	j := domain.Review{
-		JobKey:   "o/r/1/longjob",
-		Owner:    "o", Repo: "r", PRNumber: 1,
-		Type:     "review",
-		HeadSHA:  "abc",
+		JobKey: "o/r/1/longjob",
+		Owner:  "o", Repo: "r", PRNumber: 1,
+		Type:       "review",
+		HeadSHA:    "abc",
 		EnqueuedAt: time.Now(),
 	}
 	if !q.Submit(ctx, j) {

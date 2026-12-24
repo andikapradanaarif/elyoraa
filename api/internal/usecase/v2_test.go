@@ -1,11 +1,15 @@
 package usecase
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +62,9 @@ func TestDiscoveryIndependenceMetamorphic(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The coder.md prompt override path is per-run scratch, not job
+		// metadata: normalize it before comparing across variants.
+		cfgBytes = []byte(strings.ReplaceAll(string(cfgBytes), dir, "$DIR"))
 		if strings.Contains(string(cfgBytes), "mem0") {
 			t.Fatalf("variant %d enabled mem0 for fresh discovery", i)
 		}
@@ -119,28 +126,75 @@ func TestGitattrNegationAndBinaryFiles(t *testing.T) {
 	}
 }
 
-func TestDiffPageUTF8AndOverlapGuard(t *testing.T) {
-	// Multi-byte UTF-8 rune right around the 64 KiB page boundary.
-	prefix := strings.Repeat("a", diffPageBytes-1)
-	tail := strings.Repeat("t", 100)
-	patch := prefix + "é" + tail
-
-	// Mid-rune offset rejected cleanly.
-	if _, err := diffPage(patch, diffPageBytes); err == nil {
-		t.Fatal("accepted mid-rune UTF-8 offset")
+func TestDiffPageLineBoundaryAndContinuation(t *testing.T) {
+	// Lines of exactly 100 bytes including the newline: 327 lines fit in
+	// 32 KiB (327*100 = 32700 < 32768), the 328th does not — the page must
+	// stop at the line boundary and continuation must point at the exact
+	// first unemitted byte, so consecutive pages reassemble the input with
+	// zero skipped or duplicated lines.
+	var b strings.Builder
+	for i := 1; i <= 400; i++ {
+		fmt.Fprintf(&b, "line-%04d-%s\n", i, strings.Repeat("x", 89))
 	}
+	patch := b.String()
 	page1, err := diffPage(patch, 0)
-	if err != nil || !strings.Contains(page1, "offset=65535") {
-		t.Fatalf("bad page1 split: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The pager is stateless: overlapping reads are fine — coverage is the
-	// model's responsibility, not a Go-side receipt audit.
+	if !strings.Contains(page1, "line-0001-") || strings.Contains(page1, "line-0328-") {
+		t.Fatalf("page1 wrong span: %.100q", page1)
+	}
+	if !strings.Contains(page1, "line-0327-") {
+		t.Fatalf("page1 dropped the last fitting line")
+	}
+	marker := "[truncated; continue with offset="
+	idx := strings.Index(page1, marker)
+	if idx < 0 {
+		t.Fatalf("no continuation hint: %.100q", page1)
+	}
+	offStr := page1[idx+len(marker):]
+	offStr = offStr[:strings.Index(offStr, "]")]
+	off, err := strconv.ParseInt(offStr, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The emitted portion is exactly the bytes before the continuation
+	// offset — no gap, no overlap.
+	if emitted := strings.TrimSuffix(page1[:idx], ""); len(emitted) != int(off) {
+		t.Fatalf("emitted %d bytes but continuation at %d — lines skipped or duplicated", len(emitted), off)
+	}
+	page2, err := diffPage(patch, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(page2, "line-0328-") {
+		t.Fatalf("page2 does not resume at the first unemitted line: %.60q", page2)
+	}
+
+	// Mid-rune offsets are still rejected.
+	if _, err := diffPage("éx", 1); err == nil {
+		t.Fatal("accepted mid-rune offset")
+	}
+	// Overlapping reads are fine — coverage is the model's responsibility.
 	if _, err := diffPage(patch, 10); err != nil {
 		t.Fatalf("valid overlap rejected: %v", err)
 	}
-	page2, err := diffPage(patch, diffPageBytes-1)
-	if err != nil || page2 != "é"+tail {
-		t.Fatalf("bad page2: %q err=%v", page2, err)
+	// A patch shorter than one page returns unannotated.
+	short, err := diffPage("a\nb\n", 0)
+	if err != nil || short != "a\nb\n" {
+		t.Fatalf("short patch altered: %q", short)
+	}
+	// The 1,000-line cap fires before the byte cap on short lines.
+	var many strings.Builder
+	for i := 0; i < 1200; i++ {
+		many.WriteString("ln\n")
+	}
+	page, err := diffPage(many.String(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(page, "ln\n") != 1000 || !strings.Contains(page, "continue with offset=3000") {
+		t.Fatalf("line cap not enforced: count=%d tail=%.40q", strings.Count(page, "ln\n"), page[len(page)-40:])
 	}
 }
 
@@ -184,11 +238,11 @@ func TestBudgetCalibrationAndTimeoutCategories(t *testing.T) {
 	}
 	// Non-genuine timeouts must not depress calibration rate.
 	rows := []queue.ReviewAttempt{
-		{Outcome: "approved", Effort: 100, ModelMS: 60000},
-		{Outcome: "approved", Effort: 100, ModelMS: 60000},
-		{Outcome: "approved", Effort: 100, ModelMS: 60000},
-		{Outcome: "timeout", TimeoutCategory: timeoutCancelled, Effort: 100, ModelMS: 60000},
-		{Outcome: "timeout", TimeoutCategory: timeoutProviderError, Effort: 100, ModelMS: 60000},
+		{Outcome: "approved", Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "approved", Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "approved", Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "timeout", TimeoutCategory: timeoutCancelled, Effort: 100, ModelMS: 60000, EvidenceComplete: true},
+		{Outcome: "timeout", TimeoutCategory: timeoutProviderError, Effort: 100, ModelMS: 60000, EvidenceComplete: true},
 	}
 	if got := historyRate(rows, 150); got != 150 {
 		t.Fatalf("non-genuine timeouts depressed calibration rate: %d", got)
@@ -196,7 +250,7 @@ func TestBudgetCalibrationAndTimeoutCategories(t *testing.T) {
 	// Effective model lookup finds ResolvedModel even when configured model is empty.
 	store := queue.NewJournal(nil)
 	for range calibrationMinJobs {
-		_ = store.Record(t.Context(), queue.ReviewAttempt{Repo: "o/r", Model: "", ResolvedModel: "provider/v2", Outcome: "approved", Effort: 80, ModelMS: 60000})
+		_ = store.Record(t.Context(), queue.ReviewAttempt{Repo: "o/r", Model: "", ResolvedModel: "provider/v2", Outcome: "approved", Effort: 80, ModelMS: 60000, EvidenceComplete: true})
 	}
 	_ = store.Record(t.Context(), queue.ReviewAttempt{Repo: "o/r", Outcome: "cancelled"})
 	if got := calibrationRate(t.Context(), store, "o/r", "", 150); got != 80 {
@@ -264,5 +318,122 @@ func TestDismissCommandAndGrowthBreakdown(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %q", want, got)
 		}
+	}
+}
+
+// A final line with no trailing newline that hits the line-count limit was
+// silently dropped — the EOF return skipped the continuation note.
+func TestReadPageEOFLineEmitsTruncationNote(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 1001; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	// Drop the trailing newline: line 1001 now ends at EOF.
+	content := strings.TrimSuffix(b.String(), "\n")
+	page, err := readPage(bufio.NewReader(strings.NewReader(content)), 1, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(page, "line 1001") {
+		t.Fatal("line 1001 should not fit on the first page")
+	}
+	if !strings.Contains(page, "[truncated; continue with start_line=1001]") {
+		t.Fatalf("dropped EOF line without a continuation note: %.80q", page[len(page)-120:])
+	}
+}
+
+// "a\nb" has no trailing newline but is complete — paging must not invent
+// a second page.
+func TestDiffPageNoTrailingNewlineComplete(t *testing.T) {
+	page, err := diffPage("a\nb", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page != "a\nb" {
+		t.Fatalf("complete input falsely truncated: %q", page)
+	}
+}
+
+// A 40 KiB single line with no trailing newline must disclose the omission
+// even though there is no continuation.
+func TestDiffPageOversizedLineAtEOFDisclosesOmission(t *testing.T) {
+	patch := strings.Repeat("x", 40<<10) // 40 KiB, no newline anywhere
+	page, err := diffPage(patch, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) >= len(patch) {
+		t.Fatal("oversized line not cut to the page budget")
+	}
+	if !strings.Contains(page, "[line exceeds page budget; remainder omitted]") {
+		t.Fatalf("omission not disclosed: %.80q", page[len(page)-120:])
+	}
+}
+
+// A 40 KiB minified match must not abort the search or hide later matches.
+func TestSearchMinifiedLineDoesNotHideLaterMatches(t *testing.T) {
+	dir := t.TempDir()
+	big := strings.Repeat("a", 40<<10) + "needle" + strings.Repeat("b", 40<<10) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "minified.js"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "small.go"), []byte("x := needle\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	out, err := repo.call(context.Background(), "search", json.RawMessage(`{"pattern":"needle"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "small.go:1:") {
+		t.Fatalf("later match hidden by minified line: %.200q", out)
+	}
+	// The minified match itself is present but truncated per-line.
+	if !strings.Contains(out, "minified.js:1:") {
+		t.Fatalf("minified match missing entirely: %.200q", out)
+	}
+	idx := strings.Index(out, "minified.js:1:")
+	if end := strings.Index(out[idx:], "\n"); end > 1200 {
+		t.Fatalf("match line not truncated: %d bytes", end)
+	}
+	if !strings.Contains(out, "...") {
+		t.Fatal("no truncation ellipsis on the minified match")
+	}
+}
+
+// Non-pinned git output pages through the offset mechanism — deep history
+// must never return unbounded output in one shot.
+func TestNonPinnedGitPaging(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-q", "-b", "main")
+	runGit(t, dir, "config", "user.email", "fixture@example.com")
+	runGit(t, dir, "config", "user.name", "fixture")
+	// A huge commit message makes even --no-patch log output exceed a page.
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	bigMessage := "subject\n\n" + strings.Repeat("a line of commit message body text here\n", 1200)
+	runGit(t, dir, "commit", "-qm", bigMessage)
+
+	r, err := startCrushRepo(context.Background(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// log -p output for this commit exceeds a page — it must truncate.
+	out, err := r.call(context.Background(), "git", json.RawMessage(`{"args":["log","--max-count=1"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "[truncated; continue with offset=") {
+		t.Fatalf("unpinned git output not paged: %.80q", out[len(out)-120:])
+	}
+	if len(out) > toolPageBytes+400 {
+		t.Fatalf("git page exceeds budget: %d", len(out))
 	}
 }
