@@ -998,18 +998,33 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 				extraTail += "\n\n" + github.HistoryIncompleteMarker
 			}
 			kept := 0
-			// n == len(cleaned) can never fit — it is the overflowing body
-			// plus the disclosure note — so the search starts one below.
-			for n := len(cleaned) - 1; n > 0; n-- {
+			// Body size is monotonic in kept findings, so binary search finds
+			// the largest fitting prefix in log iterations — a pathological
+			// review with hundreds of oversized findings stays cheap. n ==
+			// len(cleaned) can never fit (it is the overflowing body plus the
+			// disclosure note), so the search space ends one below.
+			render := func(n int) string {
 				candidate := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(cleaned[:n])+omitNote(len(cleaned)-n)+extraTail)
 				if marker != "" {
 					candidate = strings.ReplaceAll(candidate, marker, "")
 				}
-				if len(candidate)+len("\n\n"+marker) <= github.MaxOutboundBodyBytes {
-					kept = n
-					body = candidate
-					break
+				return candidate
+			}
+			fits := func(n int) bool {
+				return len(render(n))+len("\n\n"+marker) <= github.MaxOutboundBodyBytes
+			}
+			lo, hi := 1, len(cleaned)-1
+			for lo <= hi {
+				mid := (lo + hi) / 2
+				if fits(mid) {
+					kept = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
 				}
+			}
+			if kept > 0 {
+				body = render(kept)
 			}
 			if kept == 0 {
 				// Even one finding does not fit — publish the disclosure
