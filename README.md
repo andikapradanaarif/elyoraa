@@ -14,7 +14,8 @@ implemented — and enforced — in Go.
 
 - **Automatic PR reviews** on `opened`, `reopened`, and `ready_for_review`.
   Posts a neutral review by default and requests changes for high or medium findings.
-  A verdict requires all six checks and every listed file on a complete manifest.
+  Approval requires verified-complete evidence: every changed file inspected,
+  zero unresolved findings, and fully accounted prior history.
 - **Independent re-review.** Only after the fresh pass finishes does a
   separate session recheck previous findings.
 - **Bounded recovery, then honest partials.** Malformed output receives one
@@ -54,7 +55,8 @@ implemented — and enforced — in Go.
 ## How Elyoraa reviews a pull request
 
 Every review starts with an independent assessment of the full change.
-The server fetches review history while Crush works. Only the subsequent
+The server fetches review history only after that blind pass completes —
+prior findings can never bias discovery. Only the subsequent
 [recheck](docs/plan/REVIEW_BUDGET.md#incremental-reviews) receives previous
 findings and the recent diff. A clean fix needs just one discovery session.
 Use `@elyoraa /review` to bypass size routing.
@@ -92,9 +94,12 @@ checks high-impact paths first regardless of size. See the
 the assumptions and limitations.
 
 The default `SIZE_GATE_MODE=deterministic` spends no model tokens on
-classification. Set `SIZE_GATE_MODE=agent` to let a separate Crush pass
-inspect borderline changes above budget through three times the budget.
-Truncated file lists and larger estimates go straight to a split proposal.
+classification. Set `SIZE_GATE_MODE=agent` for topic-cohesion triage: a
+cheap gate pass judges cohesion and reviewability for every non-trivial
+PR — a small multi-topic PR can be asked to split while a large cohesive
+mechanical PR is reviewed. Trivial PRs (≤2 files, ≤50 lines) review
+directly; truly truncated manifests (>300 files) and extreme churn
+(>5× budget) split directly; a failed triage falls back budget-aware.
 **A split proposal itself uses Crush.** An explicit `/review` bypasses the
 effort estimate. If a review request (including a re-review) reaches the
 worker with a truncated file list, Elyoraa stops before starting the review
@@ -133,10 +138,13 @@ budget or require retrieval. A protected file, including a rename from a
 protected path, requires manual review and prevents automatic approval.
 
 If the cumulative patch exceeds the byte budget, Elyoraa uses numbered
-manifest entries to avoid repeating file paths. The reviewer must fetch
-any omitted non-generated text change in full before a verdict. Go tracks
-which diff pages it served in that attempt. This confirms availability
-of evidence. Review depth still depends on the model.
+manifest entries to avoid repeating file paths. The reviewer must inspect
+any omitted non-generated text change through the repository tools before
+a verdict. Go tracks which paths the reviewer actually read in the active
+session — credit is earned only by successful reads of the PR head
+revision — so an omitted file the reviewer never looked at counts as
+unseen evidence and blocks automatic approval. Review depth still depends
+on the model.
 
 The reviewer starts with risky changes such as permission checks, writes,
 retries and shared state. It considers six questions together for each
@@ -169,12 +177,15 @@ suggests a focused fix and gives a regression check. For example,
 > The current path creates two rows. Expect one row and the same order ID.
 
 This is an illustrative finding. The agent has read-only tools and cannot
-execute the suggested test. Go checks for a nonempty explanation,
-`root_cause`, `baseline` (prior behavior or new contract), `verification`, a recognized severity, a positive line and a changed path.
-When GitHub supplies a patch, the line must exist on the head side of a
-diff hunk. If the patch is unavailable, a finding on a known file can appear
-in the summary without line verification. Exact duplicate comments collapse
-to one. These checks cannot establish whether the claimed behavior is real.
+execute the suggested test. Findings carry structured fields — `root_cause`,
+`baseline` (prior behavior or new contract) and `verification` — plus a
+`code_anchor` excerpt the server uses to verify or relocate the claimed
+line deterministically. Go enforces a recognized severity and a changed
+path; findings on files the diff did not touch require a non-empty
+`code_anchor`. Verified findings that cannot anchor inline in GitHub's
+hunk context publish in the review body's findings section instead of
+being dropped. Exact duplicate comments collapse to one. These checks
+cannot establish whether the claimed behavior is real.
 
 ### 3. Recheck prior findings separately
 
@@ -187,17 +198,18 @@ prior issue as `fixed`, `still_present` or `unclear`. New comments from this
 step must link to a supplied finding marked `still_present`. They can add
 to the fresh result and cannot remove a fresh finding.
 
-If the lookup fails, the fresh review stands. If the recheck fails, known
-prior findings become `unclear`. This alone does not prevent approval after
-the independent review. A finding marked still present with no current
-comments prevents a clean verdict.
+The recheck fails closed: unavailable history, a failed recheck, or any
+prior finding left `unclear` or unaccounted blocks automatic approval —
+the bot publishes its findings as a neutral comment or change request
+instead. A prior finding marked `fixed` requires concrete evidence.
 
 After validation, findings in the same file with identical root cause text
 share one comment. Each trigger, location and regression check remains visible.
-If the same file receives findings on three consecutive rejected revisions,
-the recheck can suggest one parameterized test. After five consecutive
-rejected revisions, the summary also recommends reassessing the design and
-keeping independent work separate. These suggestions are advisory. The bot
+When a PR has required changes across `REVIEW_CONVERGENCE_ROUNDS`
+consecutive revisions (default 3), the review notes the streak, any
+recurring-file hotspot, and suggests narrowing or splitting the PR instead
+of further back-and-forth rounds. This advisory is strictly post-discovery —
+the blind pass never sees round counts. The bot
 uses up to ten previous verdicts, counts each commit once and stops at an
 approval. Missing history may shorten the streak. Discovery receives no
 review history and these checks add no extra model session.
@@ -221,9 +233,10 @@ change coverage, trigger a split or affect approval.
 
 ### 4. Publish a verdict or preserve progress
 
-Elyoraa checks the PR again before publishing. If its head, base, title or
-description changed, or it became draft or closed, the bot skips the verdict.
-A failed metadata check fails the job. Reviews target the exact reviewed SHA.
+Elyoraa checks the PR again before publishing. If its head or base
+changed, or it became draft, merged or closed, the bot skips the verdict —
+title and description edits never waste a finished review. A failed
+metadata check fails the job. Reviews target the exact reviewed SHA.
 
 | Result | What appears on GitHub |
 | --- | --- |
@@ -255,10 +268,14 @@ While the reply remains visible in the bounded history window, the
 recheck omits that finding. Discovery can independently report the same
 defect.
 
-A complete review requires a full file manifest, all listed paths, all six
-checks, a summary and the high-impact check. Coverage is self-reported.
-Partial jobs remain failed and retryable. They do not replace the last formal
-review. Repeated time pressure can lower the estimated review rate. Re-mention the bot for a fresh
+A complete review requires a full file manifest and verified coverage of
+the change: every file either shown in the prompt or inspected through the
+repository tools, zero unresolved verified findings, and fully accounted
+prior history. Binary files and omitted diffs the reviewer never read count
+as withheld evidence — such a review neither approves nor resets rejection
+history. Partial jobs remain failed and retryable. They do not replace the
+last formal review. Repeated time pressure can lower the estimated review
+rate. Re-mention the bot for a fresh
 run or split the PR if the same review repeatedly runs out of time.
 
 `PR_REVIEW_BUDGET_MINUTES` estimates whether the PR fits a review.
@@ -398,7 +415,7 @@ git clone --bare https://github.com/{owner}/{repo}.git \
 ```
 
 The required fetch refspecs self-repair on first use; every job refreshes
-the clone (branches and PR heads) before reviewing.
+the clone's PR head, base branch, and default branch before reviewing.
 
 ### 2. Run locally
 
@@ -416,12 +433,30 @@ The server auto-loads `.env` (or `ENV_FILE`). `go build`, `go vet`, and
 ```bash
 cd api/deploy
 cp .env.example .env   # WORKSPACE_HOST_PATH, CRUSH_*_HOST_PATH, app creds
+mkdir -p secrets
+cp /path/to/github-app-private-key.pem secrets/github-app-private-key.pem
 docker compose up --build
 ```
 
-The image builds elyoraa **and** the pinned Crush fork (`CRUSH_REPO` /
-`CRUSH_REF` build args) — no host crush binary, bubblewrap, or elevated
-sandbox capabilities needed.
+The compose file mounts `secrets/github-app-private-key.pem` as the
+`github-app-private-key` Docker secret (`GITHUB_APP_PRIVATE_KEY_SECRET` in
+`.env` points at it — the default already matches). The image builds
+elyoraa **and** the pinned Crush fork (`CRUSH_REPO` / `CRUSH_REF` build
+args) — no host crush binary, bubblewrap, or elevated sandbox capabilities
+needed.
+
+For the optional Postgres-backed queue (multi-replica or HA mode), enable
+the `db` profile and set `DATABASE_URL`/`POSTGRES_PASSWORD` in `.env`:
+
+```bash
+docker compose --profile db up -d
+```
+
+An admin web console listens on `127.0.0.1:3000` once `DATABASE_URL` and
+`MASTER_ADMIN_EMAIL` are set: jobs, retry controls, members, and audit
+history. The first PIN setup requires `ADMIN_BOOTSTRAP_TOKEN` (or
+`ADMIN_TOKEN` as a fallback); invited members receive one-time setup
+tokens instead.
 
 ### 4. Push and roll out via GHCR
 

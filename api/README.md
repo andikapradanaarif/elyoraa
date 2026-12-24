@@ -96,7 +96,7 @@ api/
 
 ## Notes
 
-- **Repositories must be registered manually** — `WORKSPACE_BASE` is the registry. Run `git clone --bare https://github.com/{owner}/{repo}.git WORKSPACE_BASE/{owner}/{repo}.git` on the server (in Docker, clone into `WORKSPACE_HOST_PATH` on the host); a plain clone suffices since the required fetch refspecs self-repair on first use. Every job refreshes the clone with `git fetch --prune` — branches (`refs/heads/*`) and PR heads (`refs/remotes/origin/pr/*`) both stay current. Webhooks for unregistered repos are dropped silently; a job whose repo is unregistered after enqueue is skipped.
+- **Repositories must be registered manually** — `WORKSPACE_BASE` is the registry. Run `git clone --bare https://github.com/{owner}/{repo}.git WORKSPACE_BASE/{owner}/{repo}.git` on the server (in Docker, clone into `WORKSPACE_HOST_PATH` on the host); a plain clone suffices since the required fetch refspecs self-repair on first use. PR jobs narrow-fetch just the PR head, base branch, and default branch (policy reads stay fresh) — full `git fetch --prune` runs only as a fallback for ref conflicts. Webhooks for unregistered repos are dropped silently; a job whose repo is unregistered after enqueue is skipped.
 - **Repository access is enforced in Go:** Crush gets MCP tools to read files, list files, search text, inspect Git history, and refresh refs. Arbitrary shell execution, editing, remote Git commands, and unrestricted file tools are unavailable. Path traversal, symlinks, `.git`, env files, and private-key files are blocked by the repository reader.
 - Per-attempt Crush data and temporary files are isolated. GitHub installation tokens stay in the server; `mcp__elyoraa__sync` refreshes only the job's registered repository.
 - Set `DATABASE_URL` to enable PostgreSQL webhook audit logging.
@@ -104,7 +104,7 @@ api/
 - `CRUSH_MODEL` is optional. When set, it is passed as `--model`; otherwise Crush uses the model in your configuration.
 - `BOT_HANDLE` (default `elyoraa`) is used to detect rereview requests in comments.
 - The bot reviews open, non-draft PRs once. It does not re-review on later pushes unless the author mentions the bot (e.g., `@elyoraa rereview`).
-- If the bot finds no issues it approves the PR; otherwise it requests changes.
+- If the bot verifies no issues it posts a neutral review comment by default — APPROVE only when the repository enables `auto_approve` in `.elyoraa.yml`. Otherwise it requests changes.
 - The server fails fast at startup if `git`, `crush`, the GitHub App private key, or `WORKSPACE_BASE` are missing or misconfigured.
 - Migrations live in `migration/migrations` and are applied automatically at startup.
 - Set `QUEUE_BACKEND=file` and `QUEUE_FILE_PATH` to use the BoltDB-backed queue.
@@ -129,8 +129,8 @@ Your trusted global JSON and `crushrc` configuration load normally from
 `~/.local/share/crush`). This preserves custom providers, models, and auth
 setup. Crush runs in a private job directory with a generated project policy,
 so configuration from the reviewed repository is never loaded. Native tools
-are disabled, and a `PreToolUse` guard permits only the elyoraa repository
-tools and mem0. Automatic project indexing and cross-session notebook hydration
+are disabled, and a `PreToolUse` guard (`on_error: deny`) permits only the
+elyoraa repository tools. Automatic project indexing and cross-session notebook hydration
 are disabled for job isolation; in-session context management remains available.
 Global hooks remain trusted executable configuration.
 
