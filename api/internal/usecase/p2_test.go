@@ -482,3 +482,63 @@ func TestCancelPRMidAdmissionCleansUpOrphanComment(t *testing.T) {
 		t.Fatalf("cancelled job submitted to queue: %+v", rec)
 	}
 }
+
+func TestCancelPRMidAdmissionKeepsInheritedPendingComment(t *testing.T) {
+	var mu sync.Mutex
+	editCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case path == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case strings.HasPrefix(path, "/repos/o/r/issues/comments/") && r.Method == http.MethodPatch:
+			mu.Lock()
+			editCount++
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"id":313}`)
+		default:
+			_, _ = fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := p2Config()
+	cfg.CommentTimeout = 2e9
+	cfg.ReviewThreadAck = true
+	store := &recordingStore{}
+	d := dedup.New()
+	q := queue.New(1, nil, nil, 8)
+	u := NewWebhookUsecase(cfg, fixtureClient(t, srv.URL), d, q, store, nil, nil)
+	rc := domain.RepoConfig{}
+
+	// The first push's job posted the pending comment and is running.
+	stale := domain.Review{
+		Type: "review", Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1,
+		HeadSHA: "stalehead", JobKey: dedup.JobKey("o", "r", 7, "stalehead"), DeliveryID: "d-stale",
+		PendingCommentID: 313,
+	}
+	if _, _, ok := d.TryStart(context.Background(), stale); !ok {
+		t.Fatal("fixture: first job not admitted")
+	}
+
+	// The second push's admission supersedes it and inherits comment 313.
+	// Mid-admission a THIRD push cancels everything — the replacement job
+	// that inherits the comment next is the only legitimate owner, so this
+	// dying admission must not edit it.
+	replacement := domain.Review{
+		Type: "review", Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1,
+		HeadSHA: "newhead", JobKey: dedup.JobKey("o", "r", 7, "newhead"), DeliveryID: "d-replacement",
+	}
+	u.afterPendingPost = func() {
+		d.CancelPR(context.Background(), "o", "r", 7, "newhead")
+	}
+	if _, err := u.enqueueReview(context.Background(), replacement, nil, rc); err == nil {
+		t.Fatal("cancelled job admitted to the queue")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if editCount != 0 {
+		t.Fatalf("inherited pending comment overwritten by dying admission: edits=%d", editCount)
+	}
+}

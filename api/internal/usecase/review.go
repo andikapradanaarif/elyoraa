@@ -16,7 +16,6 @@ import (
 	"strings"
 	"text/template"
 	"time"
-	"unicode/utf8"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/dedup"
@@ -860,12 +859,13 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.metrics.IncGrowthAdvisory()
 	}
 	tail.WriteString(growth)
-	if state == "REQUEST_CHANGES" {
-		// Carry every still-open blocker in a hidden machine-readable block.
-		// Without it a later round that fails to re-verify an earlier finding
-		// publishes only its own findings — and the round after that loses
-		// track of the original blocker entirely.
-		tail.WriteString("\n\n" + renderOpenFindingsMarker(review, prevReview, recheckState, rc))
+	if state == "REQUEST_CHANGES" && !safety.priorFixed {
+		// The round could not fully account for its own prior history —
+		// unavailable, degraded, or left unverified. Admit it with the
+		// one-line hidden marker so the next round walks further back
+		// instead of trusting this review alone. GitHub already stores the
+		// findings themselves; no payload rides along.
+		tail.WriteString("\n\n" + github.HistoryIncompleteMarker)
 	}
 	publishStart := time.Now()
 	skipLabel := ""
@@ -923,80 +923,16 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	return attempts, nil
 }
 
-// renderOpenFindingsMarker builds the hidden machine-readable carry-over
-// block for a CHANGES_REQUESTED review: every verified finding published in
-// this review plus every prior finding whose re-check status is not "fixed"
-// (preserving the original comment_id so /dismiss on the original thread
-// still works), deduplicated. Bodies use the exact published form
-// ("**SEVERITY**: markdown") so identity is stable whether a finding
-// publishes inline or in the summary section.
-func renderOpenFindingsMarker(review *domain.Output, prev *github.PreviousReview, recheckState string, rc domain.RepoConfig) string {
-	// 240 bytes keeps a full 30-finding carry-over around 7–8 KiB — compact
-	// enough that the hidden block never crowds verified findings out of
-	// GitHub's body budget.
-	const maxBody = 240
-	payload := github.OpenFindings{IncompleteHistory: recheckState == "history_unavailable"}
-	seen := map[string]bool{}
-	key := func(path, body string) string {
-		return path + "\x00" + normalizeCause(body)
-	}
-	add := func(path string, line int, body string, commentID int64) bool {
-		body = github.RedactIssueField(body)
-		if len(body) > maxBody {
-			cut := maxBody
-			for cut > 0 && !utf8.RuneStart(body[cut]) {
-				cut--
-			}
-			body = body[:cut]
-		}
-		k := key(path, body)
-		if seen[k] {
-			return false
-		}
-		if len(payload.Findings) >= priorFindingsCap {
-			// A non-duplicate open finding dropped by the cap is missing
-			// verification work for the next round — say so explicitly
-			// instead of letting the payload look complete.
-			payload.Truncated = true
-			return false
-		}
-		seen[k] = true
-		payload.Findings = append(payload.Findings, github.OpenFinding{Path: path, Line: line, Body: body, CommentID: commentID})
-		return true
-	}
-	for _, c := range review.Comments {
-		// Advisory findings publish in the body but are not carried as open
-		// blockers — a still-open LOW nit must never anchor future rounds.
-		if !isBlockingSeverity(rc, c.Severity) {
-			continue
-		}
-		add(c.Path, c.Line, "**"+strings.ToUpper(c.Severity)+"**: "+c.Markdown(), 0)
-	}
-	if prev != nil {
-		for i, pf := range review.PriorFindings {
-			if pf.Status == "fixed" || i >= len(prev.Findings) {
-				continue
-			}
-			f := prev.Findings[i]
-			if !priorFindingBlocking(rc, f.Body) {
-				continue
-			}
-			add(f.Path, f.Line, f.Body, f.CommentID)
-		}
-	}
-	return github.RenderOpenFindingsMarker(payload)
-}
-
 // protocolMarkerPattern matches every hidden elyoraa-* HTML comment the
-// server itself uses for machine-readable state (open-findings carry-over,
-// verdict marker, size metadata, publication reconciliation). Go's
+// server itself uses for machine-readable state (history admission, verdict
+// marker, size metadata, publication reconciliation). Go's
 // json.Marshal escapes angle brackets, so a genuine marker never contains
 // a raw ">" inside its payload.
 var protocolMarkerPattern = regexp.MustCompile(`(?s)<!--\s*elyoraa-[^>]*-->`)
 
 // stripProtocolMarkers removes protocol markers from untrusted model text:
 // a summary or finding body quoting <!-- elyoraa-verdict --> or a fake
-// open-findings block must never smuggle machine-readable state into the
+// history admission must never smuggle machine-readable state into the
 // published review.
 func stripProtocolMarkers(s string) string {
 	return protocolMarkerPattern.ReplaceAllString(s, "")
@@ -1033,14 +969,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 		if marker != "" {
 			body = strings.ReplaceAll(body, marker, "")
 		}
-		full := body + "\n\n" + marker
-		if len(full) > github.MaxOutboundBodyBytes {
-			// Prose has already yielded; the next budget lever is the hidden
-			// carry-over metadata. Future rounds can re-verify from shorter
-			// bodies — clipped visible findings would be lost evidence.
-			full = github.CompactOpenFindings(full, 80)
-		}
-		return full
+		return body + "\n\n" + marker
 	}
 	summary := compose(summaryFindings)
 	// The marker is stable for this logical delivery/head across worker retries.

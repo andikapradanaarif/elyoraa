@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	ghinst "github.com/bradleyfalzon/ghinstallation/v2"
@@ -704,100 +702,14 @@ type PriorReply struct {
 }
 
 // PriorFinding is one inline comment left by a previous bot review.
-// OpenFinding is one still-open blocker carried inside the hidden
-// machine-readable marker of a CHANGES_REQUESTED review. The marker makes
-// the full open-finding set survive rounds even when a later review can no
-// longer re-verify (or even re-read) an earlier finding.
-type OpenFinding struct {
-	Path      string `json:"path"`
-	Line      int    `json:"line"`
-	Body      string `json:"body"`
-	CommentID int64  `json:"comment_id,omitempty"`
-}
-
-// OpenFindings is the hidden carry-over payload. IncompleteHistory records
-// that the review could not recover its own prior history, so the next
-// round must reach one review further back instead of trusting this set.
-type OpenFindings struct {
-	Findings          []OpenFinding `json:"findings"`
-	IncompleteHistory bool          `json:"incomplete_history,omitempty"`
-	// Truncated records that still-open findings were dropped by the
-	// carry-over cap at publication time — the next round must fail closed
-	// because it cannot know what it never received.
-	Truncated bool `json:"truncated,omitempty"`
-}
-
-// openFindingsMarkerPrefix starts the hidden carry-over block. The payload
-// is JSON produced by encoding/json, which escapes '<' and '>' — so "-->"
-// can never occur inside it and the comment terminator is unambiguous.
-const openFindingsMarkerPrefix = "<!-- elyoraa-open-v1 "
-
-// RenderOpenFindingsMarker serializes the carry-over block for publication.
-func RenderOpenFindingsMarker(o OpenFindings) string {
-	raw, err := json.Marshal(o)
-	if err != nil {
-		return ""
-	}
-	return openFindingsMarkerPrefix + string(raw) + " -->"
-}
-
-// CompactOpenFindings re-renders the carry-over marker inside body with
-// every finding body clipped to maxBody bytes (UTF-8-safe). It is the
-// last-resort budget lever when a review full of verified findings nears
-// GitHub's size cap: the carried metadata is redundancy for future rounds,
-// while the visible findings are evidence that must never be clipped.
-func CompactOpenFindings(body string, maxBody int) string {
-	i := strings.LastIndex(body, openFindingsMarkerPrefix)
-	if i < 0 {
-		return body
-	}
-	rest := body[i+len(openFindingsMarkerPrefix):]
-	end := strings.Index(rest, " -->")
-	if end < 0 {
-		return body
-	}
-	payload, ok := ParseOpenFindings(body)
-	if !ok {
-		return body
-	}
-	changed := false
-	for k := range payload.Findings {
-		b := payload.Findings[k].Body
-		if len(b) > maxBody {
-			cut := maxBody
-			for cut > 0 && !utf8.RuneStart(b[cut]) {
-				cut--
-			}
-			payload.Findings[k].Body = b[:cut]
-			changed = true
-		}
-	}
-	if !changed {
-		return body
-	}
-	return body[:i] + RenderOpenFindingsMarker(payload) + body[i+len(openFindingsMarkerPrefix)+end+len(" -->"):]
-}
-
-// ParseOpenFindings extracts the carry-over block from a review body.
-func ParseOpenFindings(body string) (OpenFindings, bool) {
-	var out OpenFindings
-	// Only the FINAL marker is trusted: the server appends exactly one at
-	// the end of the body, while anything earlier can be model prose or
-	// quoted PR text spoofing the protocol.
-	i := strings.LastIndex(body, openFindingsMarkerPrefix)
-	if i < 0 {
-		return out, false
-	}
-	rest := body[i+len(openFindingsMarkerPrefix):]
-	end := strings.Index(rest, " -->")
-	if end < 0 {
-		return out, false
-	}
-	if err := json.Unmarshal([]byte(rest[:end]), &out); err != nil {
-		return out, false
-	}
-	return out, true
-}
+// HistoryIncompleteMarker is the one-line hidden admission appended to a
+// CHANGES_REQUESTED review whose round could not fully account for its own
+// prior history. It carries no data — GitHub already stores every inline
+// comment, summary finding, and dismissal reply — it only tells the next
+// round to walk further back instead of trusting the latest review alone.
+// The stripProtocolMarkers pattern covers every elyoraa-* comment, so model
+// prose can never spoof it.
+const HistoryIncompleteMarker = "<!-- elyoraa-history-incomplete -->"
 
 type PriorFinding struct {
 	CommentID      int64
@@ -1086,199 +998,86 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		}
 	}
 
-	// The hidden carry-over block is authoritative for a review that has
-	// one: it captures every verified finding whether it published inline
-	// or in the body, plus still-open priors the round could not re-verify.
-	// Without it a round that fails to re-read an earlier blocker publishes
-	// only its own findings, and the NEXT round loses the original blocker.
-	// Identity matching is exact: an explicit comment ID first, otherwise
-	// the unambiguous (review, path, line, full normalized body) tuple. A
-	// truncated-prefix key would collapse two distinct findings that happen
-	// to share a lead-in — and a collision here decides whether a blocker
-	// is carried or dropped.
+	// A CHANGES_REQUESTED review that could not fully account for its own
+	// prior history carries the history-incomplete admission. GitHub already
+	// stores every inline comment, summary finding, and dismissal reply —
+	// the marker only says "do not trust the latest review alone". Walk
+	// backwards, promoting each earlier rejection's open findings into the
+	// active set, until a complete baseline turns up: a rejection without
+	// the admission, or a formal clean verdict.
 	normBody := func(body string) string {
 		return strings.ToLower(strings.Join(strings.Fields(body), " "))
-	}
-	exactKey := func(reviewID int64, path string, line int, body string) string {
-		return fmt.Sprintf("%d\x00%s\x00%d\x00%s", reviewID, path, line, normBody(body))
 	}
 	sameFinding := func(a, b PriorFinding) bool {
 		return a.Path == b.Path && a.Line == b.Line && normBody(a.Body) == normBody(b.Body)
 	}
-	extracted := append(append([]PriorFinding(nil), out.Findings...), out.Older...)
-	// Dismissed threads join the enrichment LOOKUP only: a marker entry
-	// published without its comment ID must still resolve onto the original
-	// dismissed thread so it cannot resurface as open. They are never a
-	// source of open findings themselves.
-	lookup := append(append([]PriorFinding(nil), extracted...), out.Dismissed...)
-	dismissedIDs := map[int64]bool{}
-	for _, d := range out.Dismissed {
-		dismissedIDs[d.CommentID] = true
-	}
-	// mergePayload converts one review's carry-over payload into prior
-	// findings, enriching entries with the fuller inline/summary extraction
-	// and routing dismissed threads into out.Dismissed.
-	mergePayload := func(payload OpenFindings, reviewID int64) []PriorFinding {
-		byID := map[int64]PriorFinding{}
-		keyCount := map[string]int{}
-		byKey := map[string]PriorFinding{}
-		for _, f := range lookup {
-			if f.CommentID != 0 {
-				byID[f.CommentID] = f
-			}
-			k := exactKey(f.ReviewID, f.Path, f.Line, f.Body)
-			keyCount[k]++
-			byKey[k] = f
-		}
-		matched := map[string]bool{}
-		var merged []PriorFinding
-		for _, e := range payload.Findings {
-			f := PriorFinding{Path: e.Path, Line: e.Line, Body: e.Body, CommentID: e.CommentID, ReviewID: reviewID}
-			if x, ok := byID[e.CommentID]; e.CommentID != 0 && ok {
-				// The inline/summary extraction carries the uncapped body and
-				// the thread metadata — prefer it, keep the marker's identity.
-				f.Body, f.Replies, f.Outdated = x.Body, x.Replies, x.Outdated
-				matched[exactKey(x.ReviewID, x.Path, x.Line, x.Body)] = true
-			} else if x, ok := byKey[exactKey(reviewID, e.Path, e.Line, e.Body)]; ok && keyCount[exactKey(reviewID, e.Path, e.Line, e.Body)] == 1 {
-				// Positional enrichment is only trusted when exactly one
-				// extracted finding shares the exact tuple — an ambiguous
-				// match could lend the wrong thread identity to a finding.
-				f.Body, f.Replies, f.Outdated = x.Body, x.Replies, x.Outdated
-				if f.CommentID == 0 {
-					f.CommentID = x.CommentID
-				}
-				matched[exactKey(x.ReviewID, x.Path, x.Line, x.Body)] = true
-			}
-			if dm, isDismissed := dismissed[f.CommentID]; f.CommentID != 0 && isDismissed {
-				f.DismissedBy, f.DismissedAssoc, f.DismissedAt = dm.by, dm.assoc, dm.at
-				f.DismissedRev = reviewCommit[reviewID]
-				if !dismissedIDs[f.CommentID] && len(out.Dismissed) < maxFindings {
-					dismissedIDs[f.CommentID] = true
-					out.Dismissed = append(out.Dismissed, f)
-				}
-				continue
-			}
-			merged = append(merged, f)
-		}
-		// Findings the extraction recovered but the marker missed are kept:
-		// the fail-safe direction is verifying more, not less.
-		for _, x := range extracted {
-			if x.ReviewID != reviewID {
-				continue
-			}
-			k := exactKey(x.ReviewID, x.Path, x.Line, x.Body)
-			if matched[k] {
-				continue
-			}
-			dup := false
-			for _, m := range merged {
-				if sameFinding(m, x) {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				matched[k] = true
-				merged = append(merged, x)
-			}
-		}
-		return merged
-	}
-	// mergeIntoFindings dedupes additional open findings into out.Findings.
-	mergeIntoFindings := func(extra []PriorFinding) {
-		for _, f := range extra {
-			dup := false
-			for _, m := range out.Findings {
-				if sameFinding(m, f) {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue
-			}
-			if len(out.Findings) < maxFindings {
-				out.Findings = append(out.Findings, f)
-			} else {
-				capped = true
-			}
-		}
-	}
-	if payload, hasMarker := ParseOpenFindings(latest.GetBody()); hasMarker {
-		out.Findings = mergePayload(payload, latest.GetID())
-		if len(out.Findings) > maxFindings {
-			out.Findings = out.Findings[:maxFindings]
-			capped = true
-		}
-		if payload.Truncated {
-			// The carry-over block itself admits it dropped open findings:
-			// the set is knowingly incomplete regardless of what was parsed.
-			capped = true
-		}
-		if payload.IncompleteHistory {
-			// The latest review could not recover its own history — walk back
-			// through earlier reviews until a complete baseline turns up.
-			// Every CHANGES_REQUESTED round contributes its own open findings
-			// along the way; a round that itself admitted incomplete history
-			// can never be the end of the walk, and neither can loose older
-			// comments attributed to it.
-			resolved := false
-			for _, v := range reviews[1:] {
-				switch {
-				case v.GetState() == "CHANGES_REQUESTED":
-					if pp, ok := ParseOpenFindings(v.GetBody()); ok {
-						mergeIntoFindings(mergePayload(pp, v.GetID()))
-						switch {
-						case pp.Truncated:
-							// The round admits it dropped open findings — the
-							// walk can never reach a complete baseline through
-							// it, and further-back rounds are already merged
-							// into its (truncated) carry-over by construction.
-							out.HistoryIncomplete = true
-							resolved = true
-						case pp.IncompleteHistory:
-							// Keep walking further back.
-						default:
-							resolved = true
-						}
-					} else {
-						// Legacy review without a carry-over marker: only its
-						// own extracted entries can speak for it.
-						var extra []PriorFinding
-						for _, f := range out.Older {
-							if f.ReviewID == v.GetID() {
-								extra = append(extra, f)
-							}
-						}
-						hasEntries := len(extra) > 0
-						for _, d := range out.Dismissed {
-							if d.ReviewID == v.GetID() {
-								hasEntries = true
-								break
-							}
-						}
-						if hasEntries {
-							mergeIntoFindings(extra)
-						} else {
-							out.HistoryIncomplete = true
-						}
-						resolved = true
+	if latest.GetState() == "CHANGES_REQUESTED" && strings.Contains(latest.GetBody(), HistoryIncompleteMarker) {
+		window := reviews[:min(10, len(reviews))]
+		resolved := false
+		for _, v := range window[1:] {
+			switch {
+			case v.GetState() == "CHANGES_REQUESTED":
+				// Only this review's own extracted entries can speak for it.
+				// A rejection whose findings are unreadable — outside the
+				// comment window or never captured — fails the walk closed.
+				var extra []PriorFinding
+				for _, f := range out.Older {
+					if f.ReviewID == v.GetID() {
+						extra = append(extra, f)
 					}
-				case v.GetState() == "APPROVED",
-					v.GetState() == "COMMENTED" && strings.Contains(v.GetBody(), "<!-- elyoraa-verdict -->"):
-					// A formal clean verdict is a complete baseline: nothing
-					// before it can still be open.
+				}
+				hasEntries := len(extra) > 0
+				for _, d := range out.Dismissed {
+					if d.ReviewID == v.GetID() {
+						hasEntries = true
+						break
+					}
+				}
+				if !hasEntries {
+					out.HistoryIncomplete = true
+					resolved = true
+					break
+				}
+				// Promote the round's open findings into the active set:
+				// they were never verified fixed, only carried forward.
+				for _, f := range extra {
+					dup := false
+					for _, m := range out.Findings {
+						if sameFinding(m, f) {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						continue
+					}
+					if len(out.Findings) < maxFindings {
+						out.Findings = append(out.Findings, f)
+					} else {
+						capped = true
+					}
+				}
+				if !strings.Contains(v.GetBody(), HistoryIncompleteMarker) {
+					// A rejection without the admission fully accounted for
+					// its own history — the complete baseline.
 					resolved = true
 				}
-				if resolved {
-					break
-				}
+			case v.GetState() == "APPROVED",
+				v.GetState() == "COMMENTED" && strings.Contains(v.GetBody(), "<!-- elyoraa-verdict -->"):
+				// A formal clean verdict is a complete baseline: nothing
+				// before it can still be open.
+				resolved = true
 			}
-			if !resolved && gap {
-				// The fetched pages exhausted without a complete baseline —
-				// skipped pages can still hide one.
-				out.HistoryIncomplete = true
+			if resolved {
+				break
 			}
+		}
+		if !resolved && (gap || len(reviews) > 10) {
+			// The tracked window exhausted without a baseline, and earlier
+			// reviews can still hide one. When the complete short history is
+			// visible there IS no earlier rejection — a transient failure on
+			// round one must not poison approval forever.
+			out.HistoryIncomplete = true
 		}
 	}
 	if capped {

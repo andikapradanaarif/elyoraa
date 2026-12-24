@@ -1,7 +1,6 @@
 package usecase
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -149,28 +148,5 @@ func TestReviewTarget(t *testing.T) {
 		if !sameReviewTarget(&pr, &current) {
 			t.Fatalf("title/body edit wasted a finished review %+v", current)
 		}
-	}
-}
-
-// Exceeding priorFindingsCap must mark the carry-over block as truncated —
-// the next round fails closed instead of trusting a partial open set.
-func TestRenderOpenFindingsMarkerSetsTruncated(t *testing.T) {
-	review := &domain.Output{}
-	for i := 0; i < priorFindingsCap+1; i++ {
-		review.Comments = append(review.Comments, domain.Comment{
-			Path: fmt.Sprintf("f%d.go", i), Line: 1, Severity: "high",
-			Body: fmt.Sprintf("distinct blocker number %d", i),
-		})
-	}
-	marker := renderOpenFindingsMarker(review, nil, "completed", domain.RepoConfig{BlockOnSeverity: "low"})
-	payload, ok := github.ParseOpenFindings("prose\n\n" + marker)
-	if !ok {
-		t.Fatal("marker not parsed")
-	}
-	if len(payload.Findings) != priorFindingsCap {
-		t.Fatalf("cap not applied: %d findings", len(payload.Findings))
-	}
-	if !payload.Truncated {
-		t.Fatal("dropped overflow finding did not set truncated")
 	}
 }

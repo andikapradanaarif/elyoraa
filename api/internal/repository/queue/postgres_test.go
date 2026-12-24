@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -27,7 +28,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if err := migration.New(pool).Up(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	for _, table := range []string{"job_queue", "job_records", "job_claims", "daily_job_counts"} {
+	for _, table := range []string{"job_queue", "job_records", "job_claims"} {
 		if _, err := pool.Exec(context.Background(), "TRUNCATE "+table); err != nil {
 			t.Fatalf("truncate %s: %v", table, err)
 		}
@@ -382,16 +383,21 @@ func TestPostgresDailyCapCountsRepeatRuns(t *testing.T) {
 	if n, err := CountStartedSince(ctx, tr, "o", "r", midnight); err != nil || n != 0 {
 		t.Fatalf("unseen repo/day: got (%d, %v), want (0, nil)", n, err)
 	}
-	j := pgJob("o/r/7/same")
-	j.Owner, j.Repo, j.PRNumber = "o", "r", 7
 	for i := 0; i < 3; i++ {
+		j := pgJob(fmt.Sprintf("o/r/7/sha%d", i))
+		j.Owner, j.Repo, j.PRNumber = "o", "r", 7
 		tr.Started(ctx, j)
 	}
+	// A repeat run of the same SHA updates the same record — one unit of
+	// work, not a new one.
+	j := pgJob("o/r/7/sha0")
+	j.Owner, j.Repo, j.PRNumber = "o", "r", 7
+	tr.Started(ctx, j)
 	n, err := CountStartedSince(ctx, tr, "o", "r", midnight)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n != 3 {
-		t.Fatalf("repeat runs undercounted: got %d want 3", n)
+		t.Fatalf("started jobs undercounted: got %d want 3", n)
 	}
 }

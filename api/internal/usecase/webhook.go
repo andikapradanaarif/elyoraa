@@ -1019,6 +1019,10 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	if job.TriggerKind != "" {
 		u.acknowledgeMention(enqueueCtx, job)
 	}
+	// createdPending tracks whether THIS admission posted the pending
+	// comment. An ID inherited from TryStart may already belong to a
+	// replacement job — only a brand-new orphan is ours to clean up.
+	createdPending := false
 	if job.PendingCommentID == 0 && wantQueuedComment(u.cfg, job, hasCheck) {
 		pendingCtx, cancel := context.WithTimeout(ctx, u.cfg.CommentTimeout)
 		id, err := u.gh.PostPendingComment(pendingCtx, job.InstallationID, job.Owner, job.Repo, job.PRNumber,
@@ -1028,6 +1032,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 			slog.Warn("failed to post pending comment", "error", err)
 		} else {
 			job.PendingCommentID = id
+			createdPending = true
 		}
 	}
 	if u.afterPendingPost != nil {
@@ -1035,11 +1040,12 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	}
 	if jobCtx.Err() != nil {
 		// CancelPR landed mid-admission: no worker will ever own this job,
-		// so nothing else can clean up a just-posted status comment. The
-		// comment ID is brand new and was never inherited by a replacement —
-		// editing it on a detached context is safe even though the job
-		// context itself is already dead.
-		if job.PendingCommentID != 0 {
+		// so nothing else can clean up a just-posted status comment. Only a
+		// comment this admission created is fair game — an inherited ID is
+		// owned by the replacement job and editing it would corrupt its
+		// status display. The detached context is safe because a brand-new
+		// ID was never inherited by anyone.
+		if createdPending {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), u.cfg.CommentTimeout)
 			if err := u.gh.EditComment(cleanupCtx, job.InstallationID, job.Owner, job.Repo, job.PendingCommentID,
 				"Review skipped because new commits were pushed. Re-mention me to review the current version."); err != nil {

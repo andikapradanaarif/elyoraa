@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -240,29 +241,32 @@ func TestReplacementDelivery(t *testing.T) {
 	t.Run("postgres", func(t *testing.T) { testReplacementDelivery(t, NewPostgresJobTracker(testPool(t), "test")) })
 }
 
-func TestDailyCapCountsRepeatRuns(t *testing.T) {
-	// Repeat reviews of the same SHA share one job key — the record is
-	// overwritten, but the daily cap must still count every start.
+func TestDailyCapCountsStartedJobs(t *testing.T) {
+	// The daily cap counts distinct jobs started within the window — the
+	// job key IS the identity of a unit of review work.
 	tr := NewMemoryJobTracker(100)
 	ctx := t.Context()
 	midnight := time.Now().UTC().Truncate(24 * time.Hour)
-	// Before the day's first job the counter reads a clean zero — never an
+	// Before the day's first job the count reads a clean zero — never an
 	// error, since the caller fails closed and would reject everything.
 	if n, err := CountStartedSince(ctx, tr, "o", "r", midnight); err != nil || n != 0 {
 		t.Fatalf("unseen repo/day: got (%d, %v), want (0, nil)", n, err)
 	}
-	j := domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "same", JobKey: "o/r/7/same"}
 	for i := 0; i < 3; i++ {
-		tr.Started(ctx, j)
+		key := fmt.Sprintf("o/r/7/sha%d", i)
+		tr.Started(ctx, domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: fmt.Sprintf("sha%d", i), JobKey: key})
 	}
+	// A repeat run of the same SHA updates the same record — it is one unit
+	// of work, not a new one.
+	tr.Started(ctx, domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "sha0", JobKey: "o/r/7/sha0"})
 	n, err := CountStartedSince(ctx, tr, "o", "r", midnight)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n != 3 {
-		t.Fatalf("repeat runs undercounted: got %d want 3", n)
+		t.Fatalf("started jobs undercounted: got %d want 3", n)
 	}
-	// Other repos/days unaffected.
+	// Other repos unaffected.
 	n, _ = CountStartedSince(ctx, tr, "o", "other", midnight)
 	if n != 0 {
 		t.Fatalf("cross-repo bleed: %d", n)

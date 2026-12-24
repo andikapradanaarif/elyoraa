@@ -524,16 +524,6 @@ func TestAdvisoryPriorFindingDoesNotVetoApproval(t *testing.T) {
 		t.Fatal("approval blocked by an advisory finding")
 	}
 
-	// The carry-over marker must not carry the advisory nit as an open
-	// blocker either.
-	marker := renderOpenFindingsMarker(review, prev, state, rc)
-	if strings.Contains(marker, "nit B") {
-		t.Fatalf("advisory finding carried as open blocker: %s", marker)
-	}
-	if !strings.Contains(marker, "elyoraa-open-v1") {
-		t.Fatal("marker missing")
-	}
-
 	// Control: a HIGH prior in the same position DOES veto.
 	review2 := &domain.Output{
 		PriorFindings: []domain.PriorFindingStatus{

@@ -83,7 +83,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		target:  *j,
 	}
 
-	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker
+	summary := "analysis quotes -----BEGIN RSA PRIVATE KEY-----\n" + pemMaterial + "\n\n" + verdictMarker + "\n\n" + sizeMarker + "\n\n" + github.HistoryIncompleteMarker
 	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, summary, "", "", "", pubMarker, "", true); err != nil {
 		t.Fatalf("normal publication failed: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 	// Model text must never smuggle protocol markers into the body — the
 	// verdict and size markers embedded in the prose are stripped, while
 	// the server-appended publication marker survives.
-	if strings.Contains(body, verdictMarker) || strings.Contains(body, sizeMarker) {
+	if strings.Contains(body, verdictMarker) || strings.Contains(body, sizeMarker) || strings.Contains(body, github.HistoryIncompleteMarker) {
 		t.Fatalf("spoofed markers survived into publication: %q", body)
 	}
 	if !strings.Contains(body, pubMarker) {
@@ -249,9 +249,8 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 }
 
 // Thirty large verified summary findings must survive publication intact:
-// when the body nears GitHub's cap, the hidden carry-over metadata yields
-// — never the visible evidence.
-func TestPublicationBudgetCompactsCarryOverNotFindings(t *testing.T) {
+// visible evidence never yields to metadata inside the body budget.
+func TestPublicationBudgetPreservesAllSummaryFindings(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -295,14 +294,6 @@ func TestPublicationBudgetCompactsCarryOverNotFindings(t *testing.T) {
 			Body:         strings.Repeat(fmt.Sprintf("detail-%02d ", i), 160)[:1600],
 		})
 	}
-	// A fat carry-over block, as a CHANGES_REQUESTED tail would render it.
-	var payload github.OpenFindings
-	for i := 0; i < 30; i++ {
-		payload.Findings = append(payload.Findings, github.OpenFinding{
-			Path: fmt.Sprintf("f%02d.go", i), Line: 1, Body: strings.Repeat("carry ", 40)[:240],
-		})
-	}
-	tail := "\n\n" + github.RenderOpenFindingsMarker(payload)
 	validated := validatedReview{
 		output:  &domain.Output{},
 		state:   "REQUEST_CHANGES",
@@ -310,7 +301,7 @@ func TestPublicationBudgetCompactsCarryOverNotFindings(t *testing.T) {
 		target:  *j,
 	}
 	validated.locations.Summary = findings
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", tail, "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
 		t.Fatalf("publication failed: %v", err)
 	}
 	mu.Lock()
@@ -319,17 +310,8 @@ func TestPublicationBudgetCompactsCarryOverNotFindings(t *testing.T) {
 		t.Fatalf("posts = %d", len(bodies))
 	}
 	body := bodies[0]
-	t.Logf("body len %d cap %d", len(body), github.MaxOutboundBodyBytes)
-	carryIdx := strings.Index(body, "carry carry")
-	if carryIdx < 0 {
-		t.Fatal("carry-over bodies missing")
-	}
-	seg := body[carryIdx:]
-	if end := strings.Index(seg, `"`); end > 100 {
-		t.Fatalf("carry-over body not compacted: segment before close quote %d bytes", end)
-	}
 	if len(body) > github.MaxOutboundBodyBytes {
-		t.Fatalf("body still over budget: %d", len(body))
+		t.Fatalf("body over budget: %d", len(body))
 	}
 	for i, f := range findings {
 		if !strings.Contains(body, f.Body) {
@@ -338,8 +320,5 @@ func TestPublicationBudgetCompactsCarryOverNotFindings(t *testing.T) {
 	}
 	if !strings.Contains(body, "<!-- elyoraa-pub:m1 -->") {
 		t.Fatal("publication marker lost")
-	}
-	if !strings.Contains(body, "elyoraa-open-v1") {
-		t.Fatal("carry-over marker lost entirely")
 	}
 }

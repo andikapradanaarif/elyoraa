@@ -27,7 +27,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if err := migration.New(pool).Up(context.Background()); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := pool.Exec(context.Background(), "TRUNCATE job_queue, job_records, job_claims, daily_job_counts"); err != nil {
+	if _, err := pool.Exec(context.Background(), "TRUNCATE job_queue, job_records, job_claims"); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	t.Cleanup(pool.Close)
