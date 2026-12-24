@@ -335,19 +335,32 @@ func formatSummaryFindings(summaryOnly []domain.Comment) string {
 	if len(summaryOnly) == 0 {
 		return ""
 	}
+	// Blockers first: when the body budget forces a choice, the findings
+	// most dangerous to lose are the ones that survive. Stable so equal
+	// severities keep discovery order. (severityRank: high=3 … low=1.)
+	ranked := append([]domain.Comment(nil), summaryOnly...)
+	slices.SortStableFunc(ranked, func(a, b domain.Comment) int {
+		return severityRank(b.Severity) - severityRank(a.Severity)
+	})
 	var b strings.Builder
 	b.WriteString("\n\n### Additional verified findings (outside inline diff context)\n")
-	for _, c := range summaryOnly {
-		title := c.RootCause
-		if title == "" {
-			title = c.Path
-		}
-		fmt.Fprintf(&b, "\n**%s** — %s\n\nFile: `%s`", strings.ToUpper(c.Severity), title, c.Path)
-		if c.Line > 0 {
-			fmt.Fprintf(&b, " (reported line %d; not inline-anchored)", c.Line)
-		}
-		fmt.Fprintf(&b, "\n\n%s\n", c.Markdown())
+	for _, c := range ranked {
+		b.WriteString(formatSummaryFinding(c))
 	}
+	return b.String()
+}
+
+func formatSummaryFinding(c domain.Comment) string {
+	var b strings.Builder
+	title := c.RootCause
+	if title == "" {
+		title = c.Path
+	}
+	fmt.Fprintf(&b, "\n**%s** — %s\n\nFile: `%s`", strings.ToUpper(c.Severity), title, c.Path)
+	if c.Line > 0 {
+		fmt.Fprintf(&b, " (reported line %d; not inline-anchored)", c.Line)
+	}
+	fmt.Fprintf(&b, "\n\n%s\n", c.Markdown())
 	return b.String()
 }
 

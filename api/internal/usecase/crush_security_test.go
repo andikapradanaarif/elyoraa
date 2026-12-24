@@ -266,3 +266,86 @@ func TestCrushMemoryUnavailableWithoutRepoIsolation(t *testing.T) {
 		t.Fatalf("unscoped remote memory must not be attached: %s", b)
 	}
 }
+
+// A binary file outside the extension list must never earn inspection
+// credit: git serves only a "Binary files ... differ" header, which carries
+// no reviewable content — the path stays unseen and blocks approval.
+func TestBinaryDiffDoesNotCreditInspection(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	runGit(t, dir, "config", "user.email", "a@b.test")
+	runGit(t, dir, "config", "user.name", "a")
+	commitBin := func(content []byte) string {
+		if err := os.WriteFile(filepath.Join(dir, "data.bin"), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "fixture")
+		repo := crushRepo{root: dir}
+		id, err := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(id)
+	}
+	base := commitBin([]byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01})
+	head := commitBin([]byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0x03})
+
+	inspect := newInspectionSet()
+	pinned := &crushRepo{root: dir, base: base, head: head, changedPaths: map[string]bool{"data.bin": true}, inspect: inspect}
+	out, err := pinned.reviewGit(t.Context(), []string{"diff", base + "..." + head, "--", "data.bin"}, 0)
+	if err != nil {
+		t.Fatalf("binary diff not served at all: %v", err)
+	}
+	if !strings.Contains(out, "Binary files") && !strings.Contains(out, "GIT binary patch") {
+		t.Fatalf("fixture is not a binary diff: %q", out)
+	}
+	if inspect.has("data.bin") {
+		t.Fatal("binary diff credited as inspected code")
+	}
+
+	// Control: a genuine text diff on the same layout still earns credit.
+	writeText := func(content string) string {
+		if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "text")
+		repo := crushRepo{root: dir}
+		id, err := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(id)
+	}
+	textBase := writeText("first line\n")
+	textHead := writeText("first line\nsecond line\n")
+	pinned2 := &crushRepo{root: dir, base: textBase, head: textHead, changedPaths: map[string]bool{"notes.txt": true}, inspect: inspect}
+	if _, err := pinned2.reviewGit(t.Context(), []string{"diff", textBase + "..." + textHead, "--", "notes.txt"}, 0); err != nil {
+		t.Fatalf("text diff not served: %v", err)
+	}
+	if !inspect.has("notes.txt") {
+		t.Fatal("text diff lost inspection credit")
+	}
+}
+
+// Reading binary content earns no inspection credit either — a NUL-bearing
+// page is not reviewable text.
+func TestBinaryReadDoesNotCreditInspection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), append([]byte("header"), 0x00, 0x01, 0x02), 0600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(t.Context(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	out, err := repo.read("blob.bin", 0, 0)
+	if err != nil || out == "" {
+		t.Fatalf("binary read failed outright: %v", err)
+	}
+	if repo.inspect.has("blob.bin") {
+		t.Fatal("binary read credited as inspected code")
+	}
+}

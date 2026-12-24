@@ -461,9 +461,10 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	defer stopModel()
 	freshStart := time.Now()
 	observation.PrepMS = freshStart.Sub(start).Milliseconds()
-	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree)
+	erasure := &erasureGuard{}
+	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree, rc, erasure)
 	inspected := newInspectionSet()
-	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected)
+	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected, erasure)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	discoveryMS := observation.ModelMS
 	observation.DiscoveryModelMS = &discoveryMS
@@ -679,6 +680,12 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if unread {
 			recheckState = "history_unavailable"
 		}
+	}
+	// Incomplete history vetoes trust regardless of which state the latest
+	// verdict carries: an APPROVED baseline recovered across a pagination gap
+	// says nothing about bot rejections that may sit in the skipped pages.
+	if prevReview != nil && prevReview.HistoryIncomplete {
+		recheckState = "history_unavailable"
 	}
 	preReconcileCount := len(review.Comments)
 	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation)
@@ -965,9 +972,53 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 			f.Body = stripProtocolMarkers(f.Body)
 			cleaned[i] = f
 		}
+		// Blocker-first before anything is rendered or trimmed: the overflow
+		// path below drops a suffix of this slice, so ordering here decides
+		// which evidence survives. Stable — equal severities keep discovery
+		// order, matching formatSummaryFindings.
+		slices.SortStableFunc(cleaned, func(a, b domain.Comment) int {
+			return severityRank(b.Severity) - severityRank(a.Severity)
+		})
 		body := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(cleaned)+tail)
 		if marker != "" {
 			body = strings.ReplaceAll(body, marker, "")
+		}
+		full := body + "\n\n" + marker
+		if len(full) > github.MaxOutboundBodyBytes && len(cleaned) > 0 {
+			// Prose has already yielded to the budget — the overflow lives
+			// in the findings themselves. Silent clipping by TruncateGitHubBody
+			// would amputate verified evidence mid-finding; instead keep as
+			// many leading (blocker-first) findings as fit cleanly, disclose
+			// the omission, and admit the truncation to future rounds.
+			omitNote := func(n int) string {
+				return fmt.Sprintf("\n\n_%d additional verified finding(s) omitted due to GitHub's comment size limit._\n", n)
+			}
+			extraTail := tail
+			if state == "REQUEST_CHANGES" && !strings.Contains(tail, github.HistoryIncompleteMarker) {
+				extraTail += "\n\n" + github.HistoryIncompleteMarker
+			}
+			kept := 0
+			// n == len(cleaned) can never fit — it is the overflowing body
+			// plus the disclosure note — so the search starts one below.
+			for n := len(cleaned) - 1; n > 0; n-- {
+				candidate := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(cleaned[:n])+omitNote(len(cleaned)-n)+extraTail)
+				if marker != "" {
+					candidate = strings.ReplaceAll(candidate, marker, "")
+				}
+				if len(candidate)+len("\n\n"+marker) <= github.MaxOutboundBodyBytes {
+					kept = n
+					body = candidate
+					break
+				}
+			}
+			if kept == 0 {
+				// Even one finding does not fit — publish the disclosure
+				// alone rather than clip verified evidence mid-sentence.
+				body = fitReviewBody(stripProtocolMarkers(prose), prefix, notes+omitNote(len(cleaned))+extraTail)
+				if marker != "" {
+					body = strings.ReplaceAll(body, marker, "")
+				}
+			}
 		}
 		return body + "\n\n" + marker
 	}
@@ -1692,7 +1743,7 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 // "omitted from the prompt but examined via tools" apart from "never
 // seen". Reads from a failed session never carry into a fresh retry's
 // credit — only a --continue repair shares its session's ledger.
-func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
 	changed := make(map[string]bool, len(prInfo.Files))
 	for _, f := range prInfo.Files {
 		changed[f.Path] = true
@@ -1703,7 +1754,7 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
 		return startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
 	}
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected, erasure...)
 }
 
 // runCrushCore invokes the Crush CLI, retrying transient failures with
@@ -1714,7 +1765,11 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 // failure across the full retry chain. It returns the combined output, the
 // number of attempts used, the final attempt's wall time, and the final
 // error (if any).
-func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
+	var guard *erasureGuard
+	if len(erasure) > 0 {
+		guard = erasure[0]
+	}
 	tmpDir, err := os.MkdirTemp("", "elyoraa-review-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -1864,6 +1919,18 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 		}
 
 		if runErr == nil {
+			// A --continue repair that validated by erasing verified
+			// blockers never wins: the snapshot of the attempt that actually
+			// found them is published instead, and the downstream
+			// partial-location salvage keeps the verified blockers while
+			// disclosing the dropped ones. resumeSession != 0 restricts this
+			// to the repair itself — a fresh independent retry's smaller
+			// finding set is legitimate evidence.
+			if guard != nil && guard.fallback != "" && resumeSession != 0 {
+				slog.Warn("format repair erased verified blockers; restoring pre-repair output",
+					"job", j.JobKey, "attempt", attempt)
+				out = guard.fallback
+			}
 			if inspectOut != nil {
 				inspectOut.union(sessionInspect)
 			}
@@ -2436,11 +2503,22 @@ func parseReviewOutput(out string) (*domain.Output, error) {
 // the JSON must parse and carry the comments array. Severity/body shape is
 // enforced per-finding later; the verdict itself is fail-closed on anything
 // unknown.
+// erasureGuard preserves verified blocking evidence across the --continue
+// format repair. The validator snapshots an output whose ONLY validation
+// problem is unresolvable locations when it still carries verified blocking
+// findings; a repair that then validates with FEWER blockers did not fix
+// anything — it erased evidence — and the snapshot is published instead.
+type erasureGuard struct {
+	snapshot         string
+	snapshotBlocking int
+	fallback         string
+}
+
 // phase1Validator validates fresh-review output inside the repair-retry
 // loop. Location validation is part of the malformed-output contract: a
 // finding pinned to a location that cannot be resolved earns the single
 // bounded repair retry instead of failing the finished review outright.
-func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string) func(string) error {
+func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string, rc domain.RepoConfig, guard *erasureGuard) func(string) error {
 	return func(out string) error {
 		if err := validateReviewOutput(out); err != nil {
 			return err
@@ -2449,21 +2527,53 @@ func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string
 		if err != nil {
 			return err
 		}
-		if lp := resolveReviewLocations(ctx, prInfo, worktree, parsed.Comments); len(lp.Unresolved) > 0 {
-			// Every unresolved reason goes into the validation error so the
-			// single repair turn can fix all bad locations at once instead
-			// of discovering them one retry at a time.
-			reasons := make([]string, 0, len(lp.Unresolved))
-			for i, u := range lp.Unresolved {
-				if i >= 5 {
-					reasons = append(reasons, fmt.Sprintf("(%d more)", len(lp.Unresolved)-5))
-					break
+		lp := resolveReviewLocations(ctx, prInfo, worktree, parsed.Comments)
+		if len(lp.Unresolved) == 0 {
+			// Validation passed. When this success continues the session of
+			// a location-failed attempt, the repair must not have shrunk the
+			// verified blocking evidence — an empty comments array validates
+			// just as cleanly as a faithful repair.
+			if guard != nil && guard.snapshot != "" {
+				blocking := 0
+				for _, c := range parsed.Comments {
+					if isBlockingSeverity(rc, c.Severity) {
+						blocking++
+					}
 				}
-				reasons = append(reasons, u.ReasonDetail)
+				if blocking < guard.snapshotBlocking {
+					guard.fallback = guard.snapshot
+				}
 			}
-			return fmt.Errorf("unresolvable finding location: %s", strings.Join(reasons, "; "))
+			return nil
 		}
-		return nil
+		// The failure is solely unresolvable locations: the schema is valid
+		// and the findings parse. When verified blocking evidence is present,
+		// snapshot it — a repair that erases blockers must never win over
+		// the attempt that actually found them.
+		if guard != nil {
+			verifiedBlocking := 0
+			for _, c := range lp.verifiedFindings() {
+				if isBlockingSeverity(rc, c.Severity) {
+					verifiedBlocking++
+				}
+			}
+			if verifiedBlocking > 0 {
+				guard.snapshot = out
+				guard.snapshotBlocking = verifiedBlocking
+			}
+		}
+		// Every unresolved reason goes into the validation error so the
+		// single repair turn can fix all bad locations at once instead
+		// of discovering them one retry at a time.
+		reasons := make([]string, 0, len(lp.Unresolved))
+		for i, u := range lp.Unresolved {
+			if i >= 5 {
+				reasons = append(reasons, fmt.Sprintf("(%d more)", len(lp.Unresolved)-5))
+				break
+			}
+			reasons = append(reasons, u.ReasonDetail)
+		}
+		return fmt.Errorf("unresolvable finding location: %s", strings.Join(reasons, "; "))
 	}
 }
 

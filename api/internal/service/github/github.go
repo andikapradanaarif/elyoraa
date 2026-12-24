@@ -811,17 +811,27 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			page--
 		}
 	}
+	// Whether the newest scanned pages yielded any bot verdicts decides how
+	// much trust the skipped pages can cost us.
+	gapFallback := false
 	if len(reviews) == 0 {
 		// A large human-only gap can push all recent bot verdicts outside the
 		// backward scan. The checked first page is still valid history and must
 		// not be discarded merely because LastPage is large.
 		reviews = firstPageMatches
+		gapFallback = gap && len(firstPageMatches) > 0
 	} else if !gap {
 		// With no page gap, page one is part of the consecutive oldest-first
 		// review history rather than merely a fallback baseline.
 		reviews = append(reviews, firstPageMatches...)
 	}
 	if len(reviews) == 0 {
+		if gap {
+			// Nothing scanned and nothing on page one — yet pages in between
+			// were never read. A bot rejection could sit exactly there, so
+			// "no prior history" is unproven rather than established.
+			return &PreviousReview{HistoryIncomplete: true}, nil
+		}
 		return nil, nil
 	}
 	sort.Slice(reviews, func(i, j int) bool {
@@ -833,6 +843,12 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	})
 	latest := reviews[0]
 	out := &PreviousReview{CommitID: latest.GetCommitID(), State: latest.GetState(), Body: latest.GetBody(), SubmittedAt: latest.GetSubmittedAt().Time}
+	if gapFallback {
+		// The verdicts serving as history are the oldest ones, not the newest:
+		// any bot rejection in the skipped middle pages is invisible. Treat
+		// this baseline as a fallback, never as proof of what came after it.
+		out.HistoryIncomplete = true
+	}
 	if !gap {
 		first = reviews[len(reviews)-1]
 	}

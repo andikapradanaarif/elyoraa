@@ -764,6 +764,11 @@ func fixtureReviewRunOpt(t *testing.T, filesJSON, scriptBody, delivery string, o
 	return state, body
 }
 
+// fixtureReviewsGET, when non-nil, replaces the default empty-history
+// reviews GET handler in fixtureReviewRunFull. Tests using it must restore
+// the nil default — the harness is shared.
+var fixtureReviewsGET atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
+
 func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string, []queue.ReviewAttempt) {
 	t.Helper()
 	root := t.TempDir()
@@ -823,6 +828,10 @@ cat > /dev/null
 					postedBody.Store(payload.Body)
 				}
 				_, _ = fmt.Fprint(w, `{"id":999}`)
+				return
+			}
+			if h := fixtureReviewsGET.Load(); h != nil {
+				(*h)(w, r)
 				return
 			}
 			_, _ = fmt.Fprint(w, `[]`)
@@ -1082,5 +1091,184 @@ func TestPartialReviewOmitsVerdictAndEvidenceComplete(t *testing.T) {
 	}
 	if rows[0].EvidenceComplete {
 		t.Fatal("partial review recorded as evidence-complete")
+	}
+}
+
+// A --continue format repair must never erase verified blockers: attempt 1
+// finds a real HIGH but pins a second finding to an unresolvable line, and
+// the repair answers with an empty comments array. The erased "success" is
+// discarded — the pre-repair output publishes its verified blocker instead.
+func TestFormatRepairCannotEraseVerifiedBlockers(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"repaired","comments":[]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"real blocker — unchecked error","code_anchor":"package main"},{"path":"b.go","line":999,"severity":"high","body":"hallucinated location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+esac
+`
+	state, body := fixtureReviewRunOpt(t, filesJSON, scriptBody, "delivery-erasure", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("erased repair approved/commented over verified blocker: state=%q body=%s", state, body)
+	}
+	// The published prose is attempt 1's — proof the erased repair output
+	// was discarded in favor of the pre-repair snapshot. ("repaired" is
+	// the erase attempt's summary.)
+	if !strings.Contains(body, "found issues") || strings.Contains(body, "repaired") {
+		t.Fatalf("erasure fallback did not restore pre-repair output: %s", body)
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted over dropped location")
+	}
+}
+
+// A binary file outside isBinaryFile's extension list lands in the omitted
+// diffs, not the binary disclosure. Diffing it through the tools serves only
+// a "Binary files ... differ" header — no reviewable content — so it must
+// not count as inspected and must block approval.
+func TestBinaryDiffThroughToolsBlocksApproval(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-b", "main")
+	runGit(t, root, "config", "user.email", "fixture@example.com")
+	runGit(t, root, "config", "user.name", "fixture")
+	write := func(name string, content []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", name)
+	}
+	write(".elyoraa.yml", []byte("auto_approve: true\n"))
+	write("data.bin", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01})
+	runGit(t, root, "commit", "-m", "base")
+	repo := crushRepo{root: root}
+	baseOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	base := strings.TrimSpace(baseOut)
+	write("data.bin", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0x03, 0x04})
+	runGit(t, root, "commit", "-m", "head")
+	headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	head := strings.TrimSpace(headOut)
+	runGit(t, root, "update-ref", "refs/pull/7/head", head)
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "o"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "clone", "--bare", root, filepath.Join(workspace, "o", "r.git"))
+
+	// The model diffs data.bin through the tools (receiving only the binary
+	// header), then declares the PR clean.
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+INPUT=$(cat)
+BASE=$(printf '%s' "$INPUT" | sed -n 's/^Base \([0-9a-f]*\) .*/\1/p' | head -1)
+HEAD=$(printf '%s' "$INPUT" | sed -n 's/^Head \([0-9a-f]*\).*/\1/p' | head -1)
+URL=$(sed -n "s/.*\"url\": \"\([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+TOKEN=$(sed -n "s/.*Bearer \([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
+OUT=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -d "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"git\",\"arguments\":{\"args\":[\"diff\",\"$BASE...$HEAD\",\"--\",\"data.bin\"]}}}" "$URL" || true)
+echo '{"summary":"looks fine","comments":[]}'
+`
+	bin, dir := writeFakeCrush(t, script)
+
+	var postedState atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
+		case "/repos/o/r/pulls/7/files":
+			_, _ = fmt.Fprint(w, `[{"filename":"data.bin","additions":4,"patch":""}]`)
+		case "/repos/o/r/pulls/7/reviews":
+			if r.Method == http.MethodPost {
+				var payload struct {
+					Event string `json:"event"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+					postedState.Store(payload.Event)
+				}
+				_, _ = fmt.Fprint(w, `{"id":999}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `[]`)
+		case "/repos/o/r/pulls/7/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		case "/repos/o/r/issues/7/comments":
+			if r.Method == http.MethodPost {
+				_, _ = fmt.Fprint(w, `{"id":1}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ghc := fixtureClient(t, server.URL)
+	cfg := &config.Config{
+		BotHandle: "bot", ReviewTimeout: time.Minute, CommentTimeout: 10 * time.Second,
+		MaxChangedFiles: 50, MaxPatchBytes: 100000, CrushBin: bin,
+		CrushConfigDir: dir, CrushDataDir: dir, CrushMaxRetries: 0,
+		CrushRetryBackoffs: []time.Duration{time.Millisecond},
+		PromptsDir:         "../../prompts",
+	}
+	worker := NewReviewUsecase(cfg, cache.New(workspace, "", t.TempDir(), "file://"), ghc, dedup.New(), nil, nil)
+	worker.SetQueue(queue.New(1, nil, nil, 2))
+	j := domain.Review{
+		JobKey: "o/r/7/" + head, Owner: "o", Repo: "r", InstallationID: 1, PRNumber: 7,
+		HeadSHA: head, BaseSHA: base, DeliveryID: "delivery-bindiff", Type: "review",
+		Origin: domain.OriginDispatched,
+	}
+	if _, err := worker.Process(t.Context(), j); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	state, _ := postedState.Load().(string)
+	if state == "APPROVE" {
+		t.Fatal("binary diff header credited as inspected code")
+	}
+}
+
+// A pagination gap in review history must fail closed even when the only
+// recoverable baseline is an old APPROVED verdict: the bot rejection hiding
+// in the skipped pages could carry unresolved blockers, so the fresh clean
+// review may comment but never approve.
+func TestPaginationGapBlocksApproval(t *testing.T) {
+	// Five pages of reviews: page 1 holds the bot's ancient APPROVED, pages
+	// 5/4/3 (the scanned window) are human-only, and the bot's unread
+	// CHANGES_REQUESTED sits on skipped page 2.
+	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		if page == "1" {
+			w.Header().Set("Link", `<https://api.github.com/reviews?page=2>; rel="next", <https://api.github.com/reviews?page=5>; rel="last"`)
+			_, _ = fmt.Fprint(w, `[{"id":1,"commit_id":"old","state":"APPROVED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`)
+			return
+		}
+		// Pages 5, 4, 3: human reviews only. Page 2 — never requested — is
+		// where the bot's rejection actually lives.
+		_, _ = fmt.Fprint(w, `[{"id":50,"commit_id":"h","state":"COMMENTED","user":{"login":"alice"},"submitted_at":"2026-01-02T00:00:00Z"}]`)
+	}
+	fixtureReviewsGET.Store(&reviewsHandler)
+	defer fixtureReviewsGET.Store(nil)
+
+	out := `echo '{"summary":"looks fine","comments":[]}'`
+	state, body := fixtureReviewRun(t,
+		`[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`, out, "delivery-gap")
+	if state == "APPROVE" {
+		t.Fatal("approved over unproven history — a bot rejection may sit in the skipped pages")
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted with incomplete history")
+	}
+	if !strings.Contains(body, "Previous review history was unavailable") {
+		t.Fatalf("history gap not disclosed: %s", body)
 	}
 }

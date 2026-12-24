@@ -322,3 +322,92 @@ func TestPublicationBudgetPreservesAllSummaryFindings(t *testing.T) {
 		t.Fatal("publication marker lost")
 	}
 }
+
+// When verified summary findings overflow GitHub's body cap, blockers win:
+// severity-ranked ordering keeps the high finding, lower-severity overflow
+// is disclosed — never silently clipped mid-evidence — and a change-request
+// admits the truncation to future rounds.
+func TestSummaryOverflowKeepsBlockersAndDiscloses(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch {
+		case p == "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case p == "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprint(w, `{"number":7,"state":"open","base":{"sha":"base","ref":"main"},"head":{"sha":"head"}}`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `[]`)
+		case p == "/repos/o/r/pulls/7/reviews" && r.Method == http.MethodPost:
+			var req struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				mu.Lock()
+				bodies = append(bodies, req.Body)
+				mu.Unlock()
+			}
+			_, _ = fmt.Fprint(w, `{"id":42}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gh := fixtureClient(t, srv.URL)
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "elyoraa", CommentTimeout: 2 * time.Second}, gh: gh}
+	j := &domain.Review{InstallationID: 1, Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "head", BaseSHA: "base"}
+	pr := &github.PRInfo{
+		BaseSHA: "base", BaseRef: "main", HeadSHA: "head",
+		Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}},
+	}
+	// 24 large lows first in discovery order, then the single high blocker —
+	// total evidence far beyond the cap.
+	var findings []domain.Comment
+	for i := 0; i < 24; i++ {
+		findings = append(findings, domain.Comment{
+			Path: fmt.Sprintf("low%02d.go", i), Line: 1, Severity: "low",
+			Verification: "proof",
+			Body:         strings.Repeat(fmt.Sprintf("low-detail-%02d ", i), 200)[:2600],
+		})
+	}
+	findings = append(findings, domain.Comment{
+		Path: "critical.go", Line: 1, Severity: "high",
+		Verification: "proof",
+		Body:         "HIGH-BLOCKER-EVIDENCE " + strings.Repeat("critical-path-analysis ", 100),
+	})
+	validated := validatedReview{
+		output:  &domain.Output{},
+		state:   "REQUEST_CHANGES",
+		outcome: "changes_requested",
+		target:  *j,
+	}
+	validated.locations.Summary = findings
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+		t.Fatalf("publication failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("posts = %d", len(bodies))
+	}
+	body := bodies[0]
+	t.Logf("body len %d cap %d", len(body), github.MaxOutboundBodyBytes)
+	if len(body) > github.MaxOutboundBodyBytes {
+		t.Fatalf("body over cap: %d", len(body))
+	}
+	if !strings.Contains(body, "HIGH-BLOCKER-EVIDENCE") {
+		t.Fatal("high blocker lost to low-severity overflow")
+	}
+	if !strings.Contains(body, "additional verified finding(s) omitted") {
+		t.Fatal("omission not disclosed")
+	}
+	if !strings.Contains(body, github.HistoryIncompleteMarker) {
+		t.Fatal("truncation not admitted to future rounds")
+	}
+	if !strings.HasSuffix(strings.TrimSpace(body), "<!-- elyoraa-pub:m1 -->") {
+		t.Fatal("publication marker not terminal")
+	}
+}

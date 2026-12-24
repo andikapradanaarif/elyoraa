@@ -401,7 +401,7 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 			}
 		}
 		page, err := readPage(scanner, startLine, true, 0)
-		if err == nil && page != "" {
+		if err == nil && page != "" && !binaryFilePrefix(page) {
 			r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
 		}
 		return page, err
@@ -421,7 +421,7 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 	// A fresh read continues by line number — the natural coordinate of the
 	// numbered output. Only a byte-addressed read continues by byte offset.
 	page, err := readPage(bufio.NewReader(f), lineNo, !byteMode, offset)
-	if err == nil && page != "" {
+	if err == nil && page != "" && !binaryFilePrefix(page) {
 		r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
 	}
 	return page, err
@@ -917,7 +917,7 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 			// PR's head revision counts as inspection: the base revision
 			// shows pre-change code, not the diff under review.
 			page, err := diffPage(body, offset)
-			if err == nil && page != "" && sha == r.head {
+			if err == nil && page != "" && sha == r.head && !binaryFilePrefix(page) {
 				r.inspect.add(path)
 			}
 			return page, err
@@ -953,10 +953,12 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 		r.diffPath, r.diffBody = path, patch
 		r.diffMu.Unlock()
 	}
-	// Only a valid served page counts as inspection — an error above never
-	// reaches here, and an empty page teaches the model nothing.
+	// Only a valid served page of a real text diff counts as inspection —
+	// an error above never reaches here, an empty page teaches the model
+	// nothing, and a "Binary files ... differ" header carries no reviewable
+	// content at all.
 	page, err := diffPage(patch, offset)
-	if err == nil && page != "" {
+	if err == nil && page != "" && strings.Contains(patch, "\n@@ ") {
 		r.inspect.add(path)
 	}
 	return page, err

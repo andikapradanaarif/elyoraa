@@ -269,3 +269,75 @@ func TestRedactBeforeTruncateOrdering(t *testing.T) {
 		t.Fatalf("outbound len=%d exceeds cap", len(got))
 	}
 }
+
+// Skipped middle pages make "no bot verdict found" unproven: with nothing
+// recoverable at all, previousReview must still report incomplete history
+// rather than a clean nil slate.
+func TestPreviousReviewGapEmptyHistoryFailsClosed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		page := r.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		switch page {
+		case "1":
+			w.Header().Set("Link", `<https://api.github.com/reviews?page=2>; rel="next", <https://api.github.com/reviews?page=5>; rel="last"`)
+			// Page one: humans only. The bot's CHANGES_REQUESTED lives on
+			// page 2 — inside the skipped window.
+			_, _ = fmt.Fprint(w, `[`+reviewJSON(10, "alice", "COMMENTED", "c")+`]`)
+		case "5", "4", "3":
+			_, _ = fmt.Fprint(w, `[`+reviewJSON(90, "alice", "COMMENTED", "c")+`]`)
+		default:
+			t.Errorf("unexpected review page %s", page)
+		}
+	}))
+	defer server.Close()
+
+	prev, err := previousReview(t.Context(), testGoClient(t, server), "o", "r", 1, "elyoraa", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev == nil {
+		t.Fatal("unproven empty history returned as clean nil — gaps must fail closed")
+	}
+	if !prev.HistoryIncomplete {
+		t.Fatalf("gap with empty scan not flagged incomplete: %+v", prev)
+	}
+}
+
+// When the backward scan finds nothing newer and falls back to old page-one
+// verdicts, those verdicts are a baseline, not proof of what followed: the
+// result must carry HistoryIncomplete.
+func TestPreviousReviewGapFallbackFlagsIncomplete(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		page := r.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		switch page {
+		case "1":
+			w.Header().Set("Link", `<https://api.github.com/reviews?page=2>; rel="next", <https://api.github.com/reviews?page=5>; rel="last"`)
+			_, _ = fmt.Fprint(w, `[`+reviewJSON(1, "elyoraa[bot]", "APPROVED", "opening")+`]`)
+		case "5", "4", "3":
+			// Human-only recent pages exhaust the scan; the bot rejection
+			// on skipped page 2 stays invisible.
+			_, _ = fmt.Fprint(w, `[`+reviewJSON(90, "alice", "COMMENTED", "c")+`]`)
+		default:
+			t.Errorf("unexpected review page %s", page)
+		}
+	}))
+	defer server.Close()
+
+	prev, err := previousReview(t.Context(), testGoClient(t, server), "o", "r", 1, "elyoraa", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev == nil || prev.CommitID != "opening" {
+		t.Fatalf("page-one baseline lost: %+v", prev)
+	}
+	if !prev.HistoryIncomplete {
+		t.Fatal("gap fallback not flagged incomplete — skipped pages could hide a rejection")
+	}
+}
