@@ -760,8 +760,16 @@ func fixtureReviewRun(t *testing.T, filesJSON, scriptBody, delivery string) (str
 
 func fixtureReviewRunOpt(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string) {
 	t.Helper()
-	state, body, _ := fixtureReviewRunFull(t, filesJSON, scriptBody, delivery, opt)
+	state, body, _, _ := fixtureReviewRunFull(t, filesJSON, scriptBody, delivery, opt)
 	return state, body
+}
+
+// fixtureReviewRunInline additionally returns the inline finding bodies of
+// the published review — the only place verified inline evidence is visible.
+func fixtureReviewRunInline(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (state, body string, inline []string) {
+	t.Helper()
+	state, body, inline, _ = fixtureReviewRunFull(t, filesJSON, scriptBody, delivery, opt)
+	return state, body, inline
 }
 
 // fixtureReviewsGET, when non-nil, replaces the default empty-history
@@ -769,7 +777,7 @@ func fixtureReviewRunOpt(t *testing.T, filesJSON, scriptBody, delivery string, o
 // the nil default — the harness is shared.
 var fixtureReviewsGET atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
 
-func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string, []queue.ReviewAttempt) {
+func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string, []string, []queue.ReviewAttempt) {
 	t.Helper()
 	root := t.TempDir()
 	runGit(t, root, "init", "-b", "main")
@@ -807,7 +815,7 @@ cat > /dev/null
 ` + scriptBody
 	bin, dir := writeFakeCrush(t, script)
 
-	var postedState, postedBody atomic.Value
+	var postedState, postedBody, postedInline atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
@@ -820,12 +828,20 @@ cat > /dev/null
 		case "/repos/o/r/pulls/7/reviews":
 			if r.Method == http.MethodPost {
 				var payload struct {
-					Event string `json:"event"`
-					Body  string `json:"body"`
+					Event    string `json:"event"`
+					Body     string `json:"body"`
+					Comments []struct {
+						Body string `json:"body"`
+					} `json:"comments"`
 				}
 				if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
 					postedState.Store(payload.Event)
 					postedBody.Store(payload.Body)
+					var inlines []string
+					for _, c := range payload.Comments {
+						inlines = append(inlines, c.Body)
+					}
+					postedInline.Store(inlines)
 				}
 				_, _ = fmt.Fprint(w, `{"id":999}`)
 				return
@@ -874,8 +890,9 @@ cat > /dev/null
 	}
 	state, _ := postedState.Load().(string)
 	body, _ := postedBody.Load().(string)
+	inline, _ := postedInline.Load().([]string)
 	rows, _ := worker.q.Journal().Recent(t.Context(), "o/r", 7, 2)
-	return state, body, rows
+	return state, body, inline, rows
 }
 
 // A PR whose only change is a binary file can never approve — the content
@@ -1079,7 +1096,7 @@ echo '{"summary":"looks fine","comments":[]}'
 func TestPartialReviewOmitsVerdictAndEvidenceComplete(t *testing.T) {
 	files := `[{"filename":"b.go","additions":2,"patch":"@@ -1 +1,3 @@\n+func handler() {}"},{"filename":"big.go","additions":900,"patch":""}]`
 	out := `echo '{"summary":"looks fine","comments":[]}'`
-	state, body, rows := fixtureReviewRunFull(t, files, out, "delivery-partial", nil)
+	state, body, _, rows := fixtureReviewRunFull(t, files, out, "delivery-partial", nil)
 	if state == "APPROVE" {
 		t.Fatal("partial review approved")
 	}
@@ -1114,12 +1131,6 @@ esac
 	})
 	if state != "REQUEST_CHANGES" {
 		t.Fatalf("erased repair approved/commented over verified blocker: state=%q body=%s", state, body)
-	}
-	// The published prose is attempt 1's — proof the erased repair output
-	// was discarded in favor of the pre-repair snapshot. ("repaired" is
-	// the erase attempt's summary.)
-	if !strings.Contains(body, "found issues") || strings.Contains(body, "repaired") {
-		t.Fatalf("erasure fallback did not restore pre-repair output: %s", body)
 	}
 	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
 		t.Fatal("verdict marker emitted over dropped location")
@@ -1160,16 +1171,22 @@ func TestBinaryDiffThroughToolsBlocksApproval(t *testing.T) {
 	runGit(t, root, "clone", "--bare", root, filepath.Join(workspace, "o", "r.git"))
 
 	// The model diffs data.bin through the tools (receiving only the binary
-	// header), then declares the PR clean.
+	// header), then declares the PR clean. The prompt renders the revisions
+	// on one line — "Base <sha> · Head <sha>" — and the tool output is
+	// captured for the post-run assertion that the real binary-diff path
+	// was exercised rather than a validation error.
+	logDir := t.TempDir()
 	script := `#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo crush-test; exit 0; fi
 INPUT=$(cat)
-BASE=$(printf '%s' "$INPUT" | sed -n 's/^Base \([0-9a-f]*\) .*/\1/p' | head -1)
-HEAD=$(printf '%s' "$INPUT" | sed -n 's/^Head \([0-9a-f]*\).*/\1/p' | head -1)
+LINE=$(printf '%s' "$INPUT" | sed -n 's/^Base \([0-9a-f][0-9a-f]*\).*Head \([0-9a-f][0-9a-f]*\).*/\1 \2/p' | head -1)
+BASE=$(printf '%s' "$LINE" | cut -d' ' -f1)
+HEAD=$(printf '%s' "$LINE" | cut -d' ' -f2)
 URL=$(sed -n "s/.*\"url\": \"\([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
 TOKEN=$(sed -n "s/.*Bearer \([^\"]*\)\".*/\1/p" "$PWD/crush.json" | head -1)
 OUT=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -d "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"git\",\"arguments\":{\"args\":[\"diff\",\"$BASE...$HEAD\",\"--\",\"data.bin\"]}}}" "$URL" || true)
+printf '%s' "$OUT" > "` + logDir + `/toolout"
 echo '{"summary":"looks fine","comments":[]}'
 `
 	bin, dir := writeFakeCrush(t, script)
@@ -1232,6 +1249,15 @@ echo '{"summary":"looks fine","comments":[]}'
 	if state == "APPROVE" {
 		t.Fatal("binary diff header credited as inspected code")
 	}
+	// Non-vacuity: the tool call must have reached the real binary diff —
+	// otherwise the blocked approval proves nothing about inspection credit.
+	toolOut, readErr := os.ReadFile(filepath.Join(logDir, "toolout"))
+	if readErr != nil {
+		t.Fatalf("tool output not captured: %v", readErr)
+	}
+	if !strings.Contains(string(toolOut), "Binary files") {
+		t.Fatalf("binary-diff path not exercised — extraction or tool call broken: %q", toolOut)
+	}
 }
 
 // A pagination gap in review history must fail closed even when the only
@@ -1270,5 +1296,243 @@ func TestPaginationGapBlocksApproval(t *testing.T) {
 	}
 	if !strings.Contains(body, "Previous review history was unavailable") {
 		t.Fatalf("history gap not disclosed: %s", body)
+	}
+}
+
+// End-to-end: round 1 published blocker A but omitted blocker B to the body
+// cap. Round 2's fresh pass finds nothing and would verify A fixed — yet the
+// omission admission means B was never published anywhere, so approval stays
+// blocked even though every visible finding is resolved.
+func TestFindingsOmittedRoundBlocksApproval(t *testing.T) {
+	round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — blocker A\n\nFile: `b.go` (reported line 1; not inline-anchored)\n\nA details\n" +
+		"\n_1 additional verified finding(s) omitted due to GitHub's comment size limit._\n\n" + github.FindingsOmittedMarker
+	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
+	}
+	fixtureReviewsGET.Store(&reviewsHandler)
+	defer fixtureReviewsGET.Store(nil)
+
+	// Invocation 1 is the fresh pass (clean); invocation 2 is the reconcile
+	// pass, which genuinely verifies prior finding A as fixed. Without the
+	// omission poison this fixture would approve outright — the blocked
+	// approval is attributable to the marker alone.
+	countFile := filepath.Join(t.TempDir(), "n")
+	out := `n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "` + countFile + `"
+if [ "$n" -ge 2 ]; then
+  echo '{"prior_findings_status":[{"prior_index":1,"status":"fixed","evidence":"b.go now handles the error path"}],"additional_comments":[]}'
+else
+  echo '{"summary":"looks fine","comments":[]}'
+fi
+`
+	state, body := fixtureReviewRun(t,
+		`[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`, out, "delivery-omitted")
+	if state == "APPROVE" {
+		t.Fatal("approved over never-published omitted findings")
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted with omitted findings in history")
+	}
+	if !strings.Contains(body, "Previous review history was unavailable") {
+		t.Fatalf("omission-driven history gap not disclosed: %s", body)
+	}
+}
+
+// A sibling finding with a typo'd severity fails validation for the whole
+// output — but the verified HIGH next to it is still evidence. The repair
+// returning empty comments must not erase it.
+func TestRepairCannotEraseBlockerBesideTypoSeverity(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"repaired","comments":[]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"real blocker — unchecked error","code_anchor":"package main"},{"path":"b.go","line":2,"severity":"critcal","body":"typo severity sibling","code_anchor":"func handler"}]}'
+    ;;
+esac
+`
+	state, _, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-erasure-typo", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("repair erased verified blocker beside a typo sibling: state=%q", state)
+	}
+	if !strings.Contains(strings.Join(inline, "\n"), "real blocker") {
+		t.Fatalf("typo-sibling erasure lost the verified blocker: %s", strings.Join(inline, "\n"))
+	}
+}
+
+// A faithful repair that found its own new blocker still must not drop the
+// pre-repair one: both verified blockers survive the merge.
+func TestRepairMergeKeepsBothBlockers(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"repaired","comments":[{"path":"b.go","line":3,"severity":"high","body":"repair-found blocker B","code_anchor":"func handler"}]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"pre-repair blocker A","code_anchor":"package main"},{"path":"b.go","line":999,"severity":"high","body":"hallucinated location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+esac
+`
+	state, _, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-repair-merge", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("two verified blockers did not earn changes: state=%q", state)
+	}
+	joined := strings.Join(inline, "\n")
+	if !strings.Contains(joined, "pre-repair blocker A") {
+		t.Fatalf("repair dropped pre-repair blocker A: %s", joined)
+	}
+	if !strings.Contains(joined, "repair-found blocker B") {
+		t.Fatalf("faithful repair's own blocker B lost: %s", joined)
+	}
+}
+
+// Even when the repair output itself fails validation and only the salvage
+// path publishes anything, the pre-repair verified blocker survives.
+func TestRepairSalvageStillRestoresBlocker(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"repaired","comments":[{"path":"b.go","line":1,"severity":"low","body":"minor style note","code_anchor":"package main"},{"path":"b.go","line":999,"severity":"high","body":"still bad location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"pre-repair blocker A — unchecked error","code_anchor":"package main"},{"path":"b.go","line":999,"severity":"high","body":"hallucinated location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+esac
+`
+	state, _, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-repair-salvage", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("salvaged repair erased the verified blocker: state=%q", state)
+	}
+	if !strings.Contains(strings.Join(inline, "\n"), "pre-repair blocker A") {
+		t.Fatalf("salvage path dropped pre-repair blocker A: %s", strings.Join(inline, "\n"))
+	}
+}
+
+// A binary rename with identical line counters (0/0) proves nothing about
+// content: a modified binary re-detected as a rename must still block
+// approval, while a byte-identical rename exempts cleanly.
+func TestBinaryRenameExemptionRequiresIdenticalBlobs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		modify   bool
+		wantPass bool // true = approval allowed (R100), false = blocked (R098)
+	}{
+		{"modified content blocks approval", true, false},
+		{"identical content exempts", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			runGit(t, root, "init", "-b", "main")
+			runGit(t, root, "config", "user.email", "fixture@example.com")
+			runGit(t, root, "config", "user.name", "fixture")
+			writeBin := func(name string, content []byte) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, name), content, 0600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(t, root, "add", name)
+			}
+			write := func(name, content string) {
+				t.Helper()
+				writeBin(name, []byte(content))
+			}
+			write(".elyoraa.yml", "auto_approve: true\n")
+			writeBin("old.png", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02})
+			runGit(t, root, "commit", "-m", "base")
+			repo := crushRepo{root: root}
+			baseOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+			base := strings.TrimSpace(baseOut)
+
+			runGit(t, root, "rm", "-q", "old.png")
+			blob := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02}
+			if tc.modify {
+				blob = append(blob, 0x03, 0x04) // modified content — R098 at best
+			}
+			writeBin("new.png", blob)
+			runGit(t, root, "commit", "-m", "head")
+			headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+			head := strings.TrimSpace(headOut)
+			runGit(t, root, "update-ref", "refs/pull/7/head", head)
+			workspace := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(workspace, "o"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, root, "clone", "--bare", root, filepath.Join(workspace, "o", "r.git"))
+
+			script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+cat > /dev/null
+echo '{"summary":"looks fine","comments":[]}'
+`
+			bin, dir := writeFakeCrush(t, script)
+			var postedState atomic.Value
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+				case "/app/installations/1/access_tokens":
+					_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+				case "/repos/o/r/pulls/7":
+					_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
+				case "/repos/o/r/pulls/7/files":
+					_, _ = fmt.Fprint(w, `[{"filename":"new.png","previous_filename":"old.png","status":"renamed","additions":0,"deletions":0,"patch":""}]`)
+				case "/repos/o/r/pulls/7/reviews":
+					if r.Method == http.MethodPost {
+						var payload struct {
+							Event string `json:"event"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+							postedState.Store(payload.Event)
+						}
+						_, _ = fmt.Fprint(w, `{"id":999}`)
+						return
+					}
+					_, _ = fmt.Fprint(w, `[]`)
+				case "/repos/o/r/pulls/7/comments", "/repos/o/r/issues/7/comments":
+					if r.Method == http.MethodPost {
+						_, _ = fmt.Fprint(w, `{"id":1}`)
+						return
+					}
+					_, _ = fmt.Fprint(w, `[]`)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			ghc := fixtureClient(t, server.URL)
+			cfg := &config.Config{
+				BotHandle: "bot", ReviewTimeout: time.Minute, CommentTimeout: 10 * time.Second,
+				MaxChangedFiles: 50, MaxPatchBytes: 100000, CrushBin: bin,
+				CrushConfigDir: dir, CrushDataDir: dir, CrushMaxRetries: 0,
+				CrushRetryBackoffs: []time.Duration{time.Millisecond},
+				PromptsDir:         "../../prompts",
+			}
+			worker := NewReviewUsecase(cfg, cache.New(workspace, "", t.TempDir(), "file://"), ghc, dedup.New(), nil, nil)
+			worker.SetQueue(queue.New(1, nil, nil, 2))
+			j := domain.Review{
+				JobKey: "o/r/7/" + head, Owner: "o", Repo: "r", InstallationID: 1, PRNumber: 7,
+				HeadSHA: head, BaseSHA: base, DeliveryID: "delivery-rename", Type: "review",
+				Origin: domain.OriginDispatched,
+			}
+			if _, err := worker.Process(t.Context(), j); err != nil {
+				t.Fatalf("process: %v", err)
+			}
+			state, _ := postedState.Load().(string)
+			if tc.wantPass && state != "APPROVE" {
+				t.Fatalf("byte-identical rename did not exempt cleanly: state=%q", state)
+			}
+			if !tc.wantPass && state == "APPROVE" {
+				t.Fatal("modified binary rename exempted on line counters alone")
+			}
+		})
 	}
 }

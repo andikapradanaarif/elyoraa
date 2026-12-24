@@ -711,6 +711,14 @@ type PriorReply struct {
 // prose can never spoof it.
 const HistoryIncompleteMarker = "<!-- elyoraa-history-incomplete -->"
 
+// FindingsOmittedMarker is the one-line hidden admission appended to a
+// CHANGES_REQUESTED review whose verified findings overflowed GitHub's body
+// cap. Unlike HistoryIncompleteMarker — which says "walk further back" —
+// this one says the evidence was never published anywhere: no walk can
+// recover it, so history is unconditionally incomplete. It is covered by the
+// same stripProtocolMarkers pattern, so model prose can never spoof it.
+const FindingsOmittedMarker = "<!-- elyoraa-findings-omitted -->"
+
 type PriorFinding struct {
 	CommentID      int64
 	ReviewID       int64
@@ -1027,6 +1035,12 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	sameFinding := func(a, b PriorFinding) bool {
 		return a.Path == b.Path && a.Line == b.Line && normBody(a.Body) == normBody(b.Body)
 	}
+	// Omitted findings were never published anywhere — walking earlier
+	// reviews cannot recover them, so the admission alone poisons history
+	// regardless of what the walk below reconstructs.
+	if strings.Contains(latest.GetBody(), FindingsOmittedMarker) {
+		out.HistoryIncomplete = true
+	}
 	if latest.GetState() == "CHANGES_REQUESTED" && strings.Contains(latest.GetBody(), HistoryIncompleteMarker) {
 		window := reviews[:min(10, len(reviews))]
 		resolved := false
@@ -1073,9 +1087,15 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 						capped = true
 					}
 				}
-				if !strings.Contains(v.GetBody(), HistoryIncompleteMarker) {
-					// A rejection without the admission fully accounted for
-					// its own history — the complete baseline.
+				if strings.Contains(v.GetBody(), FindingsOmittedMarker) {
+					// This round's overflowed findings were never published
+					// anywhere — unrecoverable by walking, whatever else the
+					// walk manages to reconstruct.
+					out.HistoryIncomplete = true
+				}
+				if !strings.Contains(v.GetBody(), HistoryIncompleteMarker) && !strings.Contains(v.GetBody(), FindingsOmittedMarker) {
+					// A rejection without either admission fully accounted
+					// for its own history — the complete baseline.
 					resolved = true
 				}
 			case v.GetState() == "APPROVED",

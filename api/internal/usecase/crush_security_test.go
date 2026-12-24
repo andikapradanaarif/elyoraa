@@ -349,3 +349,94 @@ func TestBinaryReadDoesNotCreditInspection(t *testing.T) {
 		t.Fatal("binary read credited as inspected code")
 	}
 }
+
+// A continuation read that skips the binary header must not launder
+// inspection credit: the NUL bytes live in line 1, but the detection runs
+// on the raw file from offset 0, not the served page.
+func TestBinaryReadStartLineSkipsHeaderNoCredit(t *testing.T) {
+	dir := t.TempDir()
+	content := []byte("line one with NUL\x00 binary header\nline two is plain text\nline three\n")
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(t.Context(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	out, err := repo.read("blob.bin", 0, 2)
+	if err != nil || out == "" {
+		t.Fatalf("continuation read failed outright: %v", err)
+	}
+	if strings.Contains(out[:min(len(out), searchBinaryPrefixBytes)], "\x00") {
+		t.Fatal("fixture invalid — NUL leaked into the continuation page")
+	}
+	if repo.inspect.has("blob.bin") {
+		t.Fatal("binary file credited via header-skipping continuation read")
+	}
+}
+
+// git show of a binary blob must not credit inspection even when the served
+// page starts past the binary header.
+func TestBinaryShowOffsetPageNoCredit(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	runGit(t, dir, "config", "user.email", "a@b.test")
+	runGit(t, dir, "config", "user.name", "a")
+	blob := append([]byte("PNG\x00\x01\x02 binary header\n"), []byte(strings.Repeat("x", 3000))...)
+	if err := os.WriteFile(filepath.Join(dir, "data.bin"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "fixture")
+	repo := crushRepo{root: dir}
+	headOut, err := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(headOut)
+	inspect := newInspectionSet()
+	pinned := &crushRepo{root: dir, base: head, head: head, changedPaths: map[string]bool{"data.bin": true}, inspect: inspect}
+	// Page past the binary header line: the continuation carries no NUL
+	// bytes at all, so a page-based check would credit the read. Only
+	// checking the raw blob catches it.
+	headerLen := int64(len("PNG\x00\x01\x02 binary header\n"))
+	page, err := pinned.reviewGit(t.Context(), []string{"show", head + ":data.bin"}, headerLen+5)
+	if err != nil || page == "" {
+		t.Fatalf("binary show not served at offset: %v", err)
+	}
+	if strings.Contains(page, "\x00") {
+		t.Fatal("fixture invalid — NUL leaked into the continuation page")
+	}
+	if inspect.has("data.bin") {
+		t.Fatal("binary blob credited via offset show page")
+	}
+}
+
+// A NUL byte near the end of the raw detection window is pushed past it in
+// the line-numbered page — the raw-file check must still catch it.
+func TestBinaryNulNearWindowEdgeNoCredit(t *testing.T) {
+	dir := t.TempDir()
+	// One short line first (its line-number prefix inflates the page), then
+	// padding so the NUL lands just inside the raw 8 KiB window.
+	var buf []byte
+	buf = append(buf, []byte("intro\n")...)
+	for len(buf) < 8190 {
+		buf = append(buf, 'x')
+	}
+	buf = append(buf, 0x00, '\n')
+	if err := os.WriteFile(filepath.Join(dir, "edge.bin"), buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := startCrushRepo(t.Context(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	if _, err := repo.read("edge.bin", 0, 0); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if repo.inspect.has("edge.bin") {
+		t.Fatal("binary file credited — NUL at the window edge escaped detection")
+	}
+}
