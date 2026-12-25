@@ -294,7 +294,7 @@ func crushSensitivePath(path string) bool {
 		lower := strings.ToLower(part)
 		// Benign committed templates document the variable schema without
 		// holding secrets; real environment files stay blocked.
-		if lower == ".env.example" || lower == ".env.sample" || lower == ".env.template" || lower == ".env.dist" {
+		if strings.HasSuffix(lower, ".env.example") || strings.HasSuffix(lower, ".env.sample") || strings.HasSuffix(lower, ".env.template") || strings.HasSuffix(lower, ".env.dist") {
 			continue
 		}
 		if part == ".." || lower == ".git" || lower == ".env" || strings.HasSuffix(lower, ".env") || strings.HasPrefix(lower, ".env.") || strings.Contains(lower, ".env.") ||

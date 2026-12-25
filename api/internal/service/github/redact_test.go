@@ -44,6 +44,9 @@ func TestRedactSecrets(t *testing.T) {
 		{"db env password", `DB_PASSWORD="deadbeefcafe123456"`, "deadbeefcafe123456"},
 		{"unquoted password", `password=deadbeefcafe123456`, "deadbeefcafe123456"},
 		{"unquoted secret", `secret: deadbeefcafe123456`, "deadbeefcafe123456"},
+		{"lowercase webhook secret", `webhook_secret: "deadbeef123456"`, "deadbeef123456"},
+		{"lowercase db password", `db_password: "deadbeef123456"`, "deadbeef123456"},
+		{"lowercase openai api key", `openai_api_key="deadbeef123456"`, "deadbeef123456"},
 		{"pgp private key", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabcdefabcdef\n-----END PGP PRIVATE KEY BLOCK-----", "abcdefabcdef"},
 	}
 

@@ -94,6 +94,67 @@ fi
 	}
 }
 
+// A moved line is still the same accounted defect when phase 2 reports the
+// current line and the fresh pass already covers it. No duplicate additional
+// comment is needed, and this clean accounting must not poison walkback.
+func TestMovedLinePhaseOneRediscoveryAccountsForPrior(t *testing.T) {
+	round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n" +
+		"**HIGH** — moved blocker\n\nFile: `b.go` (reported line 10; not inline-anchored)\n\nmoved blocker details\n"
+	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
+	}
+	fixtureReviewsGET.Store(&reviewsHandler)
+	defer fixtureReviewsGET.Store(nil)
+
+	var patch strings.Builder
+	patch.WriteString("@@ -0,0 +1,15 @@\n")
+	for i := 1; i <= 15; i++ {
+		fmt.Fprintf(&patch, "+line %d\n", i)
+	}
+	filesJSON := fmt.Sprintf(`[{"filename":"b.go","additions":15,"patch":%q}]`, patch.String())
+	countFile := filepath.Join(t.TempDir(), "n")
+	out := `n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "` + countFile + `"
+if [ "$n" -ge 2 ]; then
+  echo '{"prior_findings_status":[{"prior_index":0,"path":"b.go","line":15,"status":"still_present","evidence":"the defect now lives at line 15"}],"additional_comments":[]}'
+else
+  echo '{"summary":"fresh pass rediscovered the moved defect","comments":[{"path":"b.go","line":15,"severity":"high","body":"moved blocker remains unhandled"}]}'
+fi
+`
+	state, body, _ := fixtureReviewRunInline(t, filesJSON, out, "delivery-moved-line-rediscovery", nil)
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("moved blocker did not reject: state=%q body=%s", state, body)
+	}
+	if strings.Contains(body, github.HistoryIncompleteMarker) {
+		t.Fatalf("moved-line rediscovery stamped incomplete history: %s", body)
+	}
+	if !strings.Contains(body, "0 fixed, 1 still present, 0 unclear") {
+		t.Fatalf("moved-line reconciliation accounting missing or wrong: %s", body)
+	}
+}
+
+// A LOW note at the prior location is advisory evidence, not a blocking
+// rediscovery of a HIGH prior. An unrelated HIGH elsewhere cannot satisfy it
+// either, so reconciliation must degrade fail-closed.
+func TestLowCommentCannotSatisfyBlockingPrior(t *testing.T) {
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "a.go", Line: 10, Body: "**HIGH**: prior blocker"}}}
+	review := &domain.Output{
+		PriorFindings: []domain.PriorFindingStatus{{Path: "a.go", Line: 10, Status: "still_present"}},
+		Comments: []domain.Comment{
+			{Path: "a.go", Line: 10, Severity: "low", Body: "same location but only advisory"},
+			{Path: "z.go", Line: 99, Severity: "high", Body: "unrelated blocker"},
+		},
+	}
+	state := enforceReconciliationAccounting(review, 2, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, prev)
+	if state != "reconciliation_unavailable" {
+		t.Fatalf("low advisory satisfied a blocking prior: %s", state)
+	}
+	if review.PriorFindings[0].Status != "unclear" {
+		t.Fatalf("unaccounted prior not degraded fail-closed: %+v", review.PriorFindings)
+	}
+}
+
 func TestValidateReconcileOutputRejectsNullAndEmpty(t *testing.T) {
 	for _, out := range []string{
 		"```json\nnull\n```",
@@ -141,7 +202,7 @@ fi
 	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "store.go", Line: 9, Body: "old"}}}
 	review := &domain.Output{}
 	observation := queue.ReviewAttempt{}
-	var coverage map[int]bool
+	var coverage *reconciliationCoverage
 	if ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, review, "", &observation, &coverage); !ok {
 		t.Fatal("reconcile did not recover through the format-repair retry")
 	}
@@ -171,7 +232,7 @@ func TestMergeRecheckCollisionKeepsHigherSeverity(t *testing.T) {
 		}}},
 	}
 	coverage := mergeRecheckWithFiles(prev, review, rec, nil)
-	if !coverage[0] {
+	if coverage == nil || !coverage.entries[0].hasComment {
 		t.Fatal("colliding phase 2 extra did not cover its prior finding")
 	}
 	if len(review.Comments) != 1 || review.Comments[0].Severity != "high" {

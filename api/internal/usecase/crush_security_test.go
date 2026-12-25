@@ -465,7 +465,7 @@ func TestCrushSensitivePathCoverage(t *testing.T) {
 			t.Errorf("%q not blocked", path)
 		}
 	}
-	for _, path := range []string{".env.example", ".env.sample", ".env.template", ".env.dist", "docs/env.example", "code.txt"} {
+	for _, path := range []string{".env.example", ".env.sample", ".env.template", ".env.dist", "api.env.example", "docs/api.env.sample", "docs/env.example", "code.txt"} {
 		if crushSensitivePath(path) {
 			t.Errorf("%q incorrectly blocked", path)
 		}

@@ -742,7 +742,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		recheckState = "history_unavailable"
 	}
 	preReconcileCount := len(review.Comments)
-	var recheckCoverage map[int]bool
+	var recheckCoverage *reconciliationCoverage
 	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation, &recheckCoverage)
 	stopPrior()
 	if recheckState == "completed" && !recOK {
@@ -1089,7 +1089,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	compose := func(findings []domain.Comment) string {
 		cleaned := make([]domain.Comment, len(findings))
 		for i, f := range findings {
-			f.Body = stripProtocolMarkers(f.Body)
+			stripCommentProtocolMarkers(&f)
 			cleaned[i] = f
 		}
 		// Blocker-first before anything is rendered or trimmed: the overflow
@@ -2842,7 +2842,7 @@ func reconcileOutputValidator(ctx context.Context, prInfo *github.PRInfo, worktr
 // still-present blocker survived into the final evidence. A clean phase 1 summary
 // must never contradict the verdict when phase 2 re-adds still-present
 // blockers the fresh pass missed.
-func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview, coverage ...map[int]bool) string {
+func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview, coverage ...*reconciliationCoverage) string {
 	if recheckState == "completed" {
 		unaccounted := false
 		for i, pf := range review.PriorFindings {
@@ -2854,7 +2854,7 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 			if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
 				continue
 			}
-			if !priorFindingCommentSurvives(review, i, pf, prev, coverage) {
+			if !priorFindingCommentSurvives(review, i, pf, rc, prev, firstReconciliationCoverage(coverage)) {
 				unaccounted = true
 				break
 			}
@@ -2872,22 +2872,42 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 	return recheckState
 }
 
-// priorFindingCommentSurvives reports whether a still-present prior finding is
-// represented by a surviving output comment. The reconcile merge passes an
-// exact prior-index coverage map for phase 2 extras; a fresh rediscovery can
-// also satisfy the check through the deterministic published identity (path
-// and line), without any semantic similarity guessing.
-func priorFindingCommentSurvives(review *domain.Output, index int, pf domain.PriorFindingStatus, prev *github.PreviousReview, coverage []map[int]bool) bool {
-	if len(coverage) > 0 && coverage[0] != nil && coverage[0][index] {
-		return true
+func firstReconciliationCoverage(coverage []*reconciliationCoverage) *reconciliationCoverage {
+	if len(coverage) == 0 {
+		return nil
+	}
+	return coverage[0]
+}
+
+// priorFindingCommentSurvives reports whether a still-present blocking prior
+// is represented by surviving blocking output evidence. Phase 2 coverage first
+// proves that a merged extra itself survived post-filter validation; otherwise
+// a fresh rediscovery may match the current path/line reported by phase 2, or
+// the canonical original prior identity. Only blocking severities count — a
+// low advisory cannot speak for a merge-blocking prior.
+func priorFindingCommentSurvives(review *domain.Output, index int, pf domain.PriorFindingStatus, rc domain.RepoConfig, prev *github.PreviousReview, coverage *reconciliationCoverage) bool {
+	entry, hasEntry := reconciledPriorCoverage{}, false
+	if coverage != nil {
+		entry, hasEntry = coverage.entries[index]
 	}
 	for _, c := range review.Comments {
-		if c.Path == pf.Path && c.Line == pf.Line {
+		if !isBlockingSeverity(rc, c.Severity) {
+			continue
+		}
+		if hasEntry && entry.hasComment && sameComment(c, entry.comment) {
+			return true
+		}
+		canonPath := coverage.canonical(c.Path)
+		if hasEntry && entry.currentPath != "" && entry.currentLine > 0 &&
+			c.Line == entry.currentLine && canonPath == coverage.canonical(entry.currentPath) {
+			return true
+		}
+		if c.Line == pf.Line && canonPath == coverage.canonical(pf.Path) {
 			return true
 		}
 		if prev != nil && index < len(prev.Findings) {
 			prior := prev.Findings[index]
-			if c.Path == prior.Path && c.Line == prior.Line {
+			if c.Line == prior.Line && canonPath == coverage.canonical(prior.Path) {
 				return true
 			}
 		}
@@ -2996,7 +3016,7 @@ func validReconcileExtras(ctx context.Context, prInfo *github.PRInfo, worktree s
 // still-present findings the fresh review missed back into the output. It runs
 // strictly AFTER the unbiased fresh review in a separate isolated session, so
 // prior findings cannot bias discovery.
-func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string, observation *queue.ReviewAttempt, coverageOut ...*map[int]bool) bool {
+func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string, observation *queue.ReviewAttempt, coverageOut ...**reconciliationCoverage) bool {
 	if prev == nil || len(prev.Findings) == 0 {
 		return true
 	}
