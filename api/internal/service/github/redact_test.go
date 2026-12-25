@@ -36,6 +36,15 @@ func TestRedactSecrets(t *testing.T) {
 		{"basic", `Authorization: Basic dXNlcjpwYXNz`, "dXNlcjpwYXNz"},
 		{"jwt", jwt, jwt},
 		{"database url", "postgres://elyoraa:secretpass@db:5432/elyoraa", "postgres://elyoraa:secretpass@"},
+		{"empty-user redis url", "redis://:secretpass@cache/0", "redis://:secretpass@"},
+		{"webhook env secret", `GITHUB_WEBHOOK_SECRET="deadbeefcafe123456"`, "deadbeefcafe123456"},
+		{"admin env token", `ADMIN_TOKEN="deadbeefcafe123456"`, "deadbeefcafe123456"},
+		{"openai env key", `OPENAI_API_KEY="deadbeefcafe123456"`, "deadbeefcafe123456"},
+		{"aws env secret key", `AWS_SECRET_ACCESS_KEY="deadbeefcafe123456"`, "deadbeefcafe123456"},
+		{"db env password", `DB_PASSWORD="deadbeefcafe123456"`, "deadbeefcafe123456"},
+		{"unquoted password", `password=deadbeefcafe123456`, "deadbeefcafe123456"},
+		{"unquoted secret", `secret: deadbeefcafe123456`, "deadbeefcafe123456"},
+		{"pgp private key", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabcdefabcdef\n-----END PGP PRIVATE KEY BLOCK-----", "abcdefabcdef"},
 	}
 
 	for _, tc := range cases {

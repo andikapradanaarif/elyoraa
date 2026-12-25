@@ -134,6 +134,14 @@ func TestCrushRepoGitObjectAndListingPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Mkdir(filepath.Join(dir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"config/code.txt": "visible\n", "config/.env.production": "secret\n", "config/id_rsa": "secret\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "initial")
 	repo, err := startCrushRepo(context.Background(), dir, nil)
@@ -166,6 +174,13 @@ func TestCrushRepoGitObjectAndListingPolicy(t *testing.T) {
 	}
 	if out := filterSensitiveGitListing("ls-tree", "100644 blob abcdef\t\".env.local\"\n100644 blob abcdef\tcode.txt\n"); strings.Contains(out, ".env.local") || !strings.Contains(out, "code.txt") {
 		t.Fatalf("quoted ls-tree sensitive path survived: %q", out)
+	}
+	out, err := repo.git(context.Background(), []string{"show", "HEAD:config"})
+	if err != nil {
+		t.Fatalf("git show directory listing: %v", err)
+	}
+	if !strings.HasPrefix(out, "tree ") || !strings.Contains(out, "code.txt") || strings.Contains(out, ".env.production") || strings.Contains(out, "id_rsa") {
+		t.Fatalf("git show directory listing not filtered: %q", out)
 	}
 }
 
@@ -438,5 +453,75 @@ func TestBinaryNulNearWindowEdgeNoCredit(t *testing.T) {
 	}
 	if repo.inspect.has("edge.bin") {
 		t.Fatal("binary file credited — NUL at the window edge escaped detection")
+	}
+}
+
+func TestCrushSensitivePathCoverage(t *testing.T) {
+	for _, path := range []string{
+		".env", ".env.local", ".env.production", "prod.env", "prod.env.local", "secrets/service.env.yaml",
+		"cert.p12", "cert.pfx", "cert.p8", "ssh/id_rsa", ".npmrc", ".netrc",
+	} {
+		if !crushSensitivePath(path) {
+			t.Errorf("%q not blocked", path)
+		}
+	}
+	for _, path := range []string{".env.example", ".env.sample", ".env.template", ".env.dist", "docs/env.example", "code.txt"} {
+		if crushSensitivePath(path) {
+			t.Errorf("%q incorrectly blocked", path)
+		}
+	}
+}
+
+// Mode-only and truly empty non-binary diffs carry no hidden text. When the
+// pinned git read succeeds cleanly they satisfy inspection credit; binary
+// diffs remain excluded by TestBinaryDiffDoesNotCreditInspection.
+func TestModeOnlyAndEmptyDiffsCreditInspection(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	runGit(t, dir, "config", "user.email", "a@b.test")
+	runGit(t, dir, "config", "user.name", "a")
+	if err := os.WriteFile(filepath.Join(dir, "script.sh"), []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	repo := crushRepo{root: dir}
+	baseOut, err := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSpace(baseOut)
+	if err := os.Chmod(filepath.Join(dir, "script.sh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "mode")
+	headOut, err := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(headOut)
+
+	inspect := newInspectionSet()
+	pinned := &crushRepo{root: dir, base: base, head: head, changedPaths: map[string]bool{"script.sh": true}, inspect: inspect}
+	out, err := pinned.reviewGit(t.Context(), []string{"diff", base + "..." + head, "--", "script.sh"}, 0)
+	if err != nil {
+		t.Fatalf("mode-only diff not served: %v", err)
+	}
+	if strings.Contains(out, "\n@@ ") {
+		t.Fatalf("fixture is not mode-only: %q", out)
+	}
+	if !inspect.has("script.sh") {
+		t.Fatal("mode-only non-binary diff did not earn inspection credit")
+	}
+
+	inspect = newInspectionSet()
+	pinned = &crushRepo{root: dir, base: head, head: head, changedPaths: map[string]bool{"script.sh": true}, inspect: inspect}
+	out, err = pinned.reviewGit(t.Context(), []string{"diff", head + "..." + head, "--", "script.sh"}, 0)
+	if err != nil || out != "" {
+		t.Fatalf("empty diff not served cleanly: out=%q err=%v", out, err)
+	}
+	if !inspect.has("script.sh") {
+		t.Fatal("empty non-binary diff did not earn inspection credit")
 	}
 }

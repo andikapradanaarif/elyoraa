@@ -50,7 +50,7 @@ func reviewPatch(pr *github.PRInfo, limit int) (string, []string) {
 func reviewPatchDetailed(pr *github.PRInfo, limit int) (string, []string, []string) {
 	var missing, binary []string
 	files := pr.Files
-	if !compactPatch(pr) {
+	if !compactPatch(pr) && len(pr.PatchText) <= limit {
 		for _, f := range files {
 			if f.Patch == "" {
 				if isBinaryFile(f) {
