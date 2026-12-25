@@ -1600,3 +1600,89 @@ esac
 		t.Fatalf("relocated blocker published %d times, want exactly 1: %s", count, strings.Join(inline, "\n"))
 	}
 }
+
+// A repair that downgrades a verified HIGH to LOW on the same line and body
+// produces two colliding entries after restoration — the dedupe must keep
+// the higher severity, or the downgrade laundered the verdict.
+func TestRepairDowngradeKeepsHigherSeverity(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"minor style only","comments":[{"path":"b.go","line":1,"severity":"low","body":"unchecked error in setup","code_anchor":"package main"}]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"unchecked error in setup","code_anchor":"package main"},{"path":"b.go","line":999,"severity":"high","body":"hallucinated location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+esac
+`
+	state, _, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-downgrade", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("downgraded severity laundered the verdict: state=%q", state)
+	}
+	count := 0
+	for _, c := range inline {
+		if strings.Contains(c, "unchecked error in setup") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("collision published %d times, want exactly 1: %s", count, strings.Join(inline, "\n"))
+	}
+}
+
+// Duplicate keys in one sibling comment must not zero out evidence
+// collection for the whole output — uniqueness is per-element in the guard.
+func TestRepairErasureDespiteSiblingDuplicateKeys(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"repaired","comments":[]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"real blocker — unchecked error","code_anchor":"package main"},{"path":"b.go","line":1,"line":1,"severity":"high","body":"duplicate-key sibling","code_anchor":"package main"}]}'
+    ;;
+esac
+`
+	state, _, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-erasure-dupkeys", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("duplicate-key sibling let the repair erase the verified blocker: state=%q", state)
+	}
+	if !strings.Contains(strings.Join(inline, "\n"), "real blocker") {
+		t.Fatalf("verified blocker lost beside duplicate-key sibling: %s", strings.Join(inline, "\n"))
+	}
+}
+
+// The repair's only finding is unresolvable — nothing it claimed survives
+// location filtering, so its clean summary must not publish. The restored
+// pre-repair blocker is the entire verdict.
+func TestRepairUnresolvableOnlySummaryReplaced(t *testing.T) {
+	filesJSON := `[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`
+	scriptBody := `case " $* " in
+  *" --continue "*)
+    echo '{"summary":"No blocking issues found.","comments":[{"path":"b.go","line":999,"severity":"high","body":"repair hallucination","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+  *)
+    echo '{"summary":"found issues","comments":[{"path":"b.go","line":1,"severity":"high","body":"pre-repair blocker A — unchecked error","code_anchor":"package main"},{"path":"b.go","line":999,"severity":"high","body":"hallucinated location","code_anchor":"nonexistent-anchor-xyz"}]}'
+    ;;
+esac
+`
+	state, body, inline := fixtureReviewRunInline(t, filesJSON, scriptBody, "delivery-repair-cleanclaim", func(cfg *config.Config) {
+		cfg.CrushMaxRetries = 1
+	})
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("restored blocker did not earn changes: state=%q", state)
+	}
+	if !strings.Contains(strings.Join(inline, "\n"), "pre-repair blocker A") {
+		t.Fatalf("restored blocker missing: %s", strings.Join(inline, "\n"))
+	}
+	if strings.Contains(body, "No blocking issues found") {
+		t.Fatal("published review carries the repair's clean claim")
+	}
+	if !strings.Contains(body, "format-repair pass omitted previously verified") {
+		t.Fatalf("omission disclosure missing: %s", body)
+	}
+}

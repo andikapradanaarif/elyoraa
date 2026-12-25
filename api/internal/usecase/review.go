@@ -477,7 +477,18 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		// drops the unanchored ones and fails closed on approval.
 		if validateReviewOutput(out) == nil {
 			if parsed, perr := parseReviewOutput(out); perr == nil {
-				if lp := resolveReviewLocations(ctx, prInfo, worktree, parsed.Comments); len(lp.verifiedFindings()) > 0 {
+				salvageable := parsed.Comments
+				if erasure.repaired {
+					// A repair whose own findings are all unresolvable still
+					// carries the verified blockers the merge restores below
+					// — the salvage decision must see them.
+					for _, c := range erasure.verified {
+						if !containsComment(salvageable, c) {
+							salvageable = append(salvageable, c)
+						}
+					}
+				}
+				if lp := resolveReviewLocations(ctx, prInfo, worktree, salvageable); len(lp.verifiedFindings()) > 0 {
 					slog.Warn("salvaging verified findings from validation-failed output",
 						"job", j.JobKey, "verified", len(lp.verifiedFindings()), "unresolved", len(lp.Unresolved))
 					err = nil
@@ -531,24 +542,15 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// winning output dropped, swapped, or downgraded is restored verbatim.
 	// Fresh independent retries never reach this merge — their smaller
 	// finding set is legitimate re-inspection, and repaired stays false.
+	var restoredComments []domain.Comment
 	if erasure.repaired {
-		repairHadBlocking := slices.ContainsFunc(review.Comments, func(c domain.Comment) bool {
-			return isBlockingSeverity(rc, c.Severity)
-		})
-		restored := 0
 		for _, c := range erasure.verified {
 			if !containsComment(review.Comments, c) {
 				slog.Warn("format repair dropped a verified blocker; restoring it",
 					"job", j.JobKey, "path", c.Path, "line", c.Line, "severity", c.Severity)
 				review.Comments = append(review.Comments, c)
-				restored++
+				restoredComments = append(restoredComments, c)
 			}
-		}
-		if restored > 0 && !repairHadBlocking {
-			// The repair's own prose may declare the PR clean — it was
-			// written before the evidence came back. A change request must
-			// never open with a clean claim it contradicts below.
-			review.Summary = "The format-repair pass omitted previously verified blocking finding(s); those findings are preserved below."
 		}
 	}
 	observation.OriginalFindings = len(review.Comments)
@@ -665,6 +667,21 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		review.Comments = keptComments
 		slog.Warn("dropping unanchored findings, preserving verified ones",
 			"job", j.JobKey, "dropped", unresolvedCount, "kept", len(keptComments))
+	}
+
+	// The clean-claim check belongs here, not at merge time: only verified
+	// findings survive location filtering, so a repair whose own blocking
+	// findings all proved unverifiable must not keep its clean summary —
+	// the published evidence is the restored blockers alone. Restored
+	// entries pass through the pipeline byte-identically (resolution never
+	// mutates review.Comments), so identity comparison is exact.
+	if len(restoredComments) > 0 {
+		repairVerifiedBlocking := slices.ContainsFunc(review.Comments, func(c domain.Comment) bool {
+			return !containsComment(restoredComments, c) && isBlockingSeverity(rc, c.Severity)
+		})
+		if !repairVerifiedBlocking {
+			review.Summary = "The format-repair pass omitted previously verified blocking finding(s); those findings are preserved below."
+		}
 	}
 
 	freshCount := len(review.Comments)
@@ -1775,7 +1792,7 @@ func dedupeResolvedLocationPlan(plan locationPlan, comments []domain.Comment) (l
 		return fmt.Sprintf("%s\x00%s\x00%d\x00%s", c.Path, c.Side, c.Line,
 			strings.ToLower(strings.Join(strings.Fields(c.Body), " ")))
 	}
-	seen := map[string]bool{}
+	seenIdx := map[string]int{}
 	var outAll []resolvedFinding
 	outComments := make([]domain.Comment, 0, len(comments))
 	out := locationPlan{Unresolved: plan.Unresolved}
@@ -1783,15 +1800,28 @@ func dedupeResolvedLocationPlan(plan locationPlan, comments []domain.Comment) (l
 		resolved := item.Result != locUnresolved && item.Result != locInvalidPath
 		if resolved {
 			k := keyOf(item.Resolved)
-			if seen[k] {
+			if idx, dup := seenIdx[k]; dup {
+				// Same finding, two severity claims — the higher one is
+				// the honest public verdict. A repair that downgraded a
+				// verified HIGH to LOW must never win by sort order.
+				if severityRank(item.Resolved.Severity) > severityRank(outAll[idx].Resolved.Severity) {
+					outAll[idx] = item
+					if i < len(comments) && idx < len(outComments) {
+						outComments[idx] = comments[i]
+					}
+				}
 				continue
 			}
-			seen[k] = true
+			seenIdx[k] = len(outAll)
 		}
 		outAll = append(outAll, item)
 		if i < len(comments) {
 			outComments = append(outComments, comments[i])
 		}
+	}
+	// Inline/Summary build after the final outAll so a severity-winning
+	// replacement is the version that publishes.
+	for _, item := range outAll {
 		switch item.Result {
 		case locExactInline, locVerifiedRelocatedInline:
 			out.Inline = append(out.Inline, item.Resolved)
@@ -2619,13 +2649,20 @@ func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string
 		// canonical path, relocated line — so a faithful repair and the
 		// restore converge on the same location.
 		if guard != nil {
-			if raw, rerr := reviewJSON(out); rerr == nil && uniqueReviewJSON([]byte(raw)) == nil {
+			if raw, rerr := reviewJSON(out); rerr == nil {
 				var envelope struct {
 					Comments []json.RawMessage `json:"comments"`
 				}
 				if json.Unmarshal([]byte(raw), &envelope) == nil && envelope.Comments != nil {
 					var candidates []domain.Comment
 					for _, rawComment := range envelope.Comments {
+						// Key uniqueness is per-element here: one sibling
+						// with duplicate keys poisons only itself. Strict
+						// validateReviewOutput still enforces whole-object
+						// uniqueness for publication.
+						if uniqueReviewJSON(rawComment) != nil {
+							continue
+						}
 						var c domain.Comment
 						if json.Unmarshal(rawComment, &c) != nil {
 							continue
