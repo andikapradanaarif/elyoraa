@@ -461,9 +461,10 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	defer stopModel()
 	freshStart := time.Now()
 	observation.PrepMS = freshStart.Sub(start).Milliseconds()
-	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree)
+	erasure := &erasureGuard{}
+	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree, rc, erasure)
 	inspected := newInspectionSet()
-	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected)
+	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected, erasure)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	discoveryMS := observation.ModelMS
 	observation.DiscoveryModelMS = &discoveryMS
@@ -476,7 +477,18 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		// drops the unanchored ones and fails closed on approval.
 		if validateReviewOutput(out) == nil {
 			if parsed, perr := parseReviewOutput(out); perr == nil {
-				if lp := resolveReviewLocations(ctx, prInfo, worktree, parsed.Comments); len(lp.verifiedFindings()) > 0 {
+				salvageable := parsed.Comments
+				if erasure.repaired {
+					// A repair whose own findings are all unresolvable still
+					// carries the verified blockers the merge restores below
+					// — the salvage decision must see them.
+					for _, c := range erasure.verified {
+						if !containsComment(salvageable, c) {
+							salvageable = append(salvageable, c)
+						}
+					}
+				}
+				if lp := resolveReviewLocations(ctx, prInfo, worktree, salvageable); len(lp.verifiedFindings()) > 0 {
 					slog.Warn("salvaging verified findings from validation-failed output",
 						"job", j.JobKey, "verified", len(lp.verifiedFindings()), "unresolved", len(lp.Unresolved))
 					err = nil
@@ -525,6 +537,22 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.markFailed(ctx, j, "parse output")
 		return attempts, fmt.Errorf("parse output: %w", parseErr)
 	}
+	// A --continue repair exists to fix formatting, not to re-adjudicate
+	// evidence: any blocker individually verified before the repair that the
+	// winning output dropped, swapped, or downgraded is restored verbatim.
+	// Fresh independent retries never reach this merge — their smaller
+	// finding set is legitimate re-inspection, and repaired stays false.
+	var restoredComments []domain.Comment
+	if erasure.repaired {
+		for _, c := range erasure.verified {
+			if !containsComment(review.Comments, c) {
+				slog.Warn("format repair dropped a verified blocker; restoring it",
+					"job", j.JobKey, "path", c.Path, "line", c.Line, "severity", c.Severity)
+				review.Comments = append(review.Comments, c)
+				restoredComments = append(restoredComments, c)
+			}
+		}
+	}
 	observation.OriginalFindings = len(review.Comments)
 	review.Comments = dedupeExactFindings(review.Comments)
 
@@ -544,8 +572,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		withheldSet[w] = true
 	}
 	for _, path := range binaryDiffs {
-		if f := byPath[path]; f != nil && f.PreviousPath != "" && f.Additions == 0 && f.Deletions == 0 {
-			continue // pure rename — no content change to review
+		if f := byPath[path]; f != nil && f.PreviousPath != "" && f.Additions == 0 && f.Deletions == 0 &&
+			binaryRenameIdentical(ctx, worktree, effectiveBaseSHA(prInfo, &j), j.HeadSHA, f) {
+			continue // byte-identical rename — no content change to review
 		}
 		if !withheldSet[path] {
 			withheldSet[path] = true
@@ -582,6 +611,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// code-anchor relocation on the same file, or verified summary-only
 	// fallback. Unresolved findings never attach to a guessed line.
 	locPlan := resolveReviewLocations(ctx, prInfo, worktree, review.Comments)
+	// Resolution can land two entries on the same spot: a pre-resolved
+	// restored blocker and the repair's freshly relocated rediscovery of
+	// it are the same finding and must publish once. The plan's All list is
+	// index-parallel to review.Comments, so both filter together.
+	locPlan, review.Comments = dedupeResolvedLocationPlan(locPlan, review.Comments)
 	observation.InlineFindings = len(locPlan.Inline)
 	observation.SummaryFindings = len(locPlan.Summary)
 	observation.UnresolvedFindings = len(locPlan.Unresolved)
@@ -635,6 +669,21 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 			"job", j.JobKey, "dropped", unresolvedCount, "kept", len(keptComments))
 	}
 
+	// The clean-claim check belongs here, not at merge time: only verified
+	// findings survive location filtering, so a repair whose own blocking
+	// findings all proved unverifiable must not keep its clean summary —
+	// the published evidence is the restored blockers alone. Restored
+	// entries pass through the pipeline byte-identically (resolution never
+	// mutates review.Comments), so identity comparison is exact.
+	if len(restoredComments) > 0 {
+		repairVerifiedBlocking := slices.ContainsFunc(review.Comments, func(c domain.Comment) bool {
+			return !containsComment(restoredComments, c) && isBlockingSeverity(rc, c.Severity)
+		})
+		if !repairVerifiedBlocking {
+			review.Summary = "The format-repair pass omitted previously verified blocking finding(s); those findings are preserved below."
+		}
+	}
+
 	freshCount := len(review.Comments)
 	freshSnapshot := append([]domain.Comment(nil), review.Comments...)
 
@@ -679,6 +728,12 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if unread {
 			recheckState = "history_unavailable"
 		}
+	}
+	// Incomplete history vetoes trust regardless of which state the latest
+	// verdict carries: an APPROVED baseline recovered across a pagination gap
+	// says nothing about bot rejections that may sit in the skipped pages.
+	if prevReview != nil && prevReview.HistoryIncomplete {
+		recheckState = "history_unavailable"
 	}
 	preReconcileCount := len(review.Comments)
 	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation)
@@ -965,9 +1020,64 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 			f.Body = stripProtocolMarkers(f.Body)
 			cleaned[i] = f
 		}
+		// Blocker-first before anything is rendered or trimmed: the overflow
+		// path below drops a suffix of this slice, so ordering here decides
+		// which evidence survives. Stable — equal severities keep discovery
+		// order, matching formatSummaryFindings.
+		slices.SortStableFunc(cleaned, func(a, b domain.Comment) int {
+			return severityRank(b.Severity) - severityRank(a.Severity)
+		})
 		body := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(cleaned)+tail)
 		if marker != "" {
 			body = strings.ReplaceAll(body, marker, "")
+		}
+		full := body + "\n\n" + marker
+		if len(full) > github.MaxOutboundBodyBytes && len(cleaned) > 0 {
+			// Prose has already yielded to the budget — the overflow lives
+			// in the findings themselves. Silent clipping by TruncateGitHubBody
+			// would amputate verified evidence mid-finding; instead keep as
+			// many leading (blocker-first) findings as fit cleanly, disclose
+			// the omission, and admit the truncation to future rounds.
+			omitNote := func(n int) string {
+				return fmt.Sprintf("\n\n_%d additional verified finding(s) omitted due to GitHub's comment size limit._\n", n)
+			}
+			extraTail := tail
+			if state == "REQUEST_CHANGES" && !strings.Contains(tail, github.FindingsOmittedMarker) {
+				// Distinct from the history-incomplete admission: these
+				// findings were never published anywhere, so no future
+				// walkback can recover them — the stronger poison.
+				extraTail += "\n\n" + github.FindingsOmittedMarker
+			}
+			// Greedy blocker-first packing: findings are already
+			// severity-sorted, so each is tentatively included in order and
+			// kept when it fits — reserving room for the omission note (sized
+			// as if every remaining finding is dropped, so the true final
+			// note can only shrink), the tail, and the publication marker. A
+			// single oversized finding is skipped rather than clipping the
+			// evidence after it: smaller findings behind it still pack.
+			render := func(kept []domain.Comment) string {
+				candidate := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(kept)+omitNote(len(cleaned)-len(kept))+extraTail)
+				if marker != "" {
+					candidate = strings.ReplaceAll(candidate, marker, "")
+				}
+				return candidate
+			}
+			var kept []domain.Comment
+			for _, f := range cleaned {
+				trial := append(append([]domain.Comment(nil), kept...), f)
+				// Size against the worst-case note — every not-yet-decided
+				// finding counted as omitted — so later acceptances can only
+				// shrink the disclosure, never invalidate the fit.
+				reserve := omitNote(len(cleaned) - len(trial))
+				candidate := fitReviewBody(stripProtocolMarkers(prose), prefix, notes+formatSummaryFindings(trial)+reserve+extraTail)
+				if marker != "" {
+					candidate = strings.ReplaceAll(candidate, marker, "")
+				}
+				if len(candidate)+len("\n\n"+marker) <= github.MaxOutboundBodyBytes {
+					kept = trial
+				}
+			}
+			body = render(kept)
 		}
 		return body + "\n\n" + marker
 	}
@@ -1672,6 +1782,73 @@ func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree
 // git diff BASE...HEAD already applies merge-base semantics to the diff
 // itself, but show BASE:path reads a literal revision — the branch tip's
 // version of a file is NOT the code the PR diverged from.
+// dedupeResolvedLocationPlan drops entries resolution landed on the same
+// (path, side, line, normalized body) — relocation collisions are the same
+// finding seen twice, never two findings. Unresolved entries pass through
+// untouched for diagnostics. The returned comments stay index-parallel to
+// the plan's All list.
+func dedupeResolvedLocationPlan(plan locationPlan, comments []domain.Comment) (locationPlan, []domain.Comment) {
+	keyOf := func(c domain.Comment) string {
+		return fmt.Sprintf("%s\x00%s\x00%d\x00%s", c.Path, c.Side, c.Line,
+			strings.ToLower(strings.Join(strings.Fields(c.Body), " ")))
+	}
+	seenIdx := map[string]int{}
+	var outAll []resolvedFinding
+	outComments := make([]domain.Comment, 0, len(comments))
+	out := locationPlan{Unresolved: plan.Unresolved}
+	for i, item := range plan.All {
+		resolved := item.Result != locUnresolved && item.Result != locInvalidPath
+		if resolved {
+			k := keyOf(item.Resolved)
+			if idx, dup := seenIdx[k]; dup {
+				// Same finding, two severity claims — the higher one is
+				// the honest public verdict. A repair that downgraded a
+				// verified HIGH to LOW must never win by sort order.
+				if severityRank(item.Resolved.Severity) > severityRank(outAll[idx].Resolved.Severity) {
+					outAll[idx] = item
+					if i < len(comments) && idx < len(outComments) {
+						outComments[idx] = comments[i]
+					}
+				}
+				continue
+			}
+			seenIdx[k] = len(outAll)
+		}
+		outAll = append(outAll, item)
+		if i < len(comments) {
+			outComments = append(outComments, comments[i])
+		}
+	}
+	// Inline/Summary build after the final outAll so a severity-winning
+	// replacement is the version that publishes.
+	for _, item := range outAll {
+		switch item.Result {
+		case locExactInline, locVerifiedRelocatedInline:
+			out.Inline = append(out.Inline, item.Resolved)
+		case locVerifiedSummaryOnly:
+			out.Summary = append(out.Summary, item.Resolved)
+		}
+	}
+	out.All = outAll
+	return out, outComments
+}
+
+// binaryRenameIdentical reports whether a rename's content is provably
+// unchanged. The 0/0 line counters GitHub reports for binary files say
+// nothing about content — a modified binary re-detected as a rename (R098)
+// shows the same zeros — so only identical blob SHAs at the two revisions
+// exempt the file from review. Any lookup failure fails closed: the file
+// stays in the review.
+func binaryRenameIdentical(ctx context.Context, worktree, baseSHA, headSHA string, f *github.FileInfo) bool {
+	if f == nil || f.PreviousPath == "" {
+		return false
+	}
+	repo := crushRepo{root: worktree}
+	baseBlob, berr := repo.git(ctx, []string{"rev-parse", baseSHA + ":" + f.PreviousPath})
+	headBlob, herr := repo.git(ctx, []string{"rev-parse", headSHA + ":" + f.Path})
+	return berr == nil && herr == nil && strings.TrimSpace(baseBlob) == strings.TrimSpace(headBlob)
+}
+
 func effectiveBaseSHA(prInfo *github.PRInfo, j *domain.Review) string {
 	if prInfo != nil && reviewSHA.MatchString(prInfo.MergeBaseSHA) {
 		return prInfo.MergeBaseSHA
@@ -1692,7 +1869,7 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 // "omitted from the prompt but examined via tools" apart from "never
 // seen". Reads from a failed session never carry into a fresh retry's
 // credit — only a --continue repair shares its session's ledger.
-func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
 	changed := make(map[string]bool, len(prInfo.Files))
 	for _, f := range prInfo.Files {
 		changed[f.Path] = true
@@ -1703,7 +1880,7 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
 		return startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
 	}
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected)
+	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected, erasure...)
 }
 
 // runCrushCore invokes the Crush CLI, retrying transient failures with
@@ -1714,7 +1891,11 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 // failure across the full retry chain. It returns the combined output, the
 // number of attempts used, the final attempt's wall time, and the final
 // error (if any).
-func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
+	var guard *erasureGuard
+	if len(erasure) > 0 {
+		guard = erasure[0]
+	}
 	tmpDir, err := os.MkdirTemp("", "elyoraa-review-*")
 	if err != nil {
 		return "", 0, 0, err
@@ -1813,6 +1994,9 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 				input = repairPrompt
 				sessionAttempt = resumeSession
 				log.Info("resuming crush session for validation repair", "session_attempt", resumeSession)
+			}
+			if guard != nil {
+				guard.repaired = resumeSession != 0
 			}
 			if attemptHasDeadline {
 				input = fmt.Sprintf("Time available: %d seconds including final output.\n", int(time.Until(attemptDeadline).Seconds())) + input
@@ -2436,12 +2620,69 @@ func parseReviewOutput(out string) (*domain.Output, error) {
 // the JSON must parse and carry the comments array. Severity/body shape is
 // enforced per-finding later; the verdict itself is fail-closed on anything
 // unknown.
+// erasureGuard preserves individually verified blocking evidence across the
+// --continue format repair. Every validation pass — even one whose output
+// fails overall — independently collects findings that pass findingSemantics,
+// carry blocking severity, and resolve cleanly against the diff. When the
+// winning output came from a repair continuation, Process merges back any
+// verified blocker the repair dropped, swapped, or downgraded. A fresh
+// independent retry never triggers the merge: its smaller finding set is
+// legitimate re-adjudication, not erasure.
+type erasureGuard struct {
+	verified []domain.Comment
+	repaired bool
+}
+
 // phase1Validator validates fresh-review output inside the repair-retry
 // loop. Location validation is part of the malformed-output contract: a
 // finding pinned to a location that cannot be resolved earns the single
 // bounded repair retry instead of failing the finished review outright.
-func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string) func(string) error {
+func phase1Validator(ctx context.Context, prInfo *github.PRInfo, worktree string, rc domain.RepoConfig, guard *erasureGuard) func(string) error {
 	return func(out string) error {
+		// Evidence collection is independent of this output's overall
+		// validity: even when a sibling finding has a typo'd severity, a
+		// JSON type error, or an unresolvable location, each individually
+		// verified blocker is real evidence a later repair must never
+		// erase. Elements unmarshal one at a time so a malformed sibling
+		// cannot taint a good one; resolution runs once for the whole
+		// candidate set; and what is preserved is the RESOLVED finding —
+		// canonical path, relocated line — so a faithful repair and the
+		// restore converge on the same location.
+		if guard != nil {
+			if raw, rerr := reviewJSON(out); rerr == nil {
+				var envelope struct {
+					Comments []json.RawMessage `json:"comments"`
+				}
+				if json.Unmarshal([]byte(raw), &envelope) == nil && envelope.Comments != nil {
+					var candidates []domain.Comment
+					for _, rawComment := range envelope.Comments {
+						// Key uniqueness is per-element here: one sibling
+						// with duplicate keys poisons only itself. Strict
+						// validateReviewOutput still enforces whole-object
+						// uniqueness for publication.
+						if uniqueReviewJSON(rawComment) != nil {
+							continue
+						}
+						var c domain.Comment
+						if json.Unmarshal(rawComment, &c) != nil {
+							continue
+						}
+						if findingSemantics(c) != "" || !isBlockingSeverity(rc, c.Severity) {
+							continue
+						}
+						candidates = append(candidates, c)
+					}
+					if len(candidates) > 0 {
+						lp := resolveReviewLocations(ctx, prInfo, worktree, candidates)
+						for _, c := range lp.verifiedFindings() {
+							if !containsComment(guard.verified, c) {
+								guard.verified = append(guard.verified, c)
+							}
+						}
+					}
+				}
+			}
+		}
 		if err := validateReviewOutput(out); err != nil {
 			return err
 		}

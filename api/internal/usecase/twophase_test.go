@@ -243,7 +243,7 @@ func TestPhase1ValidatorRejectsUnresolvableLocation(t *testing.T) {
 	pr := &github.PRInfo{Files: []*github.FileInfo{
 		{Path: "store.go", Patch: "@@ -8,2 +8,2 @@\n old\n-rollback()\n+commit()"},
 	}}
-	validate := phase1Validator(t.Context(), pr, t.TempDir())
+	validate := phase1Validator(t.Context(), pr, t.TempDir(), domain.RepoConfig{}, nil)
 	good := `{"summary":"s","comments":[{"path":"store.go","line":9,"severity":"high","root_cause":"r","baseline":"b","body":"x","verification":"v"}]}`
 	if err := validate("```json\n" + good + "\n```"); err != nil {
 		t.Fatalf("valid output rejected: %v", err)
@@ -273,7 +273,7 @@ echo '{"summary":"s","comments":[]}'
 `
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
-	validate := phase1Validator(context.Background(), pr, worktree)
+	validate := phase1Validator(context.Background(), pr, worktree, domain.RepoConfig{}, nil)
 	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validate, nil, nil, true, nil)
 	if err != nil || attempts != 2 {
 		t.Fatalf("bad location did not earn exactly one repair retry: attempts=%d err=%v", attempts, err)

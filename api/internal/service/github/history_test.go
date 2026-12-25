@@ -465,3 +465,42 @@ func TestActiveFindingsCapFailsClosed(t *testing.T) {
 		t.Fatal("capped active findings did not fail closed")
 	}
 }
+
+// A round whose verified findings overflowed the body cap published only a
+// prefix — the omitted ones exist nowhere, so no walkback can recover them.
+// Even fully readable findings plus a complete older baseline cannot lift
+// the poison: history is unconditionally incomplete.
+func TestFindingsOmittedPoisonsHistoryUnconditionally(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/1/reviews":
+			// Round 1 (only round): both blockers verified, A published in
+			// the summary section, B omitted by the body cap.
+			body := "review body\n\n### Additional verified findings (outside inline diff context)\n\n**HIGH** — blocker A\n\nFile: `a.go` (reported line 3; not inline-anchored)\n\nA details\n" +
+				"\n_1 additional verified finding(s) omitted due to GitHub's comment size limit._\n\n" + FindingsOmittedMarker
+			_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"elyoraa[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, body)
+		case "/repos/o/r/pulls/1/comments":
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := gh.NewClient(gh.WithHTTPClient(server.Client()), gh.WithURLs(gh.Ptr(server.URL+"/"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev == nil || len(prev.Findings) == 0 {
+		t.Fatalf("published finding A not recovered: %+v", prev)
+	}
+	if !prev.HistoryIncomplete {
+		t.Fatal("omitted findings did not poison history — approval could pass over never-published blockers")
+	}
+}

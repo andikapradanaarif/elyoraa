@@ -390,6 +390,15 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 	}
 	defer func() { _ = f.Close() }()
 
+	// Binary detection belongs to the raw file, never the served page:
+	// line-number prefixes inflate the output past the detection window,
+	// and a start_line/offset continuation can skip the binary header
+	// entirely. ReadAt leaves the file position untouched for the paging
+	// logic below.
+	head := make([]byte, searchBinaryPrefixBytes)
+	headN, _ := f.ReadAt(head, 0)
+	isBinary := binaryFilePrefix(string(head[:headN]))
+
 	if startLine > 0 {
 		scanner := bufio.NewReader(f)
 		for skipped := int64(1); skipped < startLine; skipped++ {
@@ -401,7 +410,7 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 			}
 		}
 		page, err := readPage(scanner, startLine, true, 0)
-		if err == nil && page != "" {
+		if err == nil && page != "" && !isBinary {
 			r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
 		}
 		return page, err
@@ -421,7 +430,7 @@ func (r *crushRepo) read(path string, offset int64, startLine int64) (string, er
 	// A fresh read continues by line number — the natural coordinate of the
 	// numbered output. Only a byte-addressed read continues by byte offset.
 	page, err := readPage(bufio.NewReader(f), lineNo, !byteMode, offset)
-	if err == nil && page != "" {
+	if err == nil && page != "" && !isBinary {
 		r.inspect.add(filepath.ToSlash(filepath.Clean(path)))
 	}
 	return page, err
@@ -917,7 +926,7 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 			// PR's head revision counts as inspection: the base revision
 			// shows pre-change code, not the diff under review.
 			page, err := diffPage(body, offset)
-			if err == nil && page != "" && sha == r.head {
+			if err == nil && page != "" && sha == r.head && !binaryFilePrefix(body) {
 				r.inspect.add(path)
 			}
 			return page, err
@@ -953,10 +962,12 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 		r.diffPath, r.diffBody = path, patch
 		r.diffMu.Unlock()
 	}
-	// Only a valid served page counts as inspection — an error above never
-	// reaches here, and an empty page teaches the model nothing.
+	// Only a valid served page of a real text diff counts as inspection —
+	// an error above never reaches here, an empty page teaches the model
+	// nothing, and a "Binary files ... differ" header carries no reviewable
+	// content at all.
 	page, err := diffPage(patch, offset)
-	if err == nil && page != "" {
+	if err == nil && page != "" && strings.Contains(patch, "\n@@ ") {
 		r.inspect.add(path)
 	}
 	return page, err
