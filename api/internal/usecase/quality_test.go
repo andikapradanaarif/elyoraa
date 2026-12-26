@@ -108,7 +108,7 @@ func TestRecheckKeepsIndependentFindings(t *testing.T) {
 
 func TestRecheckMatchesByPriorIndex(t *testing.T) {
 	ptr := func(i int) *int { return &i }
-	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "a.go", Line: 10}, {Path: "b.go", Line: 20}}}
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "a.go", Line: 10, Side: "RIGHT"}, {Path: "b.go", Line: 20}}}
 	review := &domain.Output{}
 
 	// The defect moved from line 10 to line 42: the model reports the NEW
@@ -116,9 +116,9 @@ func TestRecheckMatchesByPriorIndex(t *testing.T) {
 	// a moved line never invalidates verification.
 	rec := &reconcileOutput{PriorFindings: []domain.PriorFindingStatus{
 		{PriorIndex: ptr(1), Path: "b.go", Line: 77, Status: "fixed", Evidence: "guard added"},
-		{PriorIndex: ptr(0), Path: "a.go", Line: 42, Status: "still_present", Evidence: "unchecked err"},
+		{PriorIndex: ptr(0), Path: "a.go", Line: 42, Side: "LEFT", Status: "still_present", Evidence: "unchecked err"},
 	}}
-	mergeRecheckWithFiles(prev, review, rec, nil)
+	coverage := mergeRecheckWithFiles(prev, review, rec, nil)
 	if len(review.PriorFindings) != 2 {
 		t.Fatal(review.PriorFindings)
 	}
@@ -127,6 +127,12 @@ func TestRecheckMatchesByPriorIndex(t *testing.T) {
 	}
 	if review.PriorFindings[0].Evidence != "unchecked err" {
 		t.Fatalf("evidence dropped: %+v", review.PriorFindings[0])
+	}
+	if review.PriorFindings[0].Side != "RIGHT" {
+		t.Fatalf("original public side rewritten: %+v", review.PriorFindings[0])
+	}
+	if coverage.entries[0].currentSide != "LEFT" {
+		t.Fatalf("reported current side not carried: %+v", coverage.entries[0])
 	}
 	if review.PriorFindings[1].Status != "fixed" || review.PriorFindings[1].Line != 20 {
 		t.Fatalf("second finding mismatched: %+v", review.PriorFindings[1])

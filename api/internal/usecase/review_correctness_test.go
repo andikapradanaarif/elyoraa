@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -113,6 +114,74 @@ func TestGitDetectedGeneratedBinaryCannotApprove(t *testing.T) {
 	}
 }
 
+// Binary classification must stream the whole numstat output. The long
+// generated paths below push the binary record well beyond the review tool's
+// old 128 KiB output cap, with zmodel.bin ordered last by Git's tree walk.
+func TestLargeNumstatBinaryAtEndCannotApprove(t *testing.T) {
+	const longFiles = 260
+	longDir := "generated/" + strings.Repeat("a", 220) + "/" + strings.Repeat("b", 220) + "/" + strings.Repeat("c", 100)
+	files := make([]map[string]any, 0, longFiles+1)
+	for i := range longFiles {
+		files = append(files, map[string]any{
+			"filename":  fmt.Sprintf("%s/file-%03d.txt", longDir, i),
+			"additions": 1,
+			"patch":     "",
+		})
+	}
+	files = append(files, map[string]any{"filename": "generated/zmodel.bin", "additions": 0, "patch": ""})
+	filesJSONBytes, err := json.Marshal(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeLargeTree := func(root string) {
+		dir := filepath.Join(root, filepath.FromSlash(longDir))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range longFiles {
+			name := fmt.Sprintf("file-%03d.txt", i)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("generated text\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, "generated", "zmodel.bin"), []byte{'z', 'm', 'o', 'd', 'e', 'l', 0x00, 0x01}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", "generated")
+	}
+	out := `echo '{"summary":"looks fine","comments":[]}'`
+	state, body, _, rows := fixtureReviewRunFull(t,
+		string(filesJSONBytes), out, "delivery-large-numstat-binary", func(cfg *config.Config) {
+			cfg.MaxChangedFiles = longFiles + 1
+		}, writeLargeTree)
+	if state != "COMMENT" {
+		t.Fatalf("binary after large numstat prefix did not downgrade approval to comment: state=%q body=%s", state, body)
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted for binary after large numstat prefix")
+	}
+	if !strings.Contains(body, "generated/zmodel.bin") {
+		t.Fatalf("binary after large numstat prefix not disclosed: %s", body)
+	}
+	if len(rows) == 0 || rows[0].EvidenceComplete {
+		t.Fatalf("binary after large numstat prefix recorded as evidence-complete: %+v", rows)
+	}
+}
+
+func TestGitBinaryDiffPathsFailureSemantics(t *testing.T) {
+	nonGit := t.TempDir()
+	if _, ok := gitBinaryDiffPaths(t.Context(), nonGit, strings.Repeat("0", 40), strings.Repeat("1", 40)); !ok {
+		t.Fatal("non-git fixture did not retain extension fallback")
+	}
+
+	realGit := t.TempDir()
+	runGit(t, realGit, "init", "-b", "main")
+	if _, ok := gitBinaryDiffPaths(t.Context(), realGit, strings.Repeat("0", 40), strings.Repeat("1", 40)); ok {
+		t.Fatal("git failure in a real worktree was treated as successful binary classification")
+	}
+}
+
 // Round 2 cleanly accounts for round 1: A is verified fixed and B is verified
 // still present. That is an ordinary rejection, not degraded history, so it
 // must not stamp the walkback marker that would resurrect A on a later round.
@@ -153,22 +222,19 @@ fi
 	}
 }
 
-// A format repair may repair the reconcile output envelope, but it must not
-// use that opportunity to erase blockers it had already verified as still
-// present. If the repaired winner flips them to fixed, reconciliation fails
-// closed and an otherwise clean fresh pass can only COMMENT.
-func TestReconcileRepairCannotRetractStillPresentBlockers(t *testing.T) {
+// Phase 2 additional comments do not participate in format repair: a
+// hallucinated location is unverified reconciliation evidence, not a mere
+// formatting slip. The pass fails closed immediately, so no continuation can
+// use repair as an opportunity to retract indexed or indexless blockers.
+func TestReconcileInvalidExtraFailsClosedWithoutRepair(t *testing.T) {
 	indexedInitial := `[{"prior_index":0,"status":"still_present","evidence":"first still broken"},{"prior_index":1,"status":"still_present","evidence":"second still broken"}]`
-	indexedRepaired := `[{"prior_index":0,"status":"fixed","evidence":"repair claims first is fixed"},{"prior_index":1,"status":"fixed","evidence":"repair claims second is fixed"}]`
 	indexlessInitial := `[{"path":"b.go","line":1,"status":"still_present","evidence":"first still broken"},{"path":"b.go","line":3,"status":"still_present","evidence":"second still broken"}]`
-	indexlessRepaired := `[{"path":"b.go","line":1,"status":"fixed","evidence":"repair claims first is fixed"},{"path":"b.go","line":3,"status":"fixed","evidence":"repair claims second is fixed"}]`
 	for _, tc := range []struct {
-		name     string
-		initial  string
-		repaired string
+		name    string
+		initial string
 	}{
-		{"indexed", indexedInitial, indexedRepaired},
-		{"indexless positional", indexlessInitial, indexlessRepaired},
+		{"indexed", indexedInitial},
+		{"indexless positional", indexlessInitial},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n" +
@@ -188,34 +254,31 @@ echo "$n" > "` + countFile + `"
 echo "$@" > "` + logDir + `/args-$n"
 if [ "$n" = "1" ]; then
   echo '{"summary":"fresh pass is clean","comments":[]}'
-elif [ "$n" = "2" ]; then
-  echo '{"prior_findings_status":` + tc.initial + `,"additional_comments":[{"prior_index":0,"path":"b.go","line":1,"severity":"high","body":"first blocker remains unhandled","code_anchor":"package main"},{"prior_index":1,"path":"missing.go","line":1,"severity":"high","body":"second blocker at a hallucinated location","code_anchor":"missing"}]}'
 else
-  echo '{"prior_findings_status":` + tc.repaired + `,"additional_comments":[]}'
+  echo '{"prior_findings_status":` + tc.initial + `,"additional_comments":[{"prior_index":0,"path":"b.go","line":1,"severity":"high","body":"first blocker remains unhandled","code_anchor":"package main"},{"prior_index":1,"path":"missing.go","line":1,"severity":"high","body":"second blocker at a hallucinated location","code_anchor":"missing"}]}'
 fi
 `
 			state, body, _, rows := fixtureReviewRunFull(t,
 				`[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`,
-				out, "delivery-reconcile-retraction-"+tc.name, func(cfg *config.Config) { cfg.CrushMaxRetries = 1 })
+				out, "delivery-reconcile-invalid-extra-"+tc.name, func(cfg *config.Config) { cfg.CrushMaxRetries = 1 })
 			if state != "COMMENT" {
-				t.Fatalf("retracted reconciliation did not downgrade to comment: state=%q body=%s", state, body)
+				t.Fatalf("invalid reconciliation extra did not downgrade to comment: state=%q body=%s", state, body)
 			}
 			if strings.Contains(body, "<!-- elyoraa-verdict -->") {
-				t.Fatal("verdict marker emitted after reconciliation retraction")
+				t.Fatal("verdict marker emitted for invalid reconciliation extra")
 			}
 			if !strings.Contains(body, "Previous findings could not be re-verified") {
 				t.Fatalf("reconciliation_unavailable note missing: %s", body)
 			}
 			if len(rows) == 0 || rows[0].EvidenceComplete {
-				t.Fatalf("retracted reconciliation recorded as evidence-complete: %+v", rows)
+				t.Fatalf("invalid reconciliation extra recorded as evidence-complete: %+v", rows)
 			}
 			count, _ := os.ReadFile(countFile)
-			if strings.TrimSpace(string(count)) != "3" {
-				t.Fatalf("expected fresh pass, invalid reconcile, and repair attempt; count=%q", count)
+			if strings.TrimSpace(string(count)) != "2" {
+				t.Fatalf("invalid extra invoked a repair attempt; count=%q", count)
 			}
-			args3, _ := os.ReadFile(filepath.Join(logDir, "args-3"))
-			if !strings.Contains(string(args3), "--continue") {
-				t.Fatalf("winning repair did not resume with --continue: %q", args3)
+			if _, err := os.Stat(filepath.Join(logDir, "args-3")); !os.IsNotExist(err) {
+				t.Fatalf("phase 2 continuation ran for an invalid extra: %v", err)
 			}
 		})
 	}
@@ -334,6 +397,58 @@ fi
 	}
 }
 
+// Coordinate coverage is side-aware: a blocker on the new RIGHT line is
+// different diff evidence from an unrelated comment on the deleted LEFT line,
+// even when both happen to carry the same line number.
+func TestPriorFindingCoverageRequiresMatchingDiffSide(t *testing.T) {
+	round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n" +
+		"**HIGH** — right-side blocker\n\nFile: `b.go` (reported line 3; not inline-anchored)\n\nright-side blocker details\n"
+	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
+	}
+	fixtureReviewsGET.Store(&reviewsHandler)
+	defer fixtureReviewsGET.Store(nil)
+
+	countFile := filepath.Join(t.TempDir(), "n")
+	out := `n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "` + countFile + `"
+if [ "$n" -ge 2 ]; then
+  echo '{"prior_findings_status":[{"prior_index":0,"path":"b.go","line":3,"side":"RIGHT","status":"still_present","evidence":"the defect remains on the new side"}],"additional_comments":[]}'
+else
+  echo '{"summary":"fresh pass found a different left-side issue","comments":[{"path":"b.go","line":3,"side":"LEFT","severity":"high","body":"unrelated deleted-side blocker","code_anchor":"old line 3"}]}'
+fi
+`
+	state, body, _ := fixtureReviewRunInline(t,
+		`[{"filename":"b.go","additions":1,"deletions":1,"patch":"@@ -1,5 +1,5 @@\n package main\n line2\n-old line 3\n+new line 3\n line4\n line5"}]`,
+		out, "delivery-side-aware-coordinate-coverage", nil)
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("unrelated left-side blocker did not reject: state=%q body=%s", state, body)
+	}
+	if !strings.Contains(body, github.HistoryIncompleteMarker) {
+		t.Fatalf("opposite-side line satisfied coordinate coverage: %s", body)
+	}
+	if !strings.Contains(body, "Previous findings could not be re-verified") {
+		t.Fatalf("reconciliation_unavailable note missing: %s", body)
+	}
+}
+
+func TestCurrentSideOverridesPriorSideInCoverage(t *testing.T) {
+	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "a.go", Line: 1, Side: "RIGHT", Body: "**HIGH**: prior blocker"}}}
+	pf := domain.PriorFindingStatus{Path: "a.go", Line: 1, Side: "RIGHT", Status: "still_present"}
+	locations := testLocationPlan(domain.Comment{Path: "a.go", Line: 3, Side: "LEFT", Severity: "high", Body: "same blocker on the deleted side"})
+	coverage := newReconciliationCoverage(nil)
+	coverage.setCurrent(0, "a.go", 3, "LEFT")
+	if !priorFindingCommentSurvives(locations, 0, pf, domain.RepoConfig{}, prev, coverage) {
+		t.Fatal("phase 2 current LEFT side did not govern coordinate coverage")
+	}
+	coverage = newReconciliationCoverage(nil)
+	coverage.setCurrent(0, "a.go", 3, "RIGHT")
+	if priorFindingCommentSurvives(locations, 0, pf, domain.RepoConfig{}, prev, coverage) {
+		t.Fatal("LEFT-side evidence satisfied a phase 2 current RIGHT coordinate")
+	}
+}
+
 // A LOW note at the prior location is advisory evidence, not a blocking
 // rediscovery of a HIGH prior. An unrelated HIGH elsewhere cannot satisfy it
 // either, so reconciliation must degrade fail-closed.
@@ -371,26 +486,20 @@ func TestValidateReconcileOutputRejectsNullAndEmpty(t *testing.T) {
 	}
 }
 
-// Phase 2 additional comments are validated inside the output validator, so a
-// hallucinated location gets the same bounded session-resumed format repair as
-// malformed JSON instead of degrading reconciliation immediately.
-func TestReconcileInvalidExtraUsesFormatRepair(t *testing.T) {
+// Phase 2 extra locations are evidence validation, not output-format
+// validation. They are checked after the winning run and fail closed without
+// spending a continuation that could re-litigate the reconciliation itself.
+func TestReconcileInvalidExtraDoesNotTriggerFormatRepair(t *testing.T) {
 	worktree := t.TempDir()
 	countFile := filepath.Join(t.TempDir(), "n")
-	logDir := t.TempDir()
 	script := `#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo crush-test; exit 0; fi
 n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "` + countFile + `"
-echo "$@" > "` + logDir + `/args-$n"
 cat >/dev/null
-if [ "$n" = "1" ]; then
-  echo '{"prior_findings_status":[{"prior_index":0,"status":"still_present","evidence":"still broken"}],"additional_comments":[{"prior_index":0,"path":"hallucinated.go","line":1,"severity":"high","body":"bad location"}]}'
-else
-  echo '{"prior_findings_status":[{"prior_index":0,"status":"still_present","evidence":"still broken"}],"additional_comments":[{"prior_index":0,"path":"store.go","line":9,"severity":"high","body":"prior blocker still present","code_anchor":"commit()"}]}'
-fi
+echo '{"prior_findings_status":[{"prior_index":0,"status":"still_present","evidence":"still broken"}],"additional_comments":[{"prior_index":0,"path":"hallucinated.go","line":1,"severity":"high","body":"bad location"}]}'
 `
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
@@ -402,20 +511,15 @@ fi
 	prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "store.go", Line: 9, Body: "old"}}}
 	review := &domain.Output{}
 	observation := queue.ReviewAttempt{}
-	var coverage *reconciliationCoverage
-	if ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, domain.RepoConfig{}, review, nil, "", &observation, &coverage); !ok {
-		t.Fatal("reconcile did not recover through the format-repair retry")
+	if ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, domain.RepoConfig{}, review, nil, "", &observation); ok {
+		t.Fatal("reconcile accepted an invalid additional-comment location")
 	}
 	count, _ := os.ReadFile(countFile)
-	if strings.TrimSpace(string(count)) != "2" {
-		t.Fatalf("reconcile attempts = %q, want exactly one repair retry", count)
+	if strings.TrimSpace(string(count)) != "1" {
+		t.Fatalf("invalid extra invoked a repair retry; attempts=%q", count)
 	}
-	args2, _ := os.ReadFile(filepath.Join(logDir, "args-2"))
-	if !strings.Contains(string(args2), "--continue") {
-		t.Fatalf("format repair did not resume the phase 2 session: %q", args2)
-	}
-	if len(review.Comments) != 1 || review.Comments[0].Path != "store.go" {
-		t.Fatalf("repaired still-present finding not merged: %+v", review.Comments)
+	if len(review.PriorFindings) != 1 || review.PriorFindings[0].Status != "unclear" {
+		t.Fatalf("invalid extra did not fail closed to unclear: %+v", review.PriorFindings)
 	}
 }
 
@@ -449,6 +553,63 @@ echo '{"prior_findings_status":[{"prior_index":0,"status":"fixed","evidence":"gu
 	}
 	if strings.Contains(string(prompt), "`store.go:3` [high]") {
 		t.Fatalf("pre-relocation raw coordinate leaked into phase 2 prompt: %s", prompt)
+	}
+}
+
+// Empty reconcile envelopes are output-format failures, so they still use
+// the bounded session-resumed repair path. This covers both JSON null and an
+// empty object; neither is evidence about the prior findings.
+func TestReconcileEmptyOutputUsesFormatRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		empty string
+	}{
+		{"null", "```json\nnull\n```"},
+		{"empty object", "{}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worktree := t.TempDir()
+			countFile := filepath.Join(t.TempDir(), "n")
+			logDir := t.TempDir()
+			script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo crush-test; exit 0; fi
+n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "` + countFile + `"
+echo "$@" > "` + logDir + `/args-$n"
+cat >/dev/null
+if [ "$n" = "1" ]; then
+  cat <<'EOF'
+` + tc.empty + `
+EOF
+else
+  echo '{"prior_findings_status":[{"prior_index":0,"status":"fixed","evidence":"guard now handles it"}],"additional_comments":[]}'
+fi
+`
+			bin, dir := writeFakeCrush(t, script)
+			r := testCrushUsecase(bin, dir)
+			r.cfg.PromptsDir = "../../prompts"
+			j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, BaseSHA: strings.Repeat("0", 40), HeadSHA: strings.Repeat("1", 40)}
+			pr := &github.PRInfo{Files: []*github.FileInfo{{Path: "store.go", Patch: "@@ -8,2 +8,2 @@\n old\n-rollback()\n+commit()"}}}
+			prev := &github.PreviousReview{Findings: []github.PriorFinding{{Path: "store.go", Line: 9, Body: "old"}}}
+			review := &domain.Output{}
+			observation := queue.ReviewAttempt{}
+			if ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, domain.RepoConfig{}, review, nil, "", &observation); !ok {
+				t.Fatal("reconcile did not recover an empty output through format repair")
+			}
+			count, _ := os.ReadFile(countFile)
+			if strings.TrimSpace(string(count)) != "2" {
+				t.Fatalf("empty reconcile output attempts = %q, want one repair retry", count)
+			}
+			args2, _ := os.ReadFile(filepath.Join(logDir, "args-2"))
+			if !strings.Contains(string(args2), "--continue") {
+				t.Fatalf("empty-output repair did not resume the phase 2 session: %q", args2)
+			}
+			if len(review.PriorFindings) != 1 || review.PriorFindings[0].Status != "fixed" {
+				t.Fatalf("repaired reconcile output not merged: %+v", review.PriorFindings)
+			}
+		})
 	}
 }
 

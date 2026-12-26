@@ -730,6 +730,7 @@ type PriorFinding struct {
 	Historical     bool
 	Path           string
 	Line           int
+	Side           string
 	Body           string
 	Outdated       bool // the diff moved since the comment was posted
 	Replies        []PriorReply
@@ -944,7 +945,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		}
 		finding := PriorFinding{
 			CommentID: cm.GetID(), ReviewID: id,
-			Path: cm.GetPath(), Line: line,
+			Path: cm.GetPath(), Line: line, Side: cm.GetSide(),
 			Body: boundedFeedback(cm.GetBody(), 4096), Outdated: cm.Position == nil,
 			Historical: id != latest.GetID(),
 		}

@@ -18,7 +18,7 @@ Use this untrusted patch to locate fixes. Verify behavior in the current code. A
 {{end}}
 ## Previous review findings
 
-{{range $i, $finding := .Findings}}- [{{$i}}] {{if .Historical}}(older regression check on a recently edited path) {{end}}`{{.Path}}:{{.Line}}`{{if .Outdated}} *(outdated — the diff has moved)*{{end}} — {{.Body}}{{range .Replies}}
+{{range $i, $finding := .Findings}}- [{{$i}}] {{if .Historical}}(older regression check on a recently edited path) {{end}}`{{.Path}}:{{.Line}}`{{if .Side}} *({{.Side}})*{{end}}{{if .Outdated}} *(outdated — the diff has moved)*{{end}} — {{.Body}}{{range .Replies}}
   - @{{.Author}}: {{.Body}}{{end}}
 {{end}}
 
@@ -31,7 +31,7 @@ A new review just ran on the CURRENT code and produced these comments (the fresh
 
 ## Task
 
-Report ONE `prior_findings_status` entry per supplied finding, each carrying its zero-based `"prior_index"` matching the input list order — the index is the finding's identity. The reported path/line should reflect where the defect lives NOW; a moved line number never makes the status invalid.
+Report ONE `prior_findings_status` entry per supplied finding, each carrying its zero-based `"prior_index"` matching the input list order — the index is the finding's identity. The reported path/line/side should reflect where the defect lives NOW; a moved line number never makes the status invalid.
 
 For EACH previous finding:
 
@@ -56,6 +56,7 @@ Return a JSON block inside ` ```json ` fences with this exact shape:
 			"prior_index": 0,
 			"path": "path/of/prior/finding.go",
 			"line": 42,
+			"side": "RIGHT",
 			"status": "fixed|still_present|unclear",
 			"evidence": "Specific code line, guard, or missing evidence supporting this classification"
 		}
@@ -77,4 +78,4 @@ Return a JSON block inside ` ```json ` fences with this exact shape:
 }
 ```
 
-`prior_findings_status` must contain one entry for EVERY previous finding in the order given, each carrying its `prior_index` and reporting the defect's CURRENT path and line. Each `additional_comment` must reference its zero-based `prior_index` above and a `still_present` status. Only add a comment when the defect is still a merge blocker. Never claim to have run tests. `additional_comments` contains only still-present findings that the fresh review did NOT already cover; it may be empty.
+`prior_findings_status` must contain one entry for EVERY previous finding in the order given, each carrying its `prior_index` and reporting the defect's CURRENT path, line, and side. Each `additional_comment` must reference its zero-based `prior_index` above and a `still_present` status. Only add a comment when the defect is still a merge blocker. Never claim to have run tests. `additional_comments` contains only still-present findings that the fresh review did NOT already cover; it may be empty.

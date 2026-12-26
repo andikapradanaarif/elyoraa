@@ -1,11 +1,13 @@
 package usecase
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -286,9 +288,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 	}
 
-	gitBinary := gitBinaryDiffPaths(ctx, worktree, effectiveBaseSHA(prInfo, &j), j.HeadSHA)
+	gitBinary, gitBinaryOK := gitBinaryDiffPaths(ctx, worktree, effectiveBaseSHA(prInfo, &j), j.HeadSHA)
 	for _, f := range prInfo.Files {
-		if gitBinary[f.Path] {
+		if gitBinary[f.Path] || (!gitBinaryOK && f.Patch == "") {
+			// When Git itself cannot classify a real worktree, an empty patch is
+			// unverified content rather than evidence of a text/binary-free diff.
 			f.Binary = true
 		}
 	}
@@ -1913,26 +1917,78 @@ func dedupeResolvedLocationPlan(plan locationPlan, comments []domain.Comment) (l
 }
 
 // gitBinaryDiffPaths returns the paths Git itself classifies as binary in
-// this pinned diff. Numstat uses "-\t-\t" for binary entries; -z keeps
-// filenames unquoted so tabs and newlines cannot misparse. Git failure or a
-// non-git fixture yields an empty set, leaving extension detection as the
-// fallback.
-func gitBinaryDiffPaths(ctx context.Context, worktree, baseSHA, headSHA string) map[string]bool {
+// this pinned diff, plus whether classification succeeded. Numstat uses
+// "-\t-\t" for binary entries; -z keeps filenames unquoted so tabs and
+// newlines cannot misparse. The stream is read entry by entry rather than
+// through the review tool's bounded output buffer: a large manifest must not
+// hide a binary file after the first 128 KiB. Non-git unit fixtures report
+// success with an empty set so their extension-based fallback still applies;
+// a git failure in a real worktree reports failure so callers fail closed.
+func gitBinaryDiffPaths(ctx context.Context, worktree, baseSHA, headSHA string) (map[string]bool, bool) {
 	binary := map[string]bool{}
+	if _, err := os.Stat(filepath.Join(worktree, ".git")); err != nil {
+		if os.IsNotExist(err) {
+			return binary, true
+		}
+		return binary, false
+	}
 	if !reviewSHA.MatchString(baseSHA) || !reviewSHA.MatchString(headSHA) {
-		return binary
+		return binary, false
 	}
-	repo := crushRepo{root: worktree}
-	out, err := repo.runReadOnlyGit(ctx, []string{"diff", "--no-renames", "--numstat", "-z", baseSHA + "..." + headSHA, "--"})
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	args := []string{
+		"--no-pager",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "diff.external=",
+		"-C", worktree,
+		"diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+		"--numstat", "-z", baseSHA + "..." + headSHA, "--",
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	isolateChildProcessGroup(cmd)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1"}
+	cmd.WaitDelay = time.Second
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return binary
+		return binary, false
 	}
-	for _, record := range strings.Split(out, "\x00") {
-		if path, ok := strings.CutPrefix(record, "-\t-\t"); ok && path != "" {
-			binary[path] = true
+	if err := cmd.Start(); err != nil {
+		return binary, false
+	}
+
+	reader := bufio.NewReader(stdout)
+	var parseErr error
+	for {
+		record, readErr := reader.ReadBytes('\x00')
+		if len(record) > 0 {
+			if record[len(record)-1] != 0 {
+				parseErr = errors.New("unterminated git numstat record")
+				break
+			}
+			record = record[:len(record)-1]
+			if path, ok := strings.CutPrefix(string(record), "-\t-\t"); ok && path != "" {
+				binary[path] = true
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			parseErr = readErr
+			break
 		}
 	}
-	return binary
+	if parseErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if parseErr != nil || waitErr != nil {
+		return binary, false
+	}
+	return binary, true
 }
 
 // binaryRenameIdentical reports whether a rename's content is provably
@@ -2842,26 +2898,6 @@ func validateReconcileOutput(out string) error {
 	return nil
 }
 
-// reconcileOutputValidator is the full phase 2 validation boundary: output
-// shape plus the same additional-comment schema/location checks phase 1 uses.
-// Keeping those checks here lets a formatting or anchoring slip use the single
-// session-resumed repair retry instead of degrading reconciliation outright.
-func reconcileOutputValidator(ctx context.Context, prInfo *github.PRInfo, worktree string) func(string) error {
-	return func(out string) error {
-		if err := validateReconcileOutput(out); err != nil {
-			return err
-		}
-		rec, err := parseReconcileOutput(out)
-		if err != nil {
-			return err
-		}
-		if !validReconcileExtras(ctx, prInfo, worktree, rec) {
-			return errors.New("additional_comments failed schema or location validation")
-		}
-		return nil
-	}
-}
-
 // enforceReconciliationAccounting keeps the published output honest after
 // phase 2. Fail closed on an unaccounted still-present blocker: when the
 // reconcile pass reports a prior finding as still present but its finding does
@@ -2920,6 +2956,13 @@ func priorFindingCommentSurvives(locations locationPlan, index int, pf domain.Pr
 	if coverage != nil {
 		entry, hasEntry = coverage.entries[index]
 	}
+	expectedSide := normalizedDiffSide(pf.Side)
+	if prev != nil && index < len(prev.Findings) {
+		expectedSide = normalizedDiffSide(prev.Findings[index].Side)
+	}
+	if hasEntry && entry.currentSide != "" {
+		expectedSide = normalizedDiffSide(entry.currentSide)
+	}
 	for _, item := range locations.All {
 		if item.Result != locExactInline && item.Result != locVerifiedRelocatedInline && item.Result != locVerifiedSummaryOnly {
 			continue
@@ -2929,6 +2972,9 @@ func priorFindingCommentSurvives(locations locationPlan, index int, pf domain.Pr
 		}
 		if hasEntry && entry.hasComment && sameComment(item.Original, entry.comment) {
 			return true
+		}
+		if normalizedDiffSide(item.Resolved.Side) != expectedSide {
+			continue
 		}
 		canonPath := coverage.canonical(item.Resolved.Path)
 		if hasEntry && entry.currentPath != "" && entry.currentLine > 0 {
@@ -3061,7 +3107,7 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 
 	markUnclear := func() {
 		for _, f := range prev.Findings {
-			review.PriorFindings = append(review.PriorFindings, domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"})
+			review.PriorFindings = append(review.PriorFindings, domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Side: f.Side, Status: "unclear"})
 		}
 	}
 
@@ -3074,33 +3120,11 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		return false
 	}
 
-	// A session-resumed repair is allowed to fix formatting, not to retract a
-	// blocking still-present verdict it already reported. Track the claim on
-	// every parseable attempt — including the invalid output that triggers the
-	// repair — then require the winning output to keep or explicitly re-verify
-	// it as still present. Omission or a flip to fixed degrades reconciliation
-	// instead of silently clearing the prior blocker.
-	stillPresentClaims := map[int]bool{}
-	var files []*github.FileInfo
-	if prInfo != nil {
-		files = prInfo.Files
-	}
-	validate := func(out string) error {
-		if rec, perr := parseReconcileOutput(out); perr == nil {
-			for i, resolved := range resolvePriorStatuses(prev, rec, files) {
-				if resolved.Status == "still_present" && priorFindingBlocking(rc, prev.Findings[i].Body) {
-					stillPresentClaims[i] = true
-				}
-			}
-		}
-		return reconcileOutputValidator(ctx, prInfo, worktree)(out)
-	}
-
 	// Phase 2 telemetry is token accounting only: ModelMS/Tries/ModelTriesMS
 	// belong to the fresh pass so calibration (Effort / ModelMS) measures
 	// discovery, while RecheckMS already tracks phase 2 wall time.
 	recheckObs := &queue.ReviewAttempt{}
-	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, validate, prInfo, recheckObs)
+	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, validateReconcileOutput, prInfo, recheckObs)
 	observation.InputTokens += recheckObs.InputTokens
 	observation.OutputTokens += recheckObs.OutputTokens
 	observation.ToolCalls += recheckObs.ToolCalls
@@ -3131,12 +3155,6 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		markUnclear()
 		return false
 	}
-	if reconcileRetractedStillPresent(prev, rec, files, stillPresentClaims) {
-		slog.Warn("reconcile format repair retracted a still-present blocker", "job", j.JobKey)
-		markUnclear()
-		return false
-	}
-
 	// Validate phase 2's candidate comments BEFORE merging: schema and
 	// location checks identical to phase 1. A failure degrades the whole
 	// reconciliation — silently dropping a malformed extra could lose a
@@ -3174,23 +3192,6 @@ func parseReconcileOutput(out string) (*reconcileOutput, error) {
 		return nil, err
 	}
 	return &rec, nil
-}
-
-// reconcileRetractedStillPresent reports whether the winning output dropped
-// or reclassified a blocking prior that an earlier attempt in the same repair
-// chain explicitly verified as still present. Format repair may repair
-// representation; it may not erase the reconciliation verdict itself.
-func reconcileRetractedStillPresent(prev *github.PreviousReview, rec *reconcileOutput, files []*github.FileInfo, claimed map[int]bool) bool {
-	if len(claimed) == 0 {
-		return false
-	}
-	resolved := resolvePriorStatuses(prev, rec, files)
-	for i := range claimed {
-		if i >= len(resolved) || resolved[i].Status != "still_present" {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string) (string, error) {

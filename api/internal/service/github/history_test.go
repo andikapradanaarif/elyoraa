@@ -27,7 +27,7 @@ func TestReviewHistoryNewestFirst(t *testing.T) {
 				t.Error("oldest first")
 			}
 			fmt.Fprint(w, `[{"id":12,"in_reply_to_id":11,"user":{"login":"alice"},"body":"reply"},
-        {"id":11,"pull_request_review_id":2,"user":{"login":"elyoraa[bot]"},"path":"b","line":6,"body":"new"},
+        {"id":11,"pull_request_review_id":2,"user":{"login":"elyoraa[bot]"},"path":"b","line":6,"side":"LEFT","body":"new"},
         {"id":10,"pull_request_review_id":1,"user":{"login":"elyoraa[bot]"},"path":"a","original_line":5,"body":"old"}]`)
 		default:
 			t.Errorf("unexpected URL %s", r.URL)
@@ -43,6 +43,9 @@ func TestReviewHistoryNewestFirst(t *testing.T) {
 	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 30)
 	if err != nil || prev == nil || prev.FirstHead != "initial" || prev.FirstBody != "baseline" || prev.CommitID != "latest" || len(prev.Findings) != 1 || len(prev.Findings[0].Replies) != 1 || len(prev.Older) != 1 || !prev.Older[0].Historical || prev.Older[0].Line != 5 {
 		t.Fatalf("history %+v error %v", prev, err)
+	}
+	if prev.Findings[0].Side != "LEFT" {
+		t.Fatalf("inline finding side not preserved: %+v", prev.Findings[0])
 	}
 	if len(prev.Rounds) != 2 || prev.Rounds[0].Head != "latest" || !prev.Rounds[0].Paths["b"] || prev.Rounds[0].Paths["a"] || !prev.Rounds[1].Paths["a"] {
 		t.Fatalf("wrong revision paths: %+v", prev.Rounds)

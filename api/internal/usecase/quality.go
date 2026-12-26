@@ -28,6 +28,7 @@ type reconciliationCoverage struct {
 type reconciledPriorCoverage struct {
 	currentPath string
 	currentLine int
+	currentSide string
 	comment     domain.Comment
 	hasComment  bool
 }
@@ -51,12 +52,12 @@ func (c *reconciliationCoverage) canonical(path string) string {
 	return canonicalPathForManifest(path, c.byPath, c.renames)
 }
 
-func (c *reconciliationCoverage) setCurrent(index int, path string, line int) {
+func (c *reconciliationCoverage) setCurrent(index int, path string, line int, side string) {
 	if c == nil || path == "" || line <= 0 {
 		return
 	}
 	entry := c.entries[index]
-	entry.currentPath, entry.currentLine = path, line
+	entry.currentPath, entry.currentLine, entry.currentSide = path, line, side
 	c.entries[index] = entry
 }
 
@@ -69,11 +70,19 @@ func (c *reconciliationCoverage) setComment(index int, comment domain.Comment) {
 	c.entries[index] = entry
 }
 
+func normalizedDiffSide(side string) string {
+	if strings.EqualFold(strings.TrimSpace(side), "LEFT") {
+		return "LEFT"
+	}
+	return "RIGHT"
+}
+
 type resolvedPriorStatus struct {
 	Status       string
 	Evidence     string
 	ReportedPath string
 	ReportedLine int
+	ReportedSide string
 }
 
 // resolvePriorStatuses is the single status-resolution rule for phase 2:
@@ -132,7 +141,7 @@ func resolvePriorStatuses(prev *github.PreviousReview, rec *reconcileOutput, fil
 			continue
 		}
 		out[i].Status, out[i].Evidence = got.Status, got.Evidence
-		out[i].ReportedPath, out[i].ReportedLine = got.Path, got.Line
+		out[i].ReportedPath, out[i].ReportedLine, out[i].ReportedSide = got.Path, got.Line, got.Side
 		if out[i].Status == "fixed" && strings.TrimSpace(out[i].Evidence) == "" {
 			out[i].Status, out[i].Evidence = "unclear", ""
 		}
@@ -150,15 +159,14 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 	resolved := resolvePriorStatuses(prev, rec, files)
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
-		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: resolved[i].Status, Evidence: resolved[i].Evidence}
-		coverage.setCurrent(i, resolved[i].ReportedPath, resolved[i].ReportedLine)
+		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Side: f.Side, Status: resolved[i].Status, Evidence: resolved[i].Evidence}
+		coverage.setCurrent(i, resolved[i].ReportedPath, resolved[i].ReportedLine, resolved[i].ReportedSide)
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
-		// The reconcile output validator normally rejects invalid extras so
-		// they earn the bounded format-repair retry. This remains defensive for
-		// direct uses of the merge helper.
+		// Post-run reconcile validation normally rejects invalid extras before
+		// this merge. This remains defensive for direct uses of the merge helper.
 		if findingSemantics(extra.Comment) != "" {
 			continue
 		}
@@ -183,15 +191,9 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 		}
 		collides := false
 		collisionIdx := -1
-		commentSide := func(side string) string {
-			if strings.EqualFold(strings.TrimSpace(side), "LEFT") {
-				return "LEFT"
-			}
-			return "RIGHT"
-		}
 		for idx, c := range review.Comments {
 			if canonicalPathForManifest(c.Path, byPath, renames) != canonicalPathForManifest(extra.Path, byPath, renames) ||
-				commentSide(c.Side) != commentSide(extra.Side) ||
+				normalizedDiffSide(c.Side) != normalizedDiffSide(extra.Side) ||
 				c.Line != extra.Line || normalizeCause(c.Body) != normalizeCause(extra.Body) {
 				continue
 			}
