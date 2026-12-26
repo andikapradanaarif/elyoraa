@@ -372,6 +372,9 @@ func containsUnnegated(body, kw string) bool {
 func keywordNegated(body string, pos int) bool {
 	start := max(0, pos-48)
 	prefix := body[start:pos]
+	if cut := strings.LastIndexAny(prefix, "\n.!?;"); cut >= 0 {
+		prefix = prefix[cut+1:]
+	}
 	for _, neg := range []string{"don't", "do not", "dont", "never", "not "} {
 		if strings.Contains(prefix, neg) {
 			return true

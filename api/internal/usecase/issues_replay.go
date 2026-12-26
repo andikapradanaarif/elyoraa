@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,30 @@ import (
 
 func fingerprint(parts ...string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00"))))
+}
+
+func issuePendingLease(deliveryID string, commentTimeout time.Duration) string {
+	lease := max(2*commentTimeout, 2*time.Minute)
+	return fmt.Sprintf("pending:%s:%d", deliveryID, time.Now().Add(lease).Unix())
+}
+
+func issueOperationPending(value string) bool {
+	return value == "" || strings.HasPrefix(value, "pending:")
+}
+
+func issuePendingRecoverable(value string, now time.Time) bool {
+	if value == "" || value == "pending:abandoned" {
+		return true
+	}
+	if !strings.HasPrefix(value, "pending:") {
+		return false
+	}
+	cut := strings.LastIndex(value, ":")
+	if cut < 0 || cut+1 == len(value) {
+		return false
+	}
+	expiry, err := strconv.ParseInt(value[cut+1:], 10, 64)
+	return err == nil && expiry <= now.Unix()
 }
 
 // Freeze the first authorized batch for a delivery before any external write.
@@ -68,7 +93,7 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 	}
 	var resolved map[string]string
 	var links strings.Builder
-	create := func(p domain.ProposedIssue, id, marker string) (string, error) {
+	create := func(p domain.ProposedIssue, id, marker, pending string) (string, error) {
 		if resolved == nil {
 			resolved = r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
 		}
@@ -88,8 +113,17 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 			// deadlocked forever; timeouts, 408s and 5xx stay pending for
 			// marker reconciliation because the write may have committed.
 			release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			if releaseErr := journal.Release(release, id); releaseErr != nil {
+			if releaseErr := journal.Release(release, id, pending); releaseErr != nil {
 				slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
+			}
+			cancel()
+		} else {
+			// The write may or may not have committed, but this worker is no
+			// longer actively trying. Mark only our own lease abandoned so a
+			// retry can reconcile immediately instead of waiting for expiry.
+			abandon, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if _, abandonErr := journal.CompareAndSwapPending(abandon, id, pending, "pending:abandoned"); abandonErr != nil {
+				slog.Warn("abandon unconfirmed issue operation", "operation", id, "job", j.JobKey, "error", abandonErr)
 			}
 			cancel()
 		}
@@ -105,24 +139,30 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 			}
 			return "", ctx.Err()
 		}
-		url, won, err := journal.Reserve(ctx, id, "")
+		pending := issuePendingLease(j.DeliveryID, r.cfg.CommentTimeout)
+		stored, won, err := journal.Reserve(ctx, id, pending)
+		var url string
 		if err == nil && won {
-			url, err = create(p, id, marker)
-		} else if err == nil && url == "" {
+			url, err = create(p, id, marker, pending)
+		} else if err == nil && issueOperationPending(stored) {
 			var found string
 			found, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)
 			if err == nil {
 				if found != "" {
 					url = found
-				} else {
-					// FindMarkedIssue scanned every page without error: absence is
-					// confirmed, not merely unknown. Adopt the pending reservation
-					// and re-create instead of deadlocking this title forever.
-					url, err = create(p, id, marker)
+				} else if issuePendingRecoverable(stored, time.Now()) {
+					// Absence was proven by a complete scan. Transfer the abandoned,
+					// legacy, or expired reservation atomically: only the single CAS
+					// winner may send another POST, while a live lease blocks retry.
+					var claimed bool
+					claimed, err = journal.CompareAndSwapPending(ctx, id, stored, pending)
+					if err == nil && claimed {
+						url, err = create(p, id, marker, pending)
+					}
 				}
 			}
 		} else if err == nil {
-			fmt.Fprintf(&links, "\n- %s — %s", url, p.Title)
+			fmt.Fprintf(&links, "\n- %s — %s", stored, p.Title)
 			continue
 		}
 		if err == nil && url != "" {

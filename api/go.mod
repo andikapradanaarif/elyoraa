@@ -8,7 +8,6 @@ require (
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/joho/godotenv v1.5.1
 	go.etcd.io/bbolt v1.3.10
-	golang.org/x/net v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

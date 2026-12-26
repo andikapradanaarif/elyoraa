@@ -105,6 +105,7 @@ func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 	for _, body := range []string{
 		"```text\n@elyoraa /accept\n```",
 		"`@elyoraa /accept`",
+		"``@elyoraa /accept``",
 		"@elyoraa don't /accept this yet",
 		"@elyoraa explain the /review handler",
 	} {
@@ -121,6 +122,14 @@ func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 		if got := mentionCommand(body, "elyoraa", false); got != want {
 			t.Fatalf("anchored command %q parsed as %q, want %q", body, got, want)
 		}
+	}
+
+	if got := mentionCommand("```@elyoraa /accept```\n@elyoraa /review", "elyoraa", false); got != "review" {
+		t.Fatalf("inline triple-backtick span swallowed the real mention: %q", got)
+	}
+	fourBackticks := "````text\n```\n@elyoraa /accept\n```\n````\n@elyoraa /review"
+	if got := mentionCommand(fourBackticks, "elyoraa", false); got != "review" {
+		t.Fatalf("four-backtick fence with inner triple fence parsed as %q", got)
 	}
 	if got := mentionCommand("elyoraa /review", "elyoraa", true); got != "review" {
 		t.Fatalf("bare-handle command parsed as %q", got)

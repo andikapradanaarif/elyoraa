@@ -107,6 +107,7 @@ func TestClassifyOversize(t *testing.T) {
 		{"negated create issues", "do not create issues", oversizePropose},
 		{"negated breakdown", "don't like this breakdown", oversizePropose},
 		{"affirmative breakdown", "yes, use this breakdown", oversizeCreate},
+		{"negation bounded to prior sentence", "It's not too big.\n@elyoraa go ahead and split it", oversizeCreate},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

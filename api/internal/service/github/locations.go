@@ -11,8 +11,6 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/net/http2"
-
 	go_github "github.com/google/go-github/v88/github"
 )
 
@@ -160,11 +158,11 @@ func ClassifyPublicationError(err error) string {
 	var netErr net.Error
 	var syntaxErr *json.SyntaxError
 	var decodeErr *json.UnmarshalTypeError
-	var streamErr http2.StreamError
-	var goAwayErr http2.GoAwayError
+	transportMsg := strings.ToLower(err.Error())
 	if errors.As(err, &netErr) || errors.As(err, &syntaxErr) || errors.As(err, &decodeErr) ||
-		errors.As(err, &streamErr) || errors.As(err, &goAwayErr) ||
-		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) ||
+		strings.Contains(transportMsg, "stream error:") || strings.Contains(transportMsg, "http2:") ||
+		strings.Contains(transportMsg, "goaway") || strings.Contains(transportMsg, "broken pipe") {
 		return PubErrUncertain
 	}
 	var rlErr *go_github.RateLimitError

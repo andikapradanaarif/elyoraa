@@ -187,15 +187,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	ctx, cancel := context.WithTimeout(jobCtx, r.jobTimeout(&j))
 	defer cancel()
 
-	// Registration and repo policy are intake invariants for every job type,
-	// not just the PR-review path. A repo removed or disabled after enqueue
-	// must not run issue analysis, respond dispatch, or an accepted split.
-	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
-	switch {
-	case r.cache != nil && !r.cache.Registered(j.Owner, j.Repo):
+	// Registration is an intake invariant for every job type. Enabled policy
+	// is deliberately checked only after refreshing the default branch below:
+	// a stale bare HEAD must not keep a re-enabled repo disabled forever.
+	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
-	case !repoEnabled(rc):
-		return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 	}
 	if j.IsIssue() {
 		return r.processIssue(ctx, &j)
@@ -216,6 +212,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return 0, err
 	}
 	if j.IsSplit() && j.SplitCreate {
+		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
+			return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
+		}
 		err := r.acceptProposal(ctx, &j)
 		if errors.Is(err, queue.ErrProposalChanged) {
 			_ = r.publishResult(ctx, j, "The proposal is no longer current. Request a new split before accepting.")
@@ -306,7 +305,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 	}
 
-	rc = loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
+	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
 	if !repoEnabled(rc) {
 		// Policy disabled the repo after the job enqueued — mirror the
 		// unregistered skip and clear the pending note without posting further.
@@ -1394,6 +1393,33 @@ func (r *ReviewUsecase) markFailed(ctx context.Context, j domain.Review, msg str
 // from the issue text alone and mentions that the repo isn't available.
 func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (attempts int, err error) {
 	attempts = 1
+
+	// Try to refresh the default branch before reading repo policy. The policy
+	// check must happen after this fetch attempt: otherwise a stale disabled
+	// bare HEAD can permanently hide a repo that has since been re-enabled.
+	workdir := ""
+	var cleanup func()
+	repoAvailable := false
+	token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
+	var fetchErr error
+	if r.cache != nil {
+		if tokenErr == nil {
+			fetchErr = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
+		}
+		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
+			return attempts, r.skipUnavailableRepo(ctx, j, "repo disabled")
+		}
+		if tokenErr == nil && fetchErr == nil {
+			// Use the default branch HEAD as the worktree base.
+			wt, cl, wtErr := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, "HEAD")
+			if wtErr == nil {
+				workdir = wt
+				cleanup = cl
+				repoAvailable = true
+			}
+		}
+	}
+
 	body := pendingBody(j, jobBudget(r.cfg, *j))
 	if j.PendingCommentID != 0 {
 		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
@@ -1407,25 +1433,6 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 			slog.Warn("failed to post pending comment", "error", err)
 		} else {
 			j.PendingCommentID = commentID
-		}
-	}
-
-	// Try to get a worktree so Crush can search the repo code.
-	// If the repo isn't cloned, fall back to a temp dir and tell Crush.
-	workdir := ""
-	var cleanup func()
-	repoAvailable := false
-
-	token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
-	if tokenErr == nil {
-		if fetchErr := r.cache.Fetch(ctx, j.Owner, j.Repo, token); fetchErr == nil {
-			// Use the default branch HEAD as the worktree base.
-			wt, cl, wtErr := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, "HEAD")
-			if wtErr == nil {
-				workdir = wt
-				cleanup = cl
-				repoAvailable = true
-			}
 		}
 	}
 

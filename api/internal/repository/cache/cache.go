@@ -459,6 +459,17 @@ func (c *Cache) AddWorktree(ctx context.Context, owner, repo string, prNumber in
 		defer unlock()
 		release, err := c.repoLock(context.Background(), bare)
 		if err != nil {
+			// The git removal must be retried by the sweeper, but this process's
+			// liveness flock belongs to cleanup either way. Leaving it in
+			// activeWts (and the FD open) leaks the descriptor for the process's
+			// lifetime and falsely marks the orphan as actively used.
+			c.mu.Lock()
+			lockFile := c.activeWts[worktreePath]
+			delete(c.activeWts, worktreePath)
+			c.mu.Unlock()
+			if lockFile != nil {
+				unlockWorktreeFile(lockFile, worktreePath)
+			}
 			slog.Warn("worktree cleanup could not acquire repository lock", "worktree", worktreePath, "error", err)
 			return
 		}

@@ -258,7 +258,7 @@ func (q *Queue) worker(ctx context.Context, id int) {
 				// Shutdown cancelled this worker before the drain finished. Deleting
 				// the durable row here would strand its visible "in progress" comment;
 				// leave the row claimed so the backend's restart/lease recovery runs it.
-				preserveClaimOnDrain = q.stopping.Load()
+				preserveClaimOnDrain = q.stopping.Load() && ctx.Err() != nil
 				if q.tracker != nil {
 					terminal(func(tctx context.Context) { q.tracker.Cancelled(tctx, j, attempts) })
 				}

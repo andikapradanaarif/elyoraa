@@ -244,7 +244,7 @@ func TestReplacementDelivery(t *testing.T) {
 func testFastWorkerLifecycle(t *testing.T, tr JobTracker) {
 	t.Helper()
 	ctx := t.Context()
-	base := time.Now()
+	base := time.Now().Truncate(time.Microsecond)
 	oldJob := testJob()
 	oldJob.EnqueuedAt = base
 	tr.Enqueued(ctx, oldJob)

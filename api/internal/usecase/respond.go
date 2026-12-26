@@ -237,6 +237,33 @@ func (r *ReviewUsecase) renderRespondPrompt(j *domain.Review, convo []Conversati
 func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (attempts int, err error) {
 	attempts = 1
 
+	// Optional worktree: PRs check out the head commit, issues use HEAD —
+	// same shape as processIssue. Refresh before reading enabled policy so a
+	// re-enabled repo is not stuck behind its stale bare HEAD.
+	workdir := ""
+	var cleanup func()
+	token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
+	var fetchErr error
+	if r.cache != nil {
+		if tokenErr == nil {
+			fetchErr = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
+		}
+		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
+			return attempts, r.skipUnavailableRepo(ctx, j, "repo disabled")
+		}
+		if tokenErr == nil && fetchErr == nil {
+			ref := j.HeadSHA
+			if ref == "" {
+				ref = "HEAD"
+			}
+			wt, cl, wtErr := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, ref)
+			if wtErr == nil {
+				workdir, cleanup = wt, cl
+				j.RepoAvailable = true
+			}
+		}
+	}
+
 	if j.PendingCommentID != 0 {
 		// Flip the enqueue-time "queued" comment to the running state.
 		r.updatePending(ctx, j, pendingText(j, jobBudget(r.cfg, *j)))
@@ -247,25 +274,6 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 		cancel()
 		if perr == nil {
 			j.PendingCommentID = id
-		}
-	}
-
-	// Optional worktree: PRs check out the head commit, issues use HEAD —
-	// same shape as processIssue.
-	workdir := ""
-	var cleanup func()
-	token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
-	if tokenErr == nil {
-		if fetchErr := r.cache.Fetch(ctx, j.Owner, j.Repo, token); fetchErr == nil {
-			ref := j.HeadSHA
-			if ref == "" {
-				ref = "HEAD"
-			}
-			wt, cl, wtErr := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, ref)
-			if wtErr == nil {
-				workdir, cleanup = wt, cl
-				j.RepoAvailable = true
-			}
 		}
 	}
 	if workdir == "" {

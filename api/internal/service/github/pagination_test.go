@@ -202,6 +202,34 @@ func TestBotHandleLeadingAtIsNormalized(t *testing.T) {
 	}
 }
 
+func TestFindMarkedIssueStopsNonAdvancingPagination(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch p {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/issues":
+			requests++
+			w.Header().Set("Link", `<https://api.github.com/issues?page=2>; rel="next"`)
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	c := newEnterpriseTestClient(t, server.URL)
+	url, err := c.FindMarkedIssue(t.Context(), 1, "o", "r", "elyoraa", "<!-- elyoraa-issue:missing -->")
+	if err != nil || url != "" {
+		t.Fatalf("missing marked issue = %q, %v", url, err)
+	}
+	if requests != 2 {
+		t.Fatalf("non-advancing pagination requests = %d, want 2", requests)
+	}
+}
+
 func TestListIssueCommentsResolvesNextOnlyPagination(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

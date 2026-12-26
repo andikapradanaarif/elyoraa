@@ -1483,7 +1483,7 @@ func (c *Client) FindMarkedIssue(ctx context.Context, installationID int64, owne
 				return item.GetHTMLURL(), nil
 			}
 		}
-		if resp.NextPage == 0 {
+		if resp == nil || resp.NextPage <= page {
 			break
 		}
 	}

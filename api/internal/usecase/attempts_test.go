@@ -123,6 +123,87 @@ func TestCreateIssuesRecreatesAfterConfirmedAbsence(t *testing.T) {
 	}
 }
 
+func TestConcurrentCreateIssuesLiveLeasePostsOnce(t *testing.T) {
+	postStarted := make(chan struct{})
+	allowPostReturn := make(chan struct{})
+	var postStartedOnce sync.Once
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/labels":
+			_, _ = fmt.Fprint(w, `[{"name":"bot"}]`)
+		case "/repos/o/r/issues":
+			if r.Method == "GET" {
+				_, _ = fmt.Fprint(w, `[]`)
+				return
+			}
+			attempt := posts.Add(1)
+			if attempt == 1 {
+				postStartedOnce.Do(func() { close(postStarted) })
+				select {
+				case <-allowPostReturn:
+				case <-time.After(3 * time.Second):
+				}
+			}
+			_, _ = fmt.Fprintf(w, `{"number":%d,"html_url":"https://example.com/%d"}`, attempt, attempt)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "bot"}, gh: fixtureClient(t, server.URL), q: queue.New(1, nil, nil, 3)}
+	base := domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, Type: "issue", PriorBotReply: true, TriggerAssociation: "OWNER"}
+	props := []domain.ProposedIssue{{Title: "Only once"}}
+	type result struct {
+		note string
+		err  error
+	}
+	firstCh := make(chan result, 1)
+	secondCh := make(chan result, 1)
+	first := base
+	first.DeliveryID = "first"
+	go func() {
+		note, err := r.createIssues(t.Context(), &first, props)
+		firstCh <- result{note, err}
+	}()
+	select {
+	case <-postStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first issue creation did not reach GitHub")
+	}
+	second := base
+	second.DeliveryID = "second"
+	go func() {
+		note, err := r.createIssues(t.Context(), &second, props)
+		secondCh <- result{note, err}
+	}()
+	var secondResult result
+	select {
+	case secondResult = <-secondCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second issue creation blocked behind the live lease")
+	}
+	close(allowPostReturn)
+	var firstResult result
+	select {
+	case firstResult = <-firstCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first issue creation did not finish")
+	}
+	if firstResult.err != nil || !strings.Contains(firstResult.note, "https://example.com/") {
+		t.Fatalf("first result note=%q err=%v", firstResult.note, firstResult.err)
+	}
+	if secondResult.err == nil || !strings.Contains(secondResult.note, "Could not confirm") {
+		t.Fatalf("second result note=%q err=%v", secondResult.note, secondResult.err)
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("issue create posts = %d, want exactly one", posts.Load())
+	}
+}
+
 func TestCreateIssuesPreservesPartialLinksOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
