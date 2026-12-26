@@ -129,11 +129,14 @@ func historyRate(history []queue.ReviewAttempt, baseline int) int {
 		if len(rates)+pressure == calibrationWindow {
 			break
 		}
-		if a.Truncated || a.PublicationReplayed || a.RecoveryModelCalls > 0 || !a.EvidenceComplete || a.Effort <= 0 || a.ModelMS <= 0 {
+		if a.Truncated || a.PublicationReplayed || a.RecoveryModelCalls > 0 || a.Effort <= 0 || a.ModelMS <= 0 {
 			continue
 		}
 		switch a.Outcome {
 		case "approved", "commented", "changes_requested":
+			if !a.EvidenceComplete {
+				continue
+			}
 			rates = append(rates, int(int64(a.Effort)*60000/a.ModelMS))
 		case "timeout":
 			// Only genuine budget/model timeouts provide valid right-censored

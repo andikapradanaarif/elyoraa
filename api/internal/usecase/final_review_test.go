@@ -74,7 +74,7 @@ func TestPublicationRedactionPreservesTrustedMarkers(t *testing.T) {
 		pemMaterial   = "MIIEpAIBAAKCAQEA7"
 		verdictMarker = "<!-- elyoraa-verdict -->"
 		sizeMarker    = "<!-- elyoraa-size-v1 false 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->"
-		pubMarker     = "<!-- elyoraa-pub:m1 -->"
+		pubMarker     = "<!-- elyoraa-pub:0123456789abcdef0123 -->"
 	)
 	validated := validatedReview{
 		output:  &domain.Output{},
@@ -185,9 +185,20 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 		BaseSHA: "base", BaseRef: "main", HeadSHA: "head",
 		Files: []*github.FileInfo{{Path: "a.go", Patch: "@@ -1 +1 @@\n-old\n+new"}},
 	}
-	pubMarker := "<!-- elyoraa-pub:m1 -->"
-	summaryFinding := domain.Comment{Path: "a.go", Line: 1, Severity: "medium", RootCause: "summary defect", Baseline: "b", Body: "summary-only finding", Verification: "v"}
-	inlineFinding := domain.Comment{Path: "a.go", Line: 1, Severity: "high", RootCause: "inline defect", Baseline: "b", Body: "inline finding", Verification: "v"}
+	pubMarker := "<!-- elyoraa-pub:0123456789abcdef0123 -->"
+	nestedMarker := "<!-<!-- elyoraa-x -->-elyoraa-history-incomplete -->"
+	summaryFinding := domain.Comment{
+		Path: "a.go", Line: 1, Severity: "medium",
+		RootCause: "summary defect " + github.HistoryIncompleteMarker,
+		Baseline:  "b " + nestedMarker, Body: "summary-only finding " + github.HistoryIncompleteMarker,
+		Verification: "v " + nestedMarker, RegressionTest: "rt " + github.HistoryIncompleteMarker,
+	}
+	inlineFinding := domain.Comment{
+		Path: "a.go", Line: 1, Severity: "high",
+		RootCause: "inline defect " + github.HistoryIncompleteMarker,
+		Baseline:  "b " + nestedMarker, Body: "inline finding " + github.HistoryIncompleteMarker,
+		Verification: "v " + nestedMarker, RegressionTest: "rt " + github.HistoryIncompleteMarker,
+	}
 	validated := validatedReview{
 		output:  &domain.Output{},
 		state:   "REQUEST_CHANGES",
@@ -218,6 +229,9 @@ func TestFallbackSingleFindingsSection(t *testing.T) {
 	// the SAME section.
 	if !strings.Contains(body, "summary-only finding") || !strings.Contains(body, "inline finding") {
 		t.Fatalf("fallback body missing findings:\n%s", body)
+	}
+	if strings.Contains(body, github.HistoryIncompleteMarker) || strings.Contains(body, "elyoraa-x") {
+		t.Fatalf("summary-finding protocol marker smuggling survived stripping:\n%s", body)
 	}
 	findingsAt := strings.Index(body, heading)
 	followupsAt := strings.Index(body, "### Suggested follow-up issues")
@@ -301,7 +315,7 @@ func TestPublicationBudgetPreservesAllSummaryFindings(t *testing.T) {
 		target:  *j,
 	}
 	validated.locations.Summary = findings
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:0123456789abcdef0123 -->", "", false); err != nil {
 		t.Fatalf("publication failed: %v", err)
 	}
 	mu.Lock()
@@ -318,7 +332,7 @@ func TestPublicationBudgetPreservesAllSummaryFindings(t *testing.T) {
 			t.Fatalf("summary finding %d clipped or lost", i)
 		}
 	}
-	if !strings.Contains(body, "<!-- elyoraa-pub:m1 -->") {
+	if !strings.Contains(body, "<!-- elyoraa-pub:0123456789abcdef0123 -->") {
 		t.Fatal("publication marker lost")
 	}
 }
@@ -385,7 +399,7 @@ func TestSummaryOverflowKeepsBlockersAndDiscloses(t *testing.T) {
 		target:  *j,
 	}
 	validated.locations.Summary = findings
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:0123456789abcdef0123 -->", "", false); err != nil {
 		t.Fatalf("publication failed: %v", err)
 	}
 	mu.Lock()
@@ -410,7 +424,7 @@ func TestSummaryOverflowKeepsBlockersAndDiscloses(t *testing.T) {
 	if strings.Contains(body, github.HistoryIncompleteMarker) {
 		t.Fatal("omission must use the stronger findings-omitted admission, not the walkable history marker")
 	}
-	if !strings.HasSuffix(strings.TrimSpace(body), "<!-- elyoraa-pub:m1 -->") {
+	if !strings.HasSuffix(strings.TrimSpace(body), "<!-- elyoraa-pub:0123456789abcdef0123 -->") {
 		t.Fatal("publication marker not terminal")
 	}
 }
@@ -468,7 +482,7 @@ func TestOversizedFindingSkippedSmallerBlockerSurvives(t *testing.T) {
 		{Path: "small.go", Line: 1, Severity: "high", Verification: "proof",
 			Body: "SHORT-BLOCKER — nil dereference in handler"},
 	}
-	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:m1 -->", "", false); err != nil {
+	if _, err := r.publishValidatedReview(t.Context(), j, pr, validated, "prose", "", "", "", "<!-- elyoraa-pub:0123456789abcdef0123 -->", "", false); err != nil {
 		t.Fatalf("publication failed: %v", err)
 	}
 	mu.Lock()

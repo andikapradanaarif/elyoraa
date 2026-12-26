@@ -32,8 +32,8 @@ func (r *crushRepo) modelGit(ctx context.Context, args []string) (string, error)
 				return "", errors.New("invalid diff path")
 			}
 			names, err := r.runReadOnlyGit(ctx, []string{"diff", "--no-renames", "--name-only", "-z", args[1], "--", path})
-			if err != nil || names != path+"\x00" {
-				return "", errors.New("expected one changed file")
+			if err != nil || names != "" && names != path+"\x00" {
+				return "", errors.New("expected at most one changed file")
 			}
 			return r.git(ctx, args)
 		}

@@ -47,10 +47,14 @@ func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInf
 		return validatedReview{}, errors.New("final review has unresolved finding locations")
 	}
 	renames := buildRenameMap(pr.Files)
+	byPath := make(map[string]*github.FileInfo, len(pr.Files))
+	for _, f := range pr.Files {
+		byPath[f.Path] = f
+	}
 	verified := locationPlan{}
 	for i, item := range locations.All {
 		original := item.Original
-		original.Path = canonicalPath(original.Path, renames)
+		original.Path = canonicalPathForManifest(original.Path, byPath, renames)
 		if !sameComment(item.Original, out.Comments[i]) || !sameFindingContent(original, item.Resolved) {
 			return validatedReview{}, fmt.Errorf("location record changed finding %d", i+1)
 		}
@@ -76,6 +80,10 @@ func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInf
 // keep their full budget. When even the structural sections nearly fill the
 // cap the prose is dropped entirely rather than displacing evidence.
 func fitReviewBody(prose, prefix, tail string) string {
+	// Redact before any byte-budget cut: a credential straddling the cut must
+	// not become unrecognizable to the outbound redactor and leak as a prefix.
+	prose = github.RedactSecrets(prose)
+	tail = github.RedactSecrets(tail)
 	// Reserve room for the publication marker appended downstream and the
 	// client-side truncation notice should the safety net still engage.
 	const margin = 768
@@ -97,6 +105,14 @@ func fitReviewBody(prose, prefix, tail string) string {
 	return prefix + prose + tail
 }
 
+func stripCommentProtocolMarkers(c *domain.Comment) {
+	c.Body = stripProtocolMarkers(c.Body)
+	c.RootCause = stripProtocolMarkers(c.RootCause)
+	c.Baseline = stripProtocolMarkers(c.Baseline)
+	c.Verification = stripProtocolMarkers(c.Verification)
+	c.RegressionTest = stripProtocolMarkers(c.RegressionTest)
+}
+
 func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, validated validatedReview, prose, prefix, notes, tail, marker, skipLabel string, verifiedClean bool) (reviewPublication, error) {
 	if validated.output == nil {
 		return reviewPublication{}, errors.New("missing final review validation")
@@ -112,12 +128,11 @@ func (r *ReviewUsecase) publishValidatedReview(ctx context.Context, j *domain.Re
 	// cause/baseline/verification line smuggles machine-readable state into
 	// the published thread exactly like a finding body would. Stripping here
 	// covers both the inline rendering and any summary fallback below.
+	for i := range summaryFindings {
+		stripCommentProtocolMarkers(&summaryFindings[i])
+	}
 	for i := range inline {
-		inline[i].Body = stripProtocolMarkers(inline[i].Body)
-		inline[i].RootCause = stripProtocolMarkers(inline[i].RootCause)
-		inline[i].Baseline = stripProtocolMarkers(inline[i].Baseline)
-		inline[i].Verification = stripProtocolMarkers(inline[i].Verification)
-		inline[i].RegressionTest = stripProtocolMarkers(inline[i].RegressionTest)
+		stripCommentProtocolMarkers(&inline[i])
 	}
 	comments := r.gh.MapCommentsToPositions(pr.Files, inline)
 	if len(comments) != len(inline) {

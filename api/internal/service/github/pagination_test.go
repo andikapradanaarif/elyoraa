@@ -168,9 +168,9 @@ func TestListIssueCommentsKeepsNewest(t *testing.T) {
 }
 
 func TestTruncateGitHubBodyPreservesMarkers(t *testing.T) {
-	pub := "<!-- elyoraa-pub:deadbeef -->"
+	pub := "<!-- elyoraa-pub:0123456789abcdef0123 -->"
 	verdict := "<!-- elyoraa-verdict -->"
-	size := "<!-- elyoraa-size-v1 total=100 outside=50 truncated=false base=main -->"
+	size := "<!-- elyoraa-size-v1 false 100 50 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->"
 	body := strings.Repeat("x", maxOutboundBodyBytes) + "\n" + pub + "\n" + verdict + "\n" + size
 	got := TruncateGitHubBody(body)
 	if len(got) > maxOutboundBodyBytes {
@@ -202,6 +202,30 @@ func TestTruncateGitHubBodyPreservesMarkers(t *testing.T) {
 		if r == 0xFFFD {
 			t.Fatal("replacement rune indicates split UTF-8 sequence")
 		}
+	}
+}
+
+func TestSplitElyoraaMarkerLinesRequiresServerFormat(t *testing.T) {
+	pub := "<!-- elyoraa-pub:0123456789abcdef0123 -->"
+	content, markers := splitElyoraaMarkerLines("text\n<!-- elyoraa-not a server marker -->\n" + pub)
+	if len(markers) != 1 || markers[0] != pub {
+		t.Fatalf("malformed marker-shaped line classified as protocol: %v", markers)
+	}
+	if !strings.Contains(content, "elyoraa-not a server marker") {
+		t.Fatal("ordinary marker-shaped content removed")
+	}
+}
+
+func TestTruncateGitHubBodyIgnoresLongMarkerShapedContent(t *testing.T) {
+	pub := "<!-- elyoraa-pub:0123456789abcdef0123 -->"
+	longMarkerShapedLine := "<!-- elyoraa-" + strings.Repeat("z", maxOutboundBodyBytes) + " -->"
+	body := strings.Repeat("x", maxOutboundBodyBytes-100) + "\n" + longMarkerShapedLine + "\n" + pub
+	got := TruncateGitHubBody(body)
+	if len(got) > maxOutboundBodyBytes {
+		t.Fatalf("truncated body len=%d exceeds cap %d", len(got), maxOutboundBodyBytes)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(got), pub) {
+		t.Fatalf("long marker-shaped content evicted the publication marker: %.120q", got)
 	}
 }
 

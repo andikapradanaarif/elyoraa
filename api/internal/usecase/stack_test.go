@@ -777,7 +777,7 @@ func fixtureReviewRunInline(t *testing.T, filesJSON, scriptBody, delivery string
 // the nil default — the harness is shared.
 var fixtureReviewsGET atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
 
-func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string, []string, []queue.ReviewAttempt) {
+func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config), headHooks ...func(string)) (string, string, []string, []queue.ReviewAttempt) {
 	t.Helper()
 	root := t.TempDir()
 	runGit(t, root, "init", "-b", "main")
@@ -798,6 +798,9 @@ func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, 
 	base := strings.TrimSpace(baseOut)
 	write("b.go", "package main\n\nfunc handler() {}\n")
 	write("big.go", "package main\n\n// large generated implementation\n")
+	for _, hook := range headHooks {
+		hook(root)
+	}
 	runGit(t, root, "commit", "-m", "head")
 	headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
 	head := strings.TrimSpace(headOut)
@@ -1422,11 +1425,14 @@ esac
 func TestBinaryRenameExemptionRequiresIdenticalBlobs(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
+		oldName  string
+		newName  string
 		modify   bool
 		wantPass bool // true = approval allowed (R100), false = blocked (R098)
 	}{
-		{"modified content blocks approval", true, false},
-		{"identical content exempts", false, true},
+		{"modified content blocks approval", "old.png", "new.png", true, false},
+		{"identical content exempts", "old.png", "new.png", false, true},
+		{"identical generated rename exempts", "generated/old.png", "generated/new.png", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1435,6 +1441,9 @@ func TestBinaryRenameExemptionRequiresIdenticalBlobs(t *testing.T) {
 			runGit(t, root, "config", "user.name", "fixture")
 			writeBin := func(name string, content []byte) {
 				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.WriteFile(filepath.Join(root, name), content, 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -1445,18 +1454,18 @@ func TestBinaryRenameExemptionRequiresIdenticalBlobs(t *testing.T) {
 				writeBin(name, []byte(content))
 			}
 			write(".elyoraa.yml", "auto_approve: true\n")
-			writeBin("old.png", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02})
+			writeBin(tc.oldName, []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02})
 			runGit(t, root, "commit", "-m", "base")
 			repo := crushRepo{root: root}
 			baseOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
 			base := strings.TrimSpace(baseOut)
 
-			runGit(t, root, "rm", "-q", "old.png")
+			runGit(t, root, "rm", "-q", tc.oldName)
 			blob := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02}
 			if tc.modify {
 				blob = append(blob, 0x03, 0x04) // modified content — R098 at best
 			}
-			writeBin("new.png", blob)
+			writeBin(tc.newName, blob)
 			runGit(t, root, "commit", "-m", "head")
 			headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
 			head := strings.TrimSpace(headOut)
@@ -1483,7 +1492,7 @@ echo '{"summary":"looks fine","comments":[]}'
 				case "/repos/o/r/pulls/7":
 					_, _ = fmt.Fprintf(w, `{"state":"open","changed_files":1,"base":{"sha":%q,"ref":"main"},"head":{"sha":%q}}`, base, head)
 				case "/repos/o/r/pulls/7/files":
-					_, _ = fmt.Fprint(w, `[{"filename":"new.png","previous_filename":"old.png","status":"renamed","additions":0,"deletions":0,"patch":""}]`)
+					_, _ = fmt.Fprintf(w, `[{"filename":%q,"previous_filename":%q,"status":"renamed","additions":0,"deletions":0,"patch":""}]`, tc.newName, tc.oldName)
 				case "/repos/o/r/pulls/7/reviews":
 					if r.Method == http.MethodPost {
 						var payload struct {

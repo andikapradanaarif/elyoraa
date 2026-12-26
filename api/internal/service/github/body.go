@@ -1,6 +1,9 @@
 package github
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // maxOutboundBodyBytes deliberately stays below GitHub's 65,536-character
 // comment/review body limit, leaving room for normalization differences and
@@ -11,6 +14,8 @@ const maxOutboundBodyBytes = 64900
 // MaxOutboundBodyBytes exposes the safe outbound body cap so higher layers can
 // budget sections before the final safety-net truncation ever engages.
 const MaxOutboundBodyBytes = maxOutboundBodyBytes
+
+var serverMarkerLine = regexp.MustCompile(`^<!-- elyoraa-(?:(?:in-progress|history-incomplete|findings-omitted|findings-end|verdict)|(?:ack|pub|issue):[a-f0-9]{16,64}|size-v1 (?:true|false) [0-9]{1,9} [0-9]{1,9} [a-f0-9]{64}) -->$`)
 
 // TruncateGitHubBody bounds an outbound review/comment body while preserving
 // line-anchored hidden elyoraa protocol markers. Markers are moved after the
@@ -39,7 +44,11 @@ func splitElyoraaMarkerLines(body string) (string, []string) {
 	var markers []string
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "<!-- elyoraa-") && strings.HasSuffix(trimmed, "-->") {
+		// Server protocol markers are short single lines. An untrusted long
+		// line merely wearing marker-shaped ends is content, not metadata —
+		// treating it as a marker could make the truncation budget negative
+		// and slice off the real terminal publication marker.
+		if len(trimmed) <= 256 && serverMarkerLine.MatchString(trimmed) {
 			markers = append(markers, trimmed)
 			continue
 		}

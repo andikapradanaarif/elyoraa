@@ -89,7 +89,10 @@ func resolveReviewLocations(ctx context.Context, pr *github.PRInfo, worktree str
 				OriginalLine: c.Line,
 			},
 		}
-		canon := canonicalPath(c.Path, renames)
+		// A rename-and-replace chain is ambiguous: only use the rename map
+		// when the reported path is absent, and only for one hop. A current
+		// file with the reported name always wins over stale rename metadata.
+		canon := canonicalPathForManifest(c.Path, byPath, renames)
 		f, ok := byPath[canon]
 		if !ok && !crushSensitivePath(canon) {
 			// A finding on a file the PR does not touch can still be a real
@@ -347,6 +350,7 @@ func formatSummaryFindings(summaryOnly []domain.Comment) string {
 	for _, c := range ranked {
 		b.WriteString(formatSummaryFinding(c))
 	}
+	b.WriteString("\n" + github.SummaryFindingsEndMarker)
 	return b.String()
 }
 
@@ -356,6 +360,9 @@ func formatSummaryFinding(c domain.Comment) string {
 	if title == "" {
 		title = c.Path
 	}
+	// The parser recognizes finding headers at line starts; a multi-line root
+	// cause must not split or hide the header.
+	title = strings.Join(strings.Fields(title), " ")
 	fmt.Fprintf(&b, "\n**%s** — %s\n\nFile: `%s`", strings.ToUpper(c.Severity), title, c.Path)
 	if c.Line > 0 {
 		fmt.Fprintf(&b, " (reported line %d; not inline-anchored)", c.Line)

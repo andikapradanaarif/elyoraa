@@ -158,19 +158,24 @@ func buildRenameMap(files []*github.FileInfo) map[string]string {
 }
 
 func canonicalPath(p string, renames map[string]string) string {
-	if len(renames) == 0 {
-		return p
-	}
-	seen := 0
-	for seen < 8 {
-		next, ok := renames[p]
-		if !ok || next == p {
-			return p
-		}
-		p = next
-		seen++
+	// At most one hop: rename metadata describes the current diff, not a
+	// chain across rounds. Chasing multiple hops can misroute a finding when
+	// an old path was re-created after its original file moved away.
+	if next, ok := renames[p]; ok && next != p {
+		return next
 	}
 	return p
+}
+
+// canonicalPathForManifest applies the rename fallback only when the reported
+// path is absent from the current manifest. In a rename-and-replace diff the
+// re-created old path is a real current file and always wins over stale rename
+// metadata.
+func canonicalPathForManifest(p string, byPath map[string]*github.FileInfo, renames map[string]string) string {
+	if _, direct := byPath[p]; direct {
+		return p
+	}
+	return canonicalPath(p, renames)
 }
 
 func normalizeCause(s string) string {

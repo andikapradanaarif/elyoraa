@@ -65,6 +65,7 @@ type PRInfo struct {
 // FileInfo holds per-file diff data.
 type FileInfo struct {
 	MetadataOnly bool
+	Binary       bool
 	PreviousPath string
 	Path         string
 	Patch        string
@@ -719,12 +720,17 @@ const HistoryIncompleteMarker = "<!-- elyoraa-history-incomplete -->"
 // same stripProtocolMarkers pattern, so model prose can never spoof it.
 const FindingsOmittedMarker = "<!-- elyoraa-findings-omitted -->"
 
+// SummaryFindingsEndMarker terminates the machine-parseable summary findings
+// section before follow-ups, advisories, growth notes, or protocol footers.
+const SummaryFindingsEndMarker = "<!-- elyoraa-findings-end -->"
+
 type PriorFinding struct {
 	CommentID      int64
 	ReviewID       int64
 	Historical     bool
 	Path           string
 	Line           int
+	Side           string
 	Body           string
 	Outdated       bool // the diff moved since the comment was posted
 	Replies        []PriorReply
@@ -924,6 +930,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 	// capped records any finding dropped by the maxFindings budget: an
 	// incomplete picture of open findings must fail closed downstream.
 	capped := false
+	olderTruncated := map[int64]bool{}
 	seen := map[int64]bool{}
 	for _, cm := range comments {
 		id := cm.GetPullRequestReviewID()
@@ -938,7 +945,7 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		}
 		finding := PriorFinding{
 			CommentID: cm.GetID(), ReviewID: id,
-			Path: cm.GetPath(), Line: line,
+			Path: cm.GetPath(), Line: line, Side: cm.GetSide(),
 			Body: boundedFeedback(cm.GetBody(), 4096), Outdated: cm.Position == nil,
 			Historical: id != latest.GetID(),
 		}
@@ -959,6 +966,8 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 			// fail the history closed.
 			if len(out.Older) < maxFindings {
 				out.Older = append(out.Older, finding)
+			} else {
+				olderTruncated[id] = true
 			}
 		} else if len(out.Findings) < maxFindings {
 			finding.Replies = replies[cm.GetID()]
@@ -1013,6 +1022,8 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 				sf.Historical = true
 				if len(out.Older) < maxFindings {
 					out.Older = append(out.Older, sf)
+				} else {
+					olderTruncated[v.GetID()] = true
 				}
 			} else if len(out.Findings) < maxFindings {
 				out.Findings = append(out.Findings, sf)
@@ -1047,6 +1058,12 @@ func previousReview(ctx context.Context, client *go_github.Client, owner, repo s
 		for _, v := range window[1:] {
 			switch {
 			case v.GetState() == "CHANGES_REQUESTED":
+				if olderTruncated[v.GetID()] {
+					// Entries needed by this walkback were dropped by the
+					// bounded Older window. Keep the walk honest instead of
+					// silently treating the partial set as complete.
+					out.HistoryIncomplete = true
+				}
 				// Only this review's own extracted entries can speak for it.
 				// A rejection whose findings are unreadable — outside the
 				// comment window or never captured — fails the walk closed.
@@ -1146,9 +1163,16 @@ func ParseSummaryFindings(body string) []PriorFinding {
 	// contain "###" headings or HTML comments, and cutting there would hide
 	// every finding after it.
 	end := len(section)
-	for _, token := range []string{"\n### Suggested follow-up", "\n<!-- elyoraa-"} {
-		if i := strings.Index(section, token); i >= 0 && i < end {
-			end = i
+	if i := strings.Index(section, "\n"+SummaryFindingsEndMarker); i >= 0 {
+		// New publications carry an authoritative section terminator. Advisory
+		// headings quoted inside a finding body must not truncate verified
+		// evidence before that terminator.
+		end = i
+	} else {
+		for _, token := range []string{"\n### Suggested follow-up", "\n### Review convergence advisory", "\n**PR growth advisory**", "\n<!-- elyoraa-"} {
+			if i := strings.Index(section, token); i >= 0 && i < end {
+				end = i
+			}
 		}
 	}
 	section = section[:end]
