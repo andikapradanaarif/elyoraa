@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
@@ -54,6 +55,34 @@ func TestGeneratedOnlyPRCanApprove(t *testing.T) {
 	}
 }
 
+// Generated or ignored metadata never excuses binary content: a text patch
+// may be omitted to save tokens, but binary bytes remain unreviewable and
+// must downgrade an otherwise clean approval.
+func TestGeneratedBinaryFilesCannotApprove(t *testing.T) {
+	for _, path := range []string{"dist/app.wasm", "generated/logo.png"} {
+		t.Run(strings.NewReplacer("/", "_", ".", "_").Replace(path), func(t *testing.T) {
+			filesJSON := fmt.Sprintf(`[{"filename":%q,"additions":10,"patch":""}]`, path)
+			out := `echo '{"summary":"looks fine","comments":[]}'`
+			state, body, _, rows := fixtureReviewRunFull(t, filesJSON, out, "delivery-generated-binary-"+path, nil)
+			if state != "COMMENT" {
+				t.Fatalf("generated binary did not downgrade approval to comment: state=%q body=%s", state, body)
+			}
+			if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+				t.Fatal("verdict marker emitted for unreviewed generated binary")
+			}
+			if !strings.Contains(body, path) {
+				t.Fatalf("generated binary not disclosed: %s", body)
+			}
+			if len(rows) == 0 {
+				t.Fatal("no journal row recorded")
+			}
+			if rows[0].EvidenceComplete {
+				t.Fatal("generated binary review recorded as evidence-complete")
+			}
+		})
+	}
+}
+
 // Round 2 cleanly accounts for round 1: A is verified fixed and B is verified
 // still present. That is an ordinary rejection, not degraded history, so it
 // must not stamp the walkback marker that would resurrect A on a later round.
@@ -94,6 +123,59 @@ fi
 	}
 }
 
+// A format repair may repair the reconcile output envelope, but it must not
+// use that opportunity to erase blockers it had already verified as still
+// present. If the repaired winner flips them to fixed, reconciliation fails
+// closed and an otherwise clean fresh pass can only COMMENT.
+func TestReconcileRepairCannotRetractStillPresentBlockers(t *testing.T) {
+	round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n" +
+		"**HIGH** — first blocker\n\nFile: `b.go` (reported line 1; not inline-anchored)\n\nfirst details\n\n" +
+		"**HIGH** — second blocker\n\nFile: `b.go` (reported line 3; not inline-anchored)\n\nsecond details\n"
+	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
+	}
+	fixtureReviewsGET.Store(&reviewsHandler)
+	defer fixtureReviewsGET.Store(nil)
+
+	countFile := filepath.Join(t.TempDir(), "n")
+	logDir := t.TempDir()
+	out := `n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "` + countFile + `"
+echo "$@" > "` + logDir + `/args-$n"
+if [ "$n" = "1" ]; then
+  echo '{"summary":"fresh pass is clean","comments":[]}'
+elif [ "$n" = "2" ]; then
+  echo '{"prior_findings_status":[{"prior_index":0,"status":"still_present","evidence":"first still broken"},{"prior_index":1,"status":"still_present","evidence":"second still broken"}],"additional_comments":[{"prior_index":0,"path":"b.go","line":1,"severity":"high","body":"first blocker remains unhandled","code_anchor":"package main"},{"prior_index":1,"path":"missing.go","line":1,"severity":"high","body":"second blocker at a hallucinated location","code_anchor":"missing"}]}'
+else
+  echo '{"prior_findings_status":[{"prior_index":0,"status":"fixed","evidence":"repair claims first is fixed"},{"prior_index":1,"status":"fixed","evidence":"repair claims second is fixed"}],"additional_comments":[]}'
+fi
+`
+	state, body, _, rows := fixtureReviewRunFull(t,
+		`[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`,
+		out, "delivery-reconcile-retraction", func(cfg *config.Config) { cfg.CrushMaxRetries = 1 })
+	if state != "COMMENT" {
+		t.Fatalf("retracted reconciliation did not downgrade to comment: state=%q body=%s", state, body)
+	}
+	if strings.Contains(body, "<!-- elyoraa-verdict -->") {
+		t.Fatal("verdict marker emitted after reconciliation retraction")
+	}
+	if !strings.Contains(body, "Previous findings could not be re-verified") {
+		t.Fatalf("reconciliation_unavailable note missing: %s", body)
+	}
+	if len(rows) == 0 || rows[0].EvidenceComplete {
+		t.Fatalf("retracted reconciliation recorded as evidence-complete: %+v", rows)
+	}
+	count, _ := os.ReadFile(countFile)
+	if strings.TrimSpace(string(count)) != "3" {
+		t.Fatalf("expected fresh pass, invalid reconcile, and repair attempt; count=%q", count)
+	}
+	args3, _ := os.ReadFile(filepath.Join(logDir, "args-3"))
+	if !strings.Contains(string(args3), "--continue") {
+		t.Fatalf("winning repair did not resume with --continue: %q", args3)
+	}
+}
+
 // A moved line is still the same accounted defect when phase 2 reports the
 // current line and the fresh pass already covers it. No duplicate additional
 // comment is needed, and this clean accounting must not poison walkback.
@@ -131,6 +213,42 @@ fi
 	}
 	if !strings.Contains(body, "0 fixed, 1 still present, 0 unclear") {
 		t.Fatalf("moved-line reconciliation accounting missing or wrong: %s", body)
+	}
+}
+
+// Once phase 2 says a blocker moved, the old published coordinates are stale:
+// an unrelated fresh HIGH at that old line cannot account for the moved
+// blocker. Reconciliation must degrade and admit incomplete history.
+func TestCurrentCoordinatesSuppressStalePriorFallback(t *testing.T) {
+	round1Body := "round one\n\n### Additional verified findings (outside inline diff context)\n\n" +
+		"**HIGH** — moved blocker\n\nFile: `b.go` (reported line 1; not inline-anchored)\n\nmoved blocker details\n"
+	reviewsHandler := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `[{"id":1,"commit_id":"head","body":%q,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"},"submitted_at":"2026-01-01T00:00:00Z"}]`, round1Body)
+	}
+	fixtureReviewsGET.Store(&reviewsHandler)
+	defer fixtureReviewsGET.Store(nil)
+
+	countFile := filepath.Join(t.TempDir(), "n")
+	out := `n=$(cat "` + countFile + `" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "` + countFile + `"
+if [ "$n" -ge 2 ]; then
+  echo '{"prior_findings_status":[{"prior_index":0,"path":"b.go","line":3,"status":"still_present","evidence":"the defect moved to line 3"}],"additional_comments":[]}'
+else
+  echo '{"summary":"fresh pass found a different issue","comments":[{"path":"b.go","line":1,"severity":"high","body":"unrelated blocker at the stale line","code_anchor":"package main"}]}'
+fi
+`
+	state, body, _ := fixtureReviewRunInline(t,
+		`[{"filename":"b.go","additions":3,"patch":"@@ -0,0 +1,3 @@\n+package main\n+\n+func handler() {}"}]`,
+		out, "delivery-stale-coordinate-fallback", nil)
+	if state != "REQUEST_CHANGES" {
+		t.Fatalf("unrelated fresh blocker did not reject: state=%q body=%s", state, body)
+	}
+	if !strings.Contains(body, github.HistoryIncompleteMarker) {
+		t.Fatalf("stale coordinate fallback failed to stamp incomplete history: %s", body)
+	}
+	if !strings.Contains(body, "Previous findings could not be re-verified") {
+		t.Fatalf("reconciliation_unavailable note missing: %s", body)
 	}
 }
 
@@ -203,7 +321,7 @@ fi
 	review := &domain.Output{}
 	observation := queue.ReviewAttempt{}
 	var coverage *reconciliationCoverage
-	if ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, review, "", &observation, &coverage); !ok {
+	if ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, domain.RepoConfig{}, review, "", &observation, &coverage); !ok {
 		t.Fatal("reconcile did not recover through the format-repair retry")
 	}
 	count, _ := os.ReadFile(countFile)

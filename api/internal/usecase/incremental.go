@@ -84,6 +84,9 @@ func reviewPatchDetailed(pr *github.PRInfo, limit int) (string, []string, []stri
 	var buf strings.Builder
 	for i, f := range files {
 		if omitFilePatch(pr, f) {
+			if isBinaryFile(f) {
+				binary = append(binary, f.Path)
+			}
 			continue
 		}
 		if !included[i] {
