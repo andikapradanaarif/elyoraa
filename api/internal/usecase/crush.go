@@ -294,10 +294,12 @@ func crushSensitivePath(path string) bool {
 		lower := strings.ToLower(part)
 		// Benign committed templates document the variable schema without
 		// holding secrets; real environment files stay blocked.
-		if lower == ".env.example" || lower == ".env.sample" || lower == ".env.template" || lower == ".env.dist" {
+		if strings.HasSuffix(lower, ".env.example") || strings.HasSuffix(lower, ".env.sample") || strings.HasSuffix(lower, ".env.template") || strings.HasSuffix(lower, ".env.dist") {
 			continue
 		}
-		if part == ".." || lower == ".git" || lower == ".env" || strings.HasSuffix(lower, ".env") || strings.HasPrefix(lower, ".env.") || strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") {
+		if part == ".." || lower == ".git" || lower == ".env" || strings.HasSuffix(lower, ".env") || strings.HasPrefix(lower, ".env.") || strings.Contains(lower, ".env.") ||
+			strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") || strings.HasSuffix(lower, ".p12") || strings.HasSuffix(lower, ".pfx") || strings.HasSuffix(lower, ".p8") ||
+			lower == "id_rsa" || lower == ".npmrc" || lower == ".netrc" {
 			return true
 		}
 	}
@@ -791,6 +793,9 @@ func (r *crushRepo) git(ctx context.Context, args []string) (string, error) {
 	if err == nil && (args[0] == "ls-files" || args[0] == "ls-tree") {
 		out = filterSensitiveGitListing(args[0], out)
 	}
+	if err == nil && args[0] == "show" && len(args) > 1 && strings.Contains(args[1], ":") && strings.HasPrefix(out, "tree ") {
+		out = filterSensitiveGitListing(args[0], out)
+	}
 	return out, err
 }
 
@@ -801,7 +806,18 @@ func filterSensitiveGitListing(command, out string) string {
 	trailingNewline := strings.HasSuffix(out, "\n")
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 	kept := make([]string, 0, len(lines))
-	for _, line := range lines {
+	start := 0
+	if command == "show" && len(lines) > 0 && strings.HasPrefix(lines[0], "tree ") {
+		// `git show SHA:dir` prefixes its plain filename listing with a tree
+		// header and a blank line. Preserve the shape while filtering entries.
+		kept = append(kept, lines[0])
+		start = 1
+		if len(lines) > 1 && lines[1] == "" {
+			kept = append(kept, lines[1])
+			start = 2
+		}
+	}
+	for _, line := range lines[start:] {
 		path := line
 		if command == "ls-tree" {
 			if _, after, ok := strings.Cut(line, "\t"); ok {
@@ -955,19 +971,19 @@ func (r *crushRepo) reviewGit(ctx context.Context, args []string, offset int64) 
 		if err != nil {
 			return "", err
 		}
-		if len(patch) > 1<<20 || !utf8.ValidString(patch) || !strings.HasPrefix(patch, "diff --git ") {
+		if len(patch) > 1<<20 || !utf8.ValidString(patch) || patch != "" && !strings.HasPrefix(patch, "diff --git ") {
 			return "", errors.New("missing or truncated git diff")
 		}
 		r.diffMu.Lock()
 		r.diffPath, r.diffBody = path, patch
 		r.diffMu.Unlock()
 	}
-	// Only a valid served page of a real text diff counts as inspection —
-	// an error above never reaches here, an empty page teaches the model
-	// nothing, and a "Binary files ... differ" header carries no reviewable
-	// content at all.
+	// A cleanly served non-binary diff counts as inspection. Empty or
+	// mode-only patches legitimately have no @@ hunk and no hidden text to
+	// inspect, while binary content remains invisible and earns no credit.
 	page, err := diffPage(patch, offset)
-	if err == nil && page != "" && strings.Contains(patch, "\n@@ ") {
+	binaryPatch := strings.Contains(patch, "\nBinary files ") || strings.Contains(patch, "\nGIT binary patch")
+	if err == nil && !binaryPatch {
 		r.inspect.add(path)
 	}
 	return page, err

@@ -1,7 +1,6 @@
 package usecase
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
@@ -15,11 +14,66 @@ type recheckedComment struct {
 	PriorIndex *int `json:"prior_index"`
 }
 
+// reconciliationCoverage carries the phase 2 evidence needed to prove that a
+// still-present prior is represented by the FINAL post-filter comment set.
+// PriorFindings keeps the original path/line as its public identity; these
+// entries separately remember where phase 2 says the defect lives now and
+// which merged extra accounted for it.
+type reconciliationCoverage struct {
+	entries map[int]reconciledPriorCoverage
+	byPath  map[string]*github.FileInfo
+	renames map[string]string
+}
+
+type reconciledPriorCoverage struct {
+	currentPath string
+	currentLine int
+	comment     domain.Comment
+	hasComment  bool
+}
+
+func newReconciliationCoverage(files []*github.FileInfo) *reconciliationCoverage {
+	byPath := make(map[string]*github.FileInfo, len(files))
+	for _, f := range files {
+		byPath[f.Path] = f
+	}
+	return &reconciliationCoverage{
+		entries: make(map[int]reconciledPriorCoverage),
+		byPath:  byPath,
+		renames: buildRenameMap(files),
+	}
+}
+
+func (c *reconciliationCoverage) canonical(path string) string {
+	if c == nil {
+		return path
+	}
+	return canonicalPathForManifest(path, c.byPath, c.renames)
+}
+
+func (c *reconciliationCoverage) setCurrent(index int, path string, line int) {
+	if c == nil || path == "" || line <= 0 {
+		return
+	}
+	entry := c.entries[index]
+	entry.currentPath, entry.currentLine = path, line
+	c.entries[index] = entry
+}
+
+func (c *reconciliationCoverage) setComment(index int, comment domain.Comment) {
+	if c == nil {
+		return
+	}
+	entry := c.entries[index]
+	entry.comment, entry.hasComment = comment, true
+	c.entries[index] = entry
+}
+
 // mergeRecheckWithFiles rebuilds prior-finding statuses in input order and
 // merges phase 2's additional comments. Duplicates are exact only — same
-// canonical path, line, and normalized text — everything semantic is the
+// canonical path, side, line, and normalized text — everything semantic is the
 // reconcile model's explicit responsibility (it is told what phase 1 found).
-func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) {
+func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) *reconciliationCoverage {
 	// Match each status entry to its prior finding by prior_index — the
 	// finding's identity — since a defect's line number legitimately moves
 	// between revisions. Duplicate or out-of-range indices are rejected
@@ -49,19 +103,22 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 			byIndex[i] = got
 		}
 	}
-	renames := buildRenameMap(files)
+	coverage := newReconciliationCoverage(files)
+	renames, byPath := coverage.renames, coverage.byPath
 	review.PriorFindings = nil
 	for i, f := range prev.Findings {
 		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
 		if got, ok := byIndex[i]; ok {
 			pf.Status, pf.Evidence = got.Status, got.Evidence
+			coverage.setCurrent(i, got.Path, got.Line)
 		} else if i < len(rec.PriorFindings) && rec.PriorFindings[i].PriorIndex == nil && validStatus(rec.PriorFindings[i].Status) &&
-			canonicalPath(rec.PriorFindings[i].Path, renames) == canonicalPath(f.Path, renames) {
+			canonicalPathForManifest(rec.PriorFindings[i].Path, byPath, renames) == canonicalPathForManifest(f.Path, byPath, renames) {
 			// Indexless positional fallback is only trusted when the entry
 			// agrees on the file: a moved line still matches, but a status
 			// reported for a different path can never be evidence about
 			// this finding — mismatching files stay fail-closed unclear.
 			pf.Status, pf.Evidence = rec.PriorFindings[i].Status, rec.PriorFindings[i].Evidence
+			coverage.setCurrent(i, rec.PriorFindings[i].Path, rec.PriorFindings[i].Line)
 		}
 		if pf.Status == "fixed" && strings.TrimSpace(pf.Evidence) == "" {
 			// "fixed" is the only status that restores approval — it must be
@@ -72,9 +129,9 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 	}
 	used := map[int]bool{}
 	for _, extra := range rec.AdditionalComments {
-		// Same lightweight schema check as the fresh pass. An invalid extra
-		// is dropped rather than failing the whole review: phase 1's verified
-		// findings must survive a reconcile-model formatting slip.
+		// The reconcile output validator normally rejects invalid extras so
+		// they earn the bounded format-repair retry. This remains defensive for
+		// direct uses of the merge helper.
 		if findingSemantics(extra.Comment) != "" {
 			continue
 		}
@@ -86,17 +143,48 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 			continue
 		}
 		used[i] = true
-		if containsComment(review.Comments, extra.Comment) {
+		exact := -1
+		for idx, c := range review.Comments {
+			if sameComment(c, extra.Comment) {
+				exact = idx
+				break
+			}
+		}
+		if exact >= 0 {
+			coverage.setComment(i, review.Comments[exact])
 			continue
 		}
-		if slices.ContainsFunc(review.Comments, func(c domain.Comment) bool {
-			return canonicalPath(c.Path, renames) == canonicalPath(extra.Path, renames) &&
-				c.Line == extra.Line && normalizeCause(c.Body) == normalizeCause(extra.Body)
-		}) {
+		collides := false
+		collisionIdx := -1
+		commentSide := func(side string) string {
+			if strings.EqualFold(strings.TrimSpace(side), "LEFT") {
+				return "LEFT"
+			}
+			return "RIGHT"
+		}
+		for idx, c := range review.Comments {
+			if canonicalPathForManifest(c.Path, byPath, renames) != canonicalPathForManifest(extra.Path, byPath, renames) ||
+				commentSide(c.Side) != commentSide(extra.Side) ||
+				c.Line != extra.Line || normalizeCause(c.Body) != normalizeCause(extra.Body) {
+				continue
+			}
+			collides = true
+			collisionIdx = idx
+			// The same finding rediscovered at a lower severity must not
+			// shadow phase 2's higher-severity verification.
+			if severityRank(extra.Severity) > severityRank(c.Severity) {
+				review.Comments[idx].Severity = extra.Severity
+			}
+			break
+		}
+		if collides {
+			coverage.setComment(i, review.Comments[collisionIdx])
 			continue
 		}
 		review.Comments = append(review.Comments, extra.Comment)
+		coverage.setComment(i, extra.Comment)
 	}
+	return coverage
 }
 
 // classifyLifecycle summarizes lifecycle observations strictly post-discovery

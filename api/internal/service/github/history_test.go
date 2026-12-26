@@ -504,3 +504,28 @@ func TestFindingsOmittedPoisonsHistoryUnconditionally(t *testing.T) {
 		t.Fatal("omitted findings did not poison history — approval could pass over never-published blockers")
 	}
 }
+
+// Walkback must not mistake a truncated older-round extraction for a complete
+// baseline. The duplicate A keeps the active-findings cap out of the fixture,
+// so HistoryIncomplete is attributable specifically to dropped older entries.
+func TestWalkbackOlderTruncationFailsClosed(t *testing.T) {
+	finding := func(file string, line int, body string) string {
+		return fmt.Sprintf("**HIGH** — blocker %s\n\nFile: `%s` (reported line %d; not inline-anchored)\n\n%s\n", file, file, line, body)
+	}
+	sectionA := "\n\n### Additional verified findings (outside inline diff context)\n\n" + finding("a.go", 10, "A body")
+	round2Body := "round two" + sectionA + "\n" + finding("b.go", 20, "B body") + "\n" + finding("c.go", 30, "C body")
+	round3Body := "round three" + sectionA + "\n" + HistoryIncompleteMarker
+	round2 := histReviewJSON(2, "h2", "CHANGES_REQUESTED", round2Body, "2026-01-02T00:00:00Z")
+	round3 := histReviewJSON(3, "h3", "CHANGES_REQUESTED", round3Body, "2026-01-03T00:00:00Z")
+	client := historyClient(t, `[`+round2+`,`+round3+`]`, `[]`)
+	prev, err := previousReview(t.Context(), client, "o", "r", 1, "elyoraa", 2)
+	if err != nil || prev == nil {
+		t.Fatalf("history %v", err)
+	}
+	if len(prev.Findings) != 2 {
+		t.Fatalf("fixture no longer isolates older truncation from the active cap: %+v", prev.Findings)
+	}
+	if !prev.HistoryIncomplete {
+		t.Fatal("older findings dropped by the bounded window did not fail closed")
+	}
+}

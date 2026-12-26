@@ -308,12 +308,18 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	size := refinedEstimate(prInfo, &j, r.cfg.PRLinesPerMinute, gen)
 	applyFileLimit(prInfo, &size, r.cfg.MaxChangedFiles, sizeGateModeFor(r.cfg, rc) == "deterministic")
-	// Diffs withheld from the model under the generated/ignored policy are
-	// unseen code: they must be disclosed and they block auto-approval.
+	// Metadata-only diffs are omitted from the initial prompt to save tokens,
+	// but remain inspectable through the pinned tools: the reviewer decides
+	// whether they matter. They are disclosed without joining the approval
+	// veto. Protected paths stay fail-closed because Go denies tool access.
+	var metadataOmittedDiffs []string
 	var withheldDiffs []string
 	for _, f := range prInfo.Files {
-		if omitFilePatch(prInfo, f) {
+		switch {
+		case protectedPatch(f):
 			withheldDiffs = append(withheldDiffs, f.Path)
+		case omitFilePatch(prInfo, f) && f.MetadataOnly && !isBinaryFile(f):
+			metadataOmittedDiffs = append(metadataOmittedDiffs, f.Path)
 		}
 	}
 	// A worker retry of this same delivery regenerates the same publication
@@ -586,8 +592,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if inspected.has(path) {
 			continue
 		}
-		if f := byPath[path]; f != nil && f.PreviousPath != "" && inspected.has(f.PreviousPath) {
-			continue
+		if f := byPath[path]; f != nil && f.MetadataOnly {
+			continue // generated/ignored files are disclosed, not approval vetoes
 		}
 		if !withheldSet[path] {
 			withheldSet[path] = true
@@ -736,7 +742,8 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		recheckState = "history_unavailable"
 	}
 	preReconcileCount := len(review.Comments)
-	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, review, delta, &observation)
+	var recheckCoverage *reconciliationCoverage
+	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, rc, review, delta, &observation, &recheckCoverage)
 	stopPrior()
 	if recheckState == "completed" && !recOK {
 		recheckState = "reconciliation_unavailable"
@@ -744,6 +751,22 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if ctx.Err() == context.Canceled {
 		observation.TimeoutCategory = timeoutCancelled
 		return attempts, queue.ErrJobCancelled
+	}
+	// A phase 2 collision can upgrade the severity of an already-resolved
+	// phase 1 finding in place. Keep the parallel location record in sync;
+	// resolution itself (path/line/anchor) is unchanged by that collision.
+	for i := 0; i < preReconcileCount && i < len(review.Comments) && i < len(locPlan.All); i++ {
+		locPlan.All[i].Original.Severity = review.Comments[i].Severity
+		locPlan.All[i].Resolved.Severity = review.Comments[i].Severity
+	}
+	locPlan.Inline, locPlan.Summary = nil, nil
+	for _, item := range locPlan.All {
+		switch item.Result {
+		case locExactInline, locVerifiedRelocatedInline:
+			locPlan.Inline = append(locPlan.Inline, item.Resolved)
+		case locVerifiedSummaryOnly:
+			locPlan.Summary = append(locPlan.Summary, item.Resolved)
+		}
 	}
 
 	// Phase 2 can contribute additional comments for still-present blockers.
@@ -777,7 +800,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// must reflect every still-present blocker, and only the post-filtering
 	// verdict proves it does.
 	verdictEvent, _ := verdict(rc, review.Comments)
-	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent, rc, prevReview)
+	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent, rc, prevReview, recheckCoverage)
 	observation.RecheckState = recheckState
 	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
 	slog.Info("review reconciliation finished", "job", j.JobKey, "state", recheckState, "elapsed_ms", observation.RecheckMS, "delta_bytes", len(delta), "findings", len(review.PriorFindings))
@@ -803,10 +826,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		priorCount = len(prevReview.Findings)
 	}
 	safety := approvalSafety{
-		priorFixed: allPriorFixed(review, priorCount, recheckState, rc, prevReview),
-		withheld:   append(append([]string(nil), withheldDiffs...), uninspectedDiffs...),
-		allSkipped: len(prInfo.Files) > 0 && len(withheldDiffs)+len(uninspectedDiffs) >= len(prInfo.Files),
-		unresolved: unresolvedCount,
+		priorFixed:       allPriorFixed(review, priorCount, recheckState, rc, prevReview),
+		historyAccounted: historyAccounted(review, priorCount, recheckState),
+		withheld:         append(append([]string(nil), withheldDiffs...), uninspectedDiffs...),
+		allSkipped:       len(prInfo.Files) > 0 && len(withheldDiffs)+len(uninspectedDiffs) >= len(prInfo.Files),
+		unresolved:       unresolvedCount,
 	}
 	if !safety.mayApprove(validated.state) && validated.state == "APPROVE" {
 		validated.state, validated.outcome = "COMMENT", "commented"
@@ -853,6 +877,19 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	if len(unanchored) > 0 {
 		fmt.Fprintf(&notes, "\n_Warning: %d reported finding(s) could not be anchored to verified code and were withheld: %s. Treat the review as incomplete._", len(unanchored), strings.Join(unanchored, ", "))
 	}
+	if len(metadataOmittedDiffs) > 0 {
+		shown := metadataOmittedDiffs
+		more := ""
+		if len(shown) > 20 {
+			more = fmt.Sprintf(" (+%d more)", len(shown)-20)
+			shown = shown[:20]
+		}
+		quoted := make([]string, len(shown))
+		for i, w := range shown {
+			quoted[i] = "`" + w + "`"
+		}
+		fmt.Fprintf(&notes, "\n_Omitted from prompt (generated/ignored): %s%s._", strings.Join(quoted, ", "), more)
+	}
 	if len(withheldDiffs) > 0 {
 		shown := withheldDiffs
 		more := ""
@@ -864,7 +901,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		for i, w := range shown {
 			quoted[i] = "`" + w + "`"
 		}
-		fmt.Fprintf(&notes, "\n_Skipped diffs (generated/ignored policy or binary content): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
+		fmt.Fprintf(&notes, "\n_Skipped diffs (protected path or binary content): %s%s — these files were not reviewed._", strings.Join(quoted, ", "), more)
 	}
 	if len(uninspectedDiffs) > 0 {
 		shown := uninspectedDiffs
@@ -884,12 +921,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 
 	var tail strings.Builder
-	if len(review.FollowUps) > 0 {
-		tail.WriteString("\n\n### Suggested follow-up issues (out of scope for this PR)\n")
-		for _, f := range review.FollowUps {
-			fmt.Fprintf(&tail, "- **%s** — %s\n", stripProtocolMarkers(f.Title), stripProtocolMarkers(f.Description))
-		}
-	}
+	tail.WriteString(formatFollowUpsSection(review.FollowUps))
 
 	tail.WriteString(advice)
 	// Growth is presentation-only. Neither model sees this comparison.
@@ -914,7 +946,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.metrics.IncGrowthAdvisory()
 	}
 	tail.WriteString(growth)
-	if state == "REQUEST_CHANGES" && !safety.priorFixed {
+	if state == "REQUEST_CHANGES" && !safety.historyAccounted {
 		// The round could not fully account for its own prior history —
 		// unavailable, degraded, or left unverified. Admit it with the
 		// one-line hidden marker so the next round walks further back
@@ -978,6 +1010,40 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	return attempts, nil
 }
 
+// followUpsSectionMaxBytes bounds out-of-scope suggestions so they cannot
+// consume the body budget needed for verified blocking findings.
+const followUpsSectionMaxBytes = 4 << 10
+
+func formatFollowUpsSection(followUps []domain.FollowUp) string {
+	if len(followUps) == 0 {
+		return ""
+	}
+	heading := "\n\n### Suggested follow-up issues (out of scope for this PR)\n"
+	entries := make([]string, len(followUps))
+	for i, f := range followUps {
+		entries[i] = fmt.Sprintf("- **%s** — %s\n", stripProtocolMarkers(f.Title), stripProtocolMarkers(f.Description))
+	}
+	full := heading + strings.Join(entries, "")
+	if len(full) <= followUpsSectionMaxBytes {
+		return full
+	}
+	// Reserve for the largest possible omission note, then pack whole entries.
+	// A single huge follow-up is omitted rather than truncated mid-sentence.
+	worstNote := fmt.Sprintf("\n_%d additional follow-up(s) omitted._\n", len(followUps))
+	var b strings.Builder
+	b.WriteString(heading)
+	included := 0
+	for _, entry := range entries {
+		if b.Len()+len(entry)+len(worstNote) > followUpsSectionMaxBytes {
+			break
+		}
+		b.WriteString(entry)
+		included++
+	}
+	fmt.Fprintf(&b, "\n_%d additional follow-up(s) omitted._\n", len(followUps)-included)
+	return b.String()
+}
+
 // protocolMarkerPattern matches every hidden elyoraa-* HTML comment the
 // server itself uses for machine-readable state (history admission, verdict
 // marker, size metadata, publication reconciliation). Go's
@@ -990,7 +1056,13 @@ var protocolMarkerPattern = regexp.MustCompile(`(?s)<!--\s*elyoraa-[^>]*-->`)
 // history admission must never smuggle machine-readable state into the
 // published review.
 func stripProtocolMarkers(s string) string {
-	return protocolMarkerPattern.ReplaceAllString(s, "")
+	for {
+		stripped := protocolMarkerPattern.ReplaceAllString(s, "")
+		if stripped == s {
+			return s
+		}
+		s = stripped
+	}
 }
 
 // publishReviewWithRecovery posts the formal review and recovers safely from
@@ -1017,7 +1089,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	compose := func(findings []domain.Comment) string {
 		cleaned := make([]domain.Comment, len(findings))
 		for i, f := range findings {
-			f.Body = stripProtocolMarkers(f.Body)
+			stripCommentProtocolMarkers(&f)
 			cleaned[i] = f
 		}
 		// Blocker-first before anything is rendered or trimmed: the overflow
@@ -2726,22 +2798,52 @@ func validateReviewOutput(out string) error {
 }
 
 // validateReconcileOutput rejects reconcile runs that produced no parseable
-// JSON block.
+// JSON block, JSON null, or an empty object. When prior findings exist — the
+// only case phase 2 runs — silence is not verification and earns the bounded
+// format-repair retry rather than degrading reconciliation immediately.
 func validateReconcileOutput(out string) error {
-	_, err := parseReconcileOutput(out)
-	return err
+	rec, err := parseReconcileOutput(out)
+	if err != nil {
+		return err
+	}
+	if len(rec.PriorFindings) == 0 {
+		return errors.New("missing prior_findings_status")
+	}
+	return nil
+}
+
+// reconcileOutputValidator is the full phase 2 validation boundary: output
+// shape plus the same additional-comment schema/location checks phase 1 uses.
+// Keeping those checks here lets a formatting or anchoring slip use the single
+// session-resumed repair retry instead of degrading reconciliation outright.
+func reconcileOutputValidator(ctx context.Context, prInfo *github.PRInfo, worktree string) func(string) error {
+	return func(out string) error {
+		if err := validateReconcileOutput(out); err != nil {
+			return err
+		}
+		rec, err := parseReconcileOutput(out)
+		if err != nil {
+			return err
+		}
+		if !validReconcileExtras(ctx, prInfo, worktree, rec) {
+			return errors.New("additional_comments failed schema or location validation")
+		}
+		return nil
+	}
 }
 
 // enforceReconciliationAccounting keeps the published output honest after
 // phase 2. Fail closed on an unaccounted still-present blocker: when the
-// reconcile pass reports a prior finding as still present but no finding
-// survives into the output (missing, invalid, or unverifiable additional
-// comment), the blocker is unaccounted and reconciliation cannot be trusted —
-// degrade to reconciliation_unavailable with every prior finding unclear.
-// And a clean phase 1 summary must never contradict the verdict when phase 2
-// re-adds still-present blockers the fresh pass missed.
-func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview) string {
-	if recheckState == "completed" && verdictEvent != "REQUEST_CHANGES" {
+// reconcile pass reports a prior finding as still present but its finding does
+// not survive into the output (missing, invalid, unverifiable, or unrelated to
+// the fresh findings), reconciliation cannot be trusted — degrade to
+// reconciliation_unavailable with every prior finding unclear. The check is
+// independent of the verdict event: REQUEST_CHANGES alone does not prove the
+// still-present blocker survived into the final evidence. A clean phase 1 summary
+// must never contradict the verdict when phase 2 re-adds still-present
+// blockers the fresh pass missed.
+func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview, coverage ...*reconciliationCoverage) string {
+	if recheckState == "completed" {
 		unaccounted := false
 		for i, pf := range review.PriorFindings {
 			if pf.Status != "still_present" {
@@ -2752,14 +2854,11 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 			if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
 				continue
 			}
-			unaccounted = true
-			break
+			if !priorFindingCommentSurvives(review, i, pf, rc, prev, firstReconciliationCoverage(coverage)) {
+				unaccounted = true
+				break
+			}
 		}
-		// A still-present blocker must surface in the verdict — normally via
-		// its re-verified additional comment. When it does not (the extra was
-		// missing, invalid, or unverifiable, or the fresh pass emitted only a
-		// low nit), reconciliation cannot be trusted to have accounted for
-		// the blocker: degrade instead of letting the verdict contradict it.
 		if unaccounted {
 			for i := range review.PriorFindings {
 				review.PriorFindings[i].Status = "unclear"
@@ -2771,6 +2870,73 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 		review.Summary = strings.TrimSpace("The fresh pass found no new defects, but previously reported findings are still present on the current revision." + "\n\n" + review.Summary)
 	}
 	return recheckState
+}
+
+func firstReconciliationCoverage(coverage []*reconciliationCoverage) *reconciliationCoverage {
+	if len(coverage) == 0 {
+		return nil
+	}
+	return coverage[0]
+}
+
+// priorFindingCommentSurvives reports whether a still-present blocking prior
+// is represented by surviving blocking output evidence. Phase 2 coverage first
+// proves that a merged extra itself survived post-filter validation; otherwise
+// a fresh rediscovery may match the current path/line reported by phase 2, or
+// the canonical original prior identity. Only blocking severities count — a
+// low advisory cannot speak for a merge-blocking prior.
+func priorFindingCommentSurvives(review *domain.Output, index int, pf domain.PriorFindingStatus, rc domain.RepoConfig, prev *github.PreviousReview, coverage *reconciliationCoverage) bool {
+	entry, hasEntry := reconciledPriorCoverage{}, false
+	if coverage != nil {
+		entry, hasEntry = coverage.entries[index]
+	}
+	for _, c := range review.Comments {
+		if !isBlockingSeverity(rc, c.Severity) {
+			continue
+		}
+		if hasEntry && entry.hasComment && sameComment(c, entry.comment) {
+			return true
+		}
+		canonPath := coverage.canonical(c.Path)
+		if hasEntry && entry.currentPath != "" && entry.currentLine > 0 {
+			// Phase 2's current coordinates supersede the stale published
+			// identity: a fresh comment at the old line can be unrelated and
+			// must never satisfy the moved blocker by coincidence.
+			if c.Line == entry.currentLine && canonPath == coverage.canonical(entry.currentPath) {
+				return true
+			}
+			continue
+		}
+		if c.Line == pf.Line && canonPath == coverage.canonical(pf.Path) {
+			return true
+		}
+		if prev != nil && index < len(prev.Findings) {
+			prior := prev.Findings[index]
+			if c.Line == prior.Line && canonPath == coverage.canonical(prior.Path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// historyAccounted reports whether this round fully accounted for its own
+// prior history. A cleanly verified still-present blocker IS accounted — it is
+// a normal rejection, not degraded history — while unavailable reconciliation,
+// missing entries, and unclear statuses require the walkback marker.
+func historyAccounted(review *domain.Output, priorCount int, recheckState string) bool {
+	if recheckState == "not_needed" {
+		return true
+	}
+	if recheckState != "completed" || len(review.PriorFindings) != priorCount {
+		return false
+	}
+	for _, pf := range review.PriorFindings {
+		if pf.Status != "fixed" && pf.Status != "still_present" {
+			return false
+		}
+	}
+	return true
 }
 
 // allPriorFixed reports whether every prior finding is verified resolved:
@@ -2804,10 +2970,11 @@ func allPriorFixed(review *domain.Output, priorCount int, recheckState string, r
 // The universal invariant: APPROVE requires a clean verdict AND verified
 // history AND zero withheld unseen diffs AND zero unresolved findings.
 type approvalSafety struct {
-	priorFixed bool
-	withheld   []string
-	allSkipped bool
-	unresolved int
+	priorFixed       bool
+	historyAccounted bool
+	withheld         []string
+	allSkipped       bool
+	unresolved       int
 }
 
 // mayApprove is the universal fail-closed approval invariant.
@@ -2854,7 +3021,7 @@ func validReconcileExtras(ctx context.Context, prInfo *github.PRInfo, worktree s
 // still-present findings the fresh review missed back into the output. It runs
 // strictly AFTER the unbiased fresh review in a separate isolated session, so
 // prior findings cannot bias discovery.
-func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string, observation *queue.ReviewAttempt) bool {
+func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, rc domain.RepoConfig, review *domain.Output, delta string, observation *queue.ReviewAttempt, coverageOut ...**reconciliationCoverage) bool {
 	if prev == nil || len(prev.Findings) == 0 {
 		return true
 	}
@@ -2872,11 +3039,33 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		return false
 	}
 
+	// A session-resumed repair is allowed to fix formatting, not to retract a
+	// blocking still-present verdict it already reported. Track the claim on
+	// every parseable attempt — including the invalid output that triggers the
+	// repair — then require the winning output to keep or explicitly re-verify
+	// it as still present. Omission or a flip to fixed degrades reconciliation
+	// instead of silently clearing the prior blocker.
+	stillPresentClaims := map[int]bool{}
+	validate := func(out string) error {
+		if rec, perr := parseReconcileOutput(out); perr == nil {
+			for _, pf := range rec.PriorFindings {
+				if pf.PriorIndex == nil || pf.Status != "still_present" {
+					continue
+				}
+				i := *pf.PriorIndex
+				if i >= 0 && i < len(prev.Findings) && priorFindingBlocking(rc, prev.Findings[i].Body) {
+					stillPresentClaims[i] = true
+				}
+			}
+		}
+		return reconcileOutputValidator(ctx, prInfo, worktree)(out)
+	}
+
 	// Phase 2 telemetry is token accounting only: ModelMS/Tries/ModelTriesMS
 	// belong to the fresh pass so calibration (Effort / ModelMS) measures
 	// discovery, while RecheckMS already tracks phase 2 wall time.
 	recheckObs := &queue.ReviewAttempt{}
-	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, validateReconcileOutput, prInfo, recheckObs)
+	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, validate, prInfo, recheckObs)
 	observation.InputTokens += recheckObs.InputTokens
 	observation.OutputTokens += recheckObs.OutputTokens
 	observation.ToolCalls += recheckObs.ToolCalls
@@ -2907,6 +3096,11 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		markUnclear()
 		return false
 	}
+	if reconcileRetractedStillPresent(rec, stillPresentClaims) {
+		slog.Warn("reconcile format repair retracted a still-present blocker", "job", j.JobKey)
+		markUnclear()
+		return false
+	}
 
 	// Validate phase 2's candidate comments BEFORE merging: schema and
 	// location checks identical to phase 1. A failure degrades the whole
@@ -2919,7 +3113,10 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		return false
 	}
 
-	mergeRecheckWithFiles(prev, review, rec, prInfo.Files)
+	coverage := mergeRecheckWithFiles(prev, review, rec, prInfo.Files)
+	if len(coverageOut) > 0 && coverageOut[0] != nil {
+		*coverageOut[0] = coverage
+	}
 	return true
 }
 
@@ -2942,6 +3139,33 @@ func parseReconcileOutput(out string) (*reconcileOutput, error) {
 		return nil, err
 	}
 	return &rec, nil
+}
+
+// reconcileRetractedStillPresent reports whether the winning output dropped
+// or flipped to fixed a blocking prior that an earlier attempt in the same
+// repair chain explicitly verified as still present. Format repair may repair
+// representation; it may not erase the reconciliation verdict itself.
+func reconcileRetractedStillPresent(rec *reconcileOutput, claimed map[int]bool) bool {
+	if len(claimed) == 0 {
+		return false
+	}
+	statuses := map[int][]string{}
+	for _, pf := range rec.PriorFindings {
+		if pf.PriorIndex != nil {
+			i := *pf.PriorIndex
+			statuses[i] = append(statuses[i], pf.Status)
+		}
+	}
+	for i := range claimed {
+		got, reported := statuses[i]
+		if !reported {
+			return true
+		}
+		if slices.Contains(got, "fixed") && !slices.Contains(got, "still_present") {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ReviewUsecase) renderReconcilePrompt(j *domain.Review, prInfo *github.PRInfo, prev *github.PreviousReview, review *domain.Output, delta string) (string, error) {

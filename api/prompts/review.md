@@ -16,6 +16,7 @@ Use these as evidence of expected behavior.
 {{range $i,$file := .Files}}- [{{$i}}] `{{.Path}}` (+{{.Additions}} / -{{.Deletions}}) [{{.Status}}]{{if .MetadataOnly}} (metadata only under repository policy){{end}}
 {{end}}
 ## Cumulative PR change
+Metadata-only files are omitted from the initial diff only to save tokens; inspect them with the tools if anything looks suspicious or they are the primary change.
 {{if .PatchTooBig}}Bracketed numbers before hunks refer to the manifest above. Use exact paths from the manifest in your report.
 {{end}}{{if .PatchText}}```diff
 {{.PatchText}}
