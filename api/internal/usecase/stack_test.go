@@ -777,7 +777,7 @@ func fixtureReviewRunInline(t *testing.T, filesJSON, scriptBody, delivery string
 // the nil default — the harness is shared.
 var fixtureReviewsGET atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
 
-func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config)) (string, string, []string, []queue.ReviewAttempt) {
+func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, opt func(*config.Config), headHooks ...func(string)) (string, string, []string, []queue.ReviewAttempt) {
 	t.Helper()
 	root := t.TempDir()
 	runGit(t, root, "init", "-b", "main")
@@ -798,6 +798,9 @@ func fixtureReviewRunFull(t *testing.T, filesJSON, scriptBody, delivery string, 
 	base := strings.TrimSpace(baseOut)
 	write("b.go", "package main\n\nfunc handler() {}\n")
 	write("big.go", "package main\n\n// large generated implementation\n")
+	for _, hook := range headHooks {
+		hook(root)
+	}
 	runGit(t, root, "commit", "-m", "head")
 	headOut, _ := repo.git(t.Context(), []string{"rev-parse", "HEAD"})
 	head := strings.TrimSpace(headOut)

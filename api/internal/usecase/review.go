@@ -286,6 +286,13 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 	}
 
+	gitBinary := gitBinaryDiffPaths(ctx, worktree, effectiveBaseSHA(prInfo, &j), j.HeadSHA)
+	for _, f := range prInfo.Files {
+		if gitBinary[f.Path] {
+			f.Binary = true
+		}
+	}
+
 	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
 	if !repoEnabled(rc) {
 		// Policy disabled the repo after the job enqueued. Nothing posts to
@@ -743,7 +750,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 	preReconcileCount := len(review.Comments)
 	var recheckCoverage *reconciliationCoverage
-	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, rc, review, delta, &observation, &recheckCoverage)
+	recOK := r.reconcileFindingsWithStatus(priorCtx, &j, worktree, prInfo, prevReview, rc, review, locPlan.verifiedFindings(), delta, &observation, &recheckCoverage)
 	stopPrior()
 	if recheckState == "completed" && !recOK {
 		recheckState = "reconciliation_unavailable"
@@ -800,7 +807,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// must reflect every still-present blocker, and only the post-filtering
 	// verdict proves it does.
 	verdictEvent, _ := verdict(rc, review.Comments)
-	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent, rc, prevReview, recheckCoverage)
+	recheckState = enforceReconciliationAccounting(review, freshCount, recheckState, verdictEvent, rc, prevReview, locPlan, recheckCoverage)
 	observation.RecheckState = recheckState
 	observation.RecheckMS = time.Since(recheckStart).Milliseconds()
 	slog.Info("review reconciliation finished", "job", j.JobKey, "state", recheckState, "elapsed_ms", observation.RecheckMS, "delta_bytes", len(delta), "findings", len(review.PriorFindings))
@@ -1905,6 +1912,29 @@ func dedupeResolvedLocationPlan(plan locationPlan, comments []domain.Comment) (l
 	return out, outComments
 }
 
+// gitBinaryDiffPaths returns the paths Git itself classifies as binary in
+// this pinned diff. Numstat uses "-\t-\t" for binary entries; -z keeps
+// filenames unquoted so tabs and newlines cannot misparse. Git failure or a
+// non-git fixture yields an empty set, leaving extension detection as the
+// fallback.
+func gitBinaryDiffPaths(ctx context.Context, worktree, baseSHA, headSHA string) map[string]bool {
+	binary := map[string]bool{}
+	if !reviewSHA.MatchString(baseSHA) || !reviewSHA.MatchString(headSHA) {
+		return binary
+	}
+	repo := crushRepo{root: worktree}
+	out, err := repo.runReadOnlyGit(ctx, []string{"diff", "--no-renames", "--numstat", "-z", baseSHA + "..." + headSHA, "--"})
+	if err != nil {
+		return binary
+	}
+	for _, record := range strings.Split(out, "\x00") {
+		if path, ok := strings.CutPrefix(record, "-\t-\t"); ok && path != "" {
+			binary[path] = true
+		}
+	}
+	return binary
+}
+
 // binaryRenameIdentical reports whether a rename's content is provably
 // unchanged. The 0/0 line counters GitHub reports for binary files say
 // nothing about content — a modified binary re-detected as a rename (R098)
@@ -2842,7 +2872,7 @@ func reconcileOutputValidator(ctx context.Context, prInfo *github.PRInfo, worktr
 // still-present blocker survived into the final evidence. A clean phase 1 summary
 // must never contradict the verdict when phase 2 re-adds still-present
 // blockers the fresh pass missed.
-func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview, coverage ...*reconciliationCoverage) string {
+func enforceReconciliationAccounting(review *domain.Output, freshCount int, recheckState, verdictEvent string, rc domain.RepoConfig, prev *github.PreviousReview, locations locationPlan, coverage ...*reconciliationCoverage) string {
 	if recheckState == "completed" {
 		unaccounted := false
 		for i, pf := range review.PriorFindings {
@@ -2854,7 +2884,7 @@ func enforceReconciliationAccounting(review *domain.Output, freshCount int, rech
 			if prev != nil && i < len(prev.Findings) && !priorFindingBlocking(rc, prev.Findings[i].Body) {
 				continue
 			}
-			if !priorFindingCommentSurvives(review, i, pf, rc, prev, firstReconciliationCoverage(coverage)) {
+			if !priorFindingCommentSurvives(locations, i, pf, rc, prev, firstReconciliationCoverage(coverage)) {
 				unaccounted = true
 				break
 			}
@@ -2885,34 +2915,37 @@ func firstReconciliationCoverage(coverage []*reconciliationCoverage) *reconcilia
 // a fresh rediscovery may match the current path/line reported by phase 2, or
 // the canonical original prior identity. Only blocking severities count — a
 // low advisory cannot speak for a merge-blocking prior.
-func priorFindingCommentSurvives(review *domain.Output, index int, pf domain.PriorFindingStatus, rc domain.RepoConfig, prev *github.PreviousReview, coverage *reconciliationCoverage) bool {
+func priorFindingCommentSurvives(locations locationPlan, index int, pf domain.PriorFindingStatus, rc domain.RepoConfig, prev *github.PreviousReview, coverage *reconciliationCoverage) bool {
 	entry, hasEntry := reconciledPriorCoverage{}, false
 	if coverage != nil {
 		entry, hasEntry = coverage.entries[index]
 	}
-	for _, c := range review.Comments {
-		if !isBlockingSeverity(rc, c.Severity) {
+	for _, item := range locations.All {
+		if item.Result != locExactInline && item.Result != locVerifiedRelocatedInline && item.Result != locVerifiedSummaryOnly {
 			continue
 		}
-		if hasEntry && entry.hasComment && sameComment(c, entry.comment) {
+		if !isBlockingSeverity(rc, item.Resolved.Severity) {
+			continue
+		}
+		if hasEntry && entry.hasComment && sameComment(item.Original, entry.comment) {
 			return true
 		}
-		canonPath := coverage.canonical(c.Path)
+		canonPath := coverage.canonical(item.Resolved.Path)
 		if hasEntry && entry.currentPath != "" && entry.currentLine > 0 {
 			// Phase 2's current coordinates supersede the stale published
 			// identity: a fresh comment at the old line can be unrelated and
 			// must never satisfy the moved blocker by coincidence.
-			if c.Line == entry.currentLine && canonPath == coverage.canonical(entry.currentPath) {
+			if item.Resolved.Line == entry.currentLine && canonPath == coverage.canonical(entry.currentPath) {
 				return true
 			}
 			continue
 		}
-		if c.Line == pf.Line && canonPath == coverage.canonical(pf.Path) {
+		if item.Resolved.Line == pf.Line && canonPath == coverage.canonical(pf.Path) {
 			return true
 		}
 		if prev != nil && index < len(prev.Findings) {
 			prior := prev.Findings[index]
-			if c.Line == prior.Line && canonPath == coverage.canonical(prior.Path) {
+			if item.Resolved.Line == prior.Line && canonPath == coverage.canonical(prior.Path) {
 				return true
 			}
 		}
@@ -3021,7 +3054,7 @@ func validReconcileExtras(ctx context.Context, prInfo *github.PRInfo, worktree s
 // still-present findings the fresh review missed back into the output. It runs
 // strictly AFTER the unbiased fresh review in a separate isolated session, so
 // prior findings cannot bias discovery.
-func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, rc domain.RepoConfig, review *domain.Output, delta string, observation *queue.ReviewAttempt, coverageOut ...**reconciliationCoverage) bool {
+func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *domain.Review, worktree string, prInfo *github.PRInfo, prev *github.PreviousReview, rc domain.RepoConfig, review *domain.Output, freshFindings []domain.Comment, delta string, observation *queue.ReviewAttempt, coverageOut ...**reconciliationCoverage) bool {
 	if prev == nil || len(prev.Findings) == 0 {
 		return true
 	}
@@ -3032,7 +3065,9 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		}
 	}
 
-	prompt, err := r.renderReconcilePrompt(j, prInfo, prev, review, delta)
+	freshForPrompt := *review
+	freshForPrompt.Comments = append([]domain.Comment(nil), freshFindings...)
+	prompt, err := r.renderReconcilePrompt(j, prInfo, prev, &freshForPrompt, delta)
 	if err != nil {
 		slog.Warn("reconcile prompt render failed", "job", j.JobKey, "error", err)
 		markUnclear()
@@ -3046,14 +3081,14 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	// it as still present. Omission or a flip to fixed degrades reconciliation
 	// instead of silently clearing the prior blocker.
 	stillPresentClaims := map[int]bool{}
+	var files []*github.FileInfo
+	if prInfo != nil {
+		files = prInfo.Files
+	}
 	validate := func(out string) error {
 		if rec, perr := parseReconcileOutput(out); perr == nil {
-			for _, pf := range rec.PriorFindings {
-				if pf.PriorIndex == nil || pf.Status != "still_present" {
-					continue
-				}
-				i := *pf.PriorIndex
-				if i >= 0 && i < len(prev.Findings) && priorFindingBlocking(rc, prev.Findings[i].Body) {
+			for i, resolved := range resolvePriorStatuses(prev, rec, files) {
+				if resolved.Status == "still_present" && priorFindingBlocking(rc, prev.Findings[i].Body) {
 					stillPresentClaims[i] = true
 				}
 			}
@@ -3096,7 +3131,7 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 		markUnclear()
 		return false
 	}
-	if reconcileRetractedStillPresent(rec, stillPresentClaims) {
+	if reconcileRetractedStillPresent(prev, rec, files, stillPresentClaims) {
 		slog.Warn("reconcile format repair retracted a still-present blocker", "job", j.JobKey)
 		markUnclear()
 		return false
@@ -3142,26 +3177,16 @@ func parseReconcileOutput(out string) (*reconcileOutput, error) {
 }
 
 // reconcileRetractedStillPresent reports whether the winning output dropped
-// or flipped to fixed a blocking prior that an earlier attempt in the same
-// repair chain explicitly verified as still present. Format repair may repair
+// or reclassified a blocking prior that an earlier attempt in the same repair
+// chain explicitly verified as still present. Format repair may repair
 // representation; it may not erase the reconciliation verdict itself.
-func reconcileRetractedStillPresent(rec *reconcileOutput, claimed map[int]bool) bool {
+func reconcileRetractedStillPresent(prev *github.PreviousReview, rec *reconcileOutput, files []*github.FileInfo, claimed map[int]bool) bool {
 	if len(claimed) == 0 {
 		return false
 	}
-	statuses := map[int][]string{}
-	for _, pf := range rec.PriorFindings {
-		if pf.PriorIndex != nil {
-			i := *pf.PriorIndex
-			statuses[i] = append(statuses[i], pf.Status)
-		}
-	}
+	resolved := resolvePriorStatuses(prev, rec, files)
 	for i := range claimed {
-		got, reported := statuses[i]
-		if !reported {
-			return true
-		}
-		if slices.Contains(got, "fixed") && !slices.Contains(got, "still_present") {
+		if i >= len(resolved) || resolved[i].Status != "still_present" {
 			return true
 		}
 	}

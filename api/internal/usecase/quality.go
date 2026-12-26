@@ -69,18 +69,30 @@ func (c *reconciliationCoverage) setComment(index int, comment domain.Comment) {
 	c.entries[index] = entry
 }
 
-// mergeRecheckWithFiles rebuilds prior-finding statuses in input order and
-// merges phase 2's additional comments. Duplicates are exact only — same
-// canonical path, side, line, and normalized text — everything semantic is the
-// reconcile model's explicit responsibility (it is told what phase 1 found).
-func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) *reconciliationCoverage {
-	// Match each status entry to its prior finding by prior_index — the
-	// finding's identity — since a defect's line number legitimately moves
-	// between revisions. Duplicate or out-of-range indices are rejected
-	// (the entry is ignored, leaving the finding fail-closed unclear), and
-	// entries without an index fall back to positional matching. A valid
-	// status is never dropped merely because the model reported the moved
-	// line; the original path/line stays the canonical published identity.
+type resolvedPriorStatus struct {
+	Status       string
+	Evidence     string
+	ReportedPath string
+	ReportedLine int
+}
+
+// resolvePriorStatuses is the single status-resolution rule for phase 2:
+// prior_index is the finding's identity, duplicate or out-of-range indices
+// are ignored, and an indexless entry may only fill the same positional
+// prior when it agrees on the canonical file. The returned slice is always
+// parallel to prev.Findings; unresolved entries stay fail-closed unclear.
+func resolvePriorStatuses(prev *github.PreviousReview, rec *reconcileOutput, files []*github.FileInfo) []resolvedPriorStatus {
+	count := 0
+	if prev != nil {
+		count = len(prev.Findings)
+	}
+	out := make([]resolvedPriorStatus, count)
+	for i := range out {
+		out[i].Status = "unclear"
+	}
+	if prev == nil || rec == nil {
+		return out
+	}
 	validStatus := func(s string) bool {
 		return s == "fixed" || s == "still_present" || s == "unclear"
 	}
@@ -103,28 +115,43 @@ func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, r
 			byIndex[i] = got
 		}
 	}
-	coverage := newReconciliationCoverage(files)
-	renames, byPath := coverage.renames, coverage.byPath
-	review.PriorFindings = nil
+	renames := buildRenameMap(files)
+	byPath := make(map[string]*github.FileInfo, len(files))
+	for _, f := range files {
+		byPath[f.Path] = f
+	}
 	for i, f := range prev.Findings {
-		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: "unclear"}
-		if got, ok := byIndex[i]; ok {
-			pf.Status, pf.Evidence = got.Status, got.Evidence
-			coverage.setCurrent(i, got.Path, got.Line)
+		var got *domain.PriorFindingStatus
+		if indexed, ok := byIndex[i]; ok {
+			got = &indexed
 		} else if i < len(rec.PriorFindings) && rec.PriorFindings[i].PriorIndex == nil && validStatus(rec.PriorFindings[i].Status) &&
 			canonicalPathForManifest(rec.PriorFindings[i].Path, byPath, renames) == canonicalPathForManifest(f.Path, byPath, renames) {
-			// Indexless positional fallback is only trusted when the entry
-			// agrees on the file: a moved line still matches, but a status
-			// reported for a different path can never be evidence about
-			// this finding — mismatching files stay fail-closed unclear.
-			pf.Status, pf.Evidence = rec.PriorFindings[i].Status, rec.PriorFindings[i].Evidence
-			coverage.setCurrent(i, rec.PriorFindings[i].Path, rec.PriorFindings[i].Line)
+			got = &rec.PriorFindings[i]
 		}
-		if pf.Status == "fixed" && strings.TrimSpace(pf.Evidence) == "" {
-			// "fixed" is the only status that restores approval — it must be
-			// earned with concrete disproving evidence, never asserted bare.
-			pf.Status, pf.Evidence = "unclear", ""
+		if got == nil {
+			continue
 		}
+		out[i].Status, out[i].Evidence = got.Status, got.Evidence
+		out[i].ReportedPath, out[i].ReportedLine = got.Path, got.Line
+		if out[i].Status == "fixed" && strings.TrimSpace(out[i].Evidence) == "" {
+			out[i].Status, out[i].Evidence = "unclear", ""
+		}
+	}
+	return out
+}
+
+// mergeRecheckWithFiles rebuilds prior-finding statuses in input order and
+// merges phase 2's additional comments. Duplicates are exact only — same
+// canonical path, side, line, and normalized text — everything semantic is the
+// reconcile model's explicit responsibility (it is told what phase 1 found).
+func mergeRecheckWithFiles(prev *github.PreviousReview, review *domain.Output, rec *reconcileOutput, files []*github.FileInfo) *reconciliationCoverage {
+	coverage := newReconciliationCoverage(files)
+	renames, byPath := coverage.renames, coverage.byPath
+	resolved := resolvePriorStatuses(prev, rec, files)
+	review.PriorFindings = nil
+	for i, f := range prev.Findings {
+		pf := domain.PriorFindingStatus{Path: f.Path, Line: f.Line, Status: resolved[i].Status, Evidence: resolved[i].Evidence}
+		coverage.setCurrent(i, resolved[i].ReportedPath, resolved[i].ReportedLine)
 		review.PriorFindings = append(review.PriorFindings, pf)
 	}
 	used := map[int]bool{}

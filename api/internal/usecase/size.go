@@ -75,7 +75,13 @@ func estimatePRSizeWith(info *github.PRInfo, linesPerMin int, gen func(string) b
 // archives) lacking a text patch so prompts and split messages can treat them
 // explicitly instead of listing them as missing text diffs.
 func isBinaryFile(f *github.FileInfo) bool {
-	if f == nil || f.Patch != "" {
+	if f == nil {
+		return false
+	}
+	if f.Binary {
+		return true
+	}
+	if f.Patch != "" {
 		return false
 	}
 	switch strings.ToLower(path.Ext(f.Path)) {

@@ -38,6 +38,14 @@ func testCrushUsecase(bin, dir string) *ReviewUsecase {
 	}}
 }
 
+func testLocationPlan(comments ...domain.Comment) locationPlan {
+	plan := locationPlan{All: make([]resolvedFinding, 0, len(comments))}
+	for _, c := range comments {
+		plan.All = append(plan.All, resolvedFinding{Original: c, Resolved: c, Result: locExactInline})
+	}
+	return plan
+}
+
 func TestMalformedOutputRetriedAtMostOnce(t *testing.T) {
 	worktree := t.TempDir()
 
@@ -133,7 +141,7 @@ func TestUnaccountedStillPresentNeverApproves(t *testing.T) {
 			},
 		}
 		// The verdict on such an output is never REQUEST_CHANGES.
-		state := enforceReconciliationAccounting(review, 0, "completed", "COMMENT", domain.RepoConfig{}, nil)
+		state := enforceReconciliationAccounting(review, 0, "completed", "COMMENT", domain.RepoConfig{}, nil, testLocationPlan(comments...))
 		if state != "reconciliation_unavailable" {
 			t.Fatalf("unaccounted still_present did not degrade reconciliation: %s", state)
 		}
@@ -209,7 +217,7 @@ func TestUnaccountedStillPresentNeverApproves(t *testing.T) {
 		Comments:      []domain.Comment{{Path: "a.go", Line: 1, Severity: "high", Body: "b"}},
 		PriorFindings: []domain.PriorFindingStatus{{Path: "a.go", Line: 1, Status: "still_present"}},
 	}
-	if state := enforceReconciliationAccounting(accounted, 1, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil); state != "completed" {
+	if state := enforceReconciliationAccounting(accounted, 1, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil, testLocationPlan(accounted.Comments...)); state != "completed" {
 		t.Fatalf("accounted still_present wrongly degraded: %s", state)
 	}
 }
@@ -219,7 +227,7 @@ func TestPhase2BlockerReplacesCleanSummary(t *testing.T) {
 		Summary:  "Looks clean, no issues found.",
 		Comments: []domain.Comment{{Path: "a.go", Line: 1, Severity: "high", Body: "b"}},
 	}
-	enforceReconciliationAccounting(review, 0, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil)
+	enforceReconciliationAccounting(review, 0, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil, testLocationPlan(review.Comments...))
 	if strings.HasPrefix(review.Summary, "Looks clean") {
 		t.Fatalf("clean phase 1 summary contradicts phase 2 blockers: %q", review.Summary)
 	}
@@ -231,7 +239,7 @@ func TestPhase2BlockerReplacesCleanSummary(t *testing.T) {
 		Summary:  "Looks clean, no issues found.",
 		Comments: []domain.Comment{{Path: "a.go", Line: 1, Severity: "high", Body: "b"}},
 	}
-	enforceReconciliationAccounting(fresh, 1, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil)
+	enforceReconciliationAccounting(fresh, 1, "completed", "REQUEST_CHANGES", domain.RepoConfig{}, nil, testLocationPlan(fresh.Comments...))
 	if fresh.Summary != "Looks clean, no issues found." {
 		t.Fatalf("fresh-defect summary rewritten: %q", fresh.Summary)
 	}
@@ -337,7 +345,7 @@ echo '{"prior_findings_status":[{"path":"store.go","line":9,"status":"still_pres
 	review := &domain.Output{}
 	observation := queue.ReviewAttempt{}
 
-	ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, domain.RepoConfig{}, review, "", &observation)
+	ok := r.reconcileFindingsWithStatus(context.Background(), j, worktree, pr, prev, domain.RepoConfig{}, review, nil, "", &observation)
 	if !ok {
 		t.Fatal("reconcile failed")
 	}
@@ -509,7 +517,7 @@ func TestAdvisoryPriorFindingDoesNotVetoApproval(t *testing.T) {
 			{Path: "b.go", Line: 2, Status: "still_present"},
 		},
 	}
-	state := enforceReconciliationAccounting(review, 0, "completed", "COMMENT", rc, prev)
+	state := enforceReconciliationAccounting(review, 0, "completed", "COMMENT", rc, prev, testLocationPlan(review.Comments...))
 	if state != "completed" {
 		t.Fatalf("advisory still_present degraded reconciliation: %s", state)
 	}
@@ -535,7 +543,7 @@ func TestAdvisoryPriorFindingDoesNotVetoApproval(t *testing.T) {
 		{Path: "a.go", Line: 1, Body: "**HIGH**: blocker A"},
 		{Path: "b.go", Line: 2, Body: "**HIGH**: blocker B"},
 	}}
-	state2 := enforceReconciliationAccounting(review2, 0, "completed", "COMMENT", rc, prevHigh)
+	state2 := enforceReconciliationAccounting(review2, 0, "completed", "COMMENT", rc, prevHigh, testLocationPlan(review2.Comments...))
 	if state2 == "completed" || allPriorFixed(review2, 2, state2, rc, prevHigh) {
 		t.Fatal("blocking still_present failed to veto")
 	}

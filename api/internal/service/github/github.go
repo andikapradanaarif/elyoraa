@@ -65,6 +65,7 @@ type PRInfo struct {
 // FileInfo holds per-file diff data.
 type FileInfo struct {
 	MetadataOnly bool
+	Binary       bool
 	PreviousPath string
 	Path         string
 	Patch        string
