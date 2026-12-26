@@ -88,7 +88,7 @@ func TestMentionAuthorizationIntake(t *testing.T) {
 
 func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 	quoted := "> @elyoraa /accept\n> @elyoraa /split"
-	if got := mentionCommand(quoted); got != "" {
+	if got := mentionCommand(quoted, "elyoraa", false); got != "" {
 		t.Fatalf("quoted slash command parsed as %q", got)
 	}
 	if got := classifyOversize("> @elyoraa go ahead and create the issues"); got != oversizePropose {
@@ -99,8 +99,37 @@ func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 	}
 	// A quoted opening fence must not swallow the real unquoted mention below.
 	mixed := "> ```text\n> example\n> ```\n@elyoraa /review"
-	if got := mentionCommand(mixed); got != "review" {
+	if got := mentionCommand(mixed, "elyoraa", false); got != "review" {
 		t.Fatalf("real mention after quoted fence parsed as %q", got)
+	}
+	for _, body := range []string{
+		"```text\n@elyoraa /accept\n```",
+		"`@elyoraa /accept`",
+		"@elyoraa don't /accept this yet",
+		"@elyoraa explain the /review handler",
+	} {
+		if got := mentionCommand(body, "elyoraa", false); got != "" {
+			t.Fatalf("non-command %q parsed as %q", body, got)
+		}
+	}
+	for body, want := range map[string]string{
+		"@elyoraa: /accept": "accept",
+		"@elyoraa, /review": "review",
+		"@elyoraa   /split": "split",
+		"@elyoraa; /review": "review",
+	} {
+		if got := mentionCommand(body, "elyoraa", false); got != want {
+			t.Fatalf("anchored command %q parsed as %q, want %q", body, got, want)
+		}
+	}
+	if got := mentionCommand("elyoraa /review", "elyoraa", true); got != "review" {
+		t.Fatalf("bare-handle command parsed as %q", got)
+	}
+	if got := mentionCommand("/review", "elyoraa", true); got != "review" {
+		t.Fatalf("bare slash command parsed as %q", got)
+	}
+	if got := mentionCommand("don't /review", "elyoraa", true); got != "" {
+		t.Fatalf("negated bare command parsed as %q", got)
 	}
 }
 

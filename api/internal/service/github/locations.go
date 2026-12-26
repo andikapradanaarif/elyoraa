@@ -9,6 +9,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"golang.org/x/net/http2"
 
 	go_github "github.com/google/go-github/v88/github"
 )
@@ -157,7 +160,11 @@ func ClassifyPublicationError(err error) string {
 	var netErr net.Error
 	var syntaxErr *json.SyntaxError
 	var decodeErr *json.UnmarshalTypeError
-	if errors.As(err, &netErr) || errors.As(err, &syntaxErr) || errors.As(err, &decodeErr) {
+	var streamErr http2.StreamError
+	var goAwayErr http2.GoAwayError
+	if errors.As(err, &netErr) || errors.As(err, &syntaxErr) || errors.As(err, &decodeErr) ||
+		errors.As(err, &streamErr) || errors.As(err, &goAwayErr) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
 		return PubErrUncertain
 	}
 	var rlErr *go_github.RateLimitError

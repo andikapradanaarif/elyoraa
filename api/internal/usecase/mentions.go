@@ -6,8 +6,8 @@ import (
 )
 
 var (
-	fencedCodeBlockRe = regexp.MustCompile("(?s)(```[^\\n]*\\n.*?```|~~~[^\\n]*\\n.*?~~~)")
-	bareCmdPrefixes   = []string{
+	inlineCodeSpanRe = regexp.MustCompile("(?s)`[^`]*`")
+	bareCmdPrefixes  = []string{
 		"/review", "/rereview", "/split", "/accept",
 		"please re-review", "please rereview", "please review",
 		"re-review", "rereview", "review again", "review this", "review",
@@ -15,20 +15,48 @@ var (
 	}
 )
 
-// stripNonActionableMarkdown removes Markdown blockquote lines and fenced code
-// blocks so quoted historical mentions or example snippets cannot trigger work.
-// Blockquotes are removed first: a quoted opening fence must not be allowed to
-// swallow a real, unquoted mention later in the comment.
+// stripNonActionableMarkdown removes Markdown blockquote lines, fenced code
+// blocks, and inline code spans so quoted historical mentions or examples
+// cannot trigger work. Blockquotes are removed first: a quoted opening fence
+// must not be allowed to swallow a real, unquoted mention later in the
+// comment. Fences are line-anchored like the protocol fence parser — an
+// opening or closing delimiter inside prose is data, not a fence.
 func stripNonActionableMarkdown(body string) string {
 	var out []string
 	for line := range strings.SplitSeq(body, "\n") {
-		trimmed := strings.TrimLeft(line, " \t")
+		trimmed := strings.TrimLeft(line, " 	")
 		if strings.HasPrefix(trimmed, ">") {
 			continue
 		}
 		out = append(out, line)
 	}
-	return fencedCodeBlockRe.ReplaceAllString(strings.Join(out, "\n"), "\n")
+	withoutFences := stripMarkdownFences(strings.Join(out, "\n"))
+	return inlineCodeSpanRe.ReplaceAllString(withoutFences, " ")
+}
+
+func stripMarkdownFences(text string) string {
+	var out []string
+	inFence := false
+	marker := ""
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") {
+				inFence, marker = true, "```"
+				continue
+			}
+			if strings.HasPrefix(trimmed, "~~~") {
+				inFence, marker = true, "~~~"
+				continue
+			}
+			out = append(out, line)
+			continue
+		}
+		if trimmed == marker {
+			inFence = false
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // detectMention reports whether body contains an actionable mention of handle.

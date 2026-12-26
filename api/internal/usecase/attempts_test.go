@@ -1,17 +1,22 @@
 package usecase
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
+	ghservice "github.com/andikapradanaarif/elyoraa/internal/service/github"
+	go_github "github.com/google/go-github/v88/github"
 )
 
 func TestIssueReplay(t *testing.T) {
@@ -24,9 +29,9 @@ func TestIssueReplay(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
 		case "/app/installations/1/access_tokens":
-			fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
 		case "/repos/o/r/labels":
-			fmt.Fprint(w, `[{"name":"bot"}]`)
+			_, _ = fmt.Fprint(w, `[{"name":"bot"}]`)
 		case "/repos/o/r/issues":
 			if r.Method == "GET" {
 				fmt.Fprintf(w, `[{"user":{"login":"other"},"body":%q,"html_url":"forged"},{"user":{"login":"bot[bot]"},"body":%q,"html_url":"https://example.com/2"}]`, uncertain, uncertain)
@@ -73,6 +78,101 @@ func TestIssueReplay(t *testing.T) {
 	defer mu.Unlock()
 	if strings.Join(titles, ",") != "First,Second,Third" {
 		t.Fatal(titles)
+	}
+}
+
+func TestCreateIssuesRecreatesAfterConfirmedAbsence(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/labels":
+			_, _ = fmt.Fprint(w, `[{"name":"bot"}]`)
+		case "/repos/o/r/issues":
+			if r.Method == "GET" {
+				// A complete, successful scan proves the lost write never created
+				// the issue; this is different from a search/List error.
+				_, _ = fmt.Fprint(w, `[]`)
+				return
+			}
+			attempt := posts.Add(1)
+			if attempt == 1 {
+				http.Error(w, "lost before commit", http.StatusBadGateway)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"number":9,"html_url":"https://example.com/9"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "bot"}, gh: fixtureClient(t, server.URL), q: queue.New(1, nil, nil, 3)}
+	j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, DeliveryID: "event", Type: "issue", PriorBotReply: true, TriggerAssociation: "OWNER"}
+	props := []domain.ProposedIssue{{Title: "Recreate me"}}
+	if note, err := r.createIssues(t.Context(), j, props); err == nil || !strings.Contains(note, "Could not confirm") {
+		t.Fatalf("first unconfirmed attempt note=%q err=%v", note, err)
+	}
+	note, err := r.createIssues(t.Context(), j, props)
+	if err != nil || !strings.Contains(note, "https://example.com/9") {
+		t.Fatalf("confirmed-absent retry note=%q err=%v", note, err)
+	}
+	if posts.Load() != 2 {
+		t.Fatalf("issue create posts = %d, want initial attempt plus one recreation", posts.Load())
+	}
+}
+
+func TestCreateIssuesPreservesPartialLinksOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/labels":
+			_, _ = fmt.Fprint(w, `[{"name":"bot"}]`)
+		case "/repos/o/r/issues":
+			if posts.Add(1) == 1 {
+				_, _ = fmt.Fprint(w, `{"number":1,"html_url":"https://example.com/1"}`)
+				go func() {
+					time.Sleep(10 * time.Millisecond)
+					cancel()
+				}()
+				return
+			}
+			// The second write may already be in flight when cancellation lands;
+			// either it fails or the next loop iteration observes ctx.Err(). Both
+			// paths must preserve the first confirmed link.
+			time.Sleep(100 * time.Millisecond)
+			_, _ = fmt.Fprint(w, `{"number":2,"html_url":"https://example.com/2"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	r := &ReviewUsecase{cfg: &config.Config{BotHandle: "bot"}, gh: fixtureClient(t, server.URL), q: queue.New(1, nil, nil, 3)}
+	j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, DeliveryID: "event", Type: "issue", PriorBotReply: true, TriggerAssociation: "OWNER"}
+	note, err := r.createIssues(ctx, j, []domain.ProposedIssue{{Title: "First"}, {Title: "Second"}})
+	if err == nil {
+		t.Fatal("cancellation did not stop the batch")
+	}
+	if !strings.Contains(note, "https://example.com/1") || strings.Contains(note, "https://example.com/2") {
+		t.Fatalf("partial links were not preserved: %q", note)
+	}
+}
+
+func TestIssueCreateRequestTimeoutRemainsUnconfirmed(t *testing.T) {
+	mkErr := func(status int) error {
+		return &go_github.ErrorResponse{Response: &http.Response{StatusCode: status}, Message: "x"}
+	}
+	if ghservice.IsConfirmedIssueNotCreated(mkErr(http.StatusRequestTimeout)) {
+		t.Fatal("408 must remain ambiguous because the write may have committed")
+	}
+	if !ghservice.IsConfirmedIssueNotCreated(mkErr(http.StatusUnprocessableEntity)) {
+		t.Fatal("422 is a definitive non-creation rejection")
 	}
 }
 

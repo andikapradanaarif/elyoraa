@@ -36,6 +36,6 @@ if [ -z "$ELYORAA_GIT_HOST" ] || [ "$host" != "$ELYORAA_GIT_HOST" ]; then
 fi
 
 case "$prompt" in
-  *Username*) echo "x-access-token" ;;
-  *Password*) cat "$ELYORAA_GIT_TOKEN_FILE" ;;
+  Username*) echo "x-access-token" ;;
+  Password*) cat "$ELYORAA_GIT_TOKEN_FILE" ;;
 esac

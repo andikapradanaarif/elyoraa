@@ -83,6 +83,8 @@ func TestCanSupersedeTable(t *testing.T) {
 		{"dispatched split vs auto split", mk("split", domain.OriginAuto, "d1"), mk("split", domain.OriginDispatched, "d2"), true},
 		{"dispatched review vs keyword split", mk("split", domain.OriginMentionKeyword, "d1"), mk("review", domain.OriginDispatched, "d2"), true},
 		{"dispatched vs dispatched", mk("split", domain.OriginDispatched, "d1"), mk("review", domain.OriginDispatched, "d2"), true},
+		{"empty type is review cur", mk("", domain.OriginDispatched, "d1"), mk("review", domain.OriginDispatched, "d2"), false},
+		{"empty type is review new", mk("review", domain.OriginDispatched, "d1"), mk("", domain.OriginDispatched, "d2"), false},
 		{"dispatched vs accepted", mk("split", domain.OriginAccepted, "d1"), mk("review", domain.OriginDispatched, "d2"), false},
 
 		// Acceptance is the strongest intent.

@@ -8,16 +8,19 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	go_github "github.com/google/go-github/v88/github"
+	"golang.org/x/net/http2"
 )
 
 func writeTempTestKey(t *testing.T) string {
@@ -145,6 +148,10 @@ func TestClassifyPublicationErrorAndFindMarkedReview(t *testing.T) {
 		{mkErr(429, "Too many requests"), PubErrRateLimit},
 		{mkErr(502, "Bad gateway"), PubErrUncertain},
 		{context.DeadlineExceeded, PubErrUncertain},
+		{http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal}, PubErrUncertain},
+		{http2.GoAwayError{LastStreamID: 1, ErrCode: http2.ErrCodeNo}, PubErrUncertain},
+		{fmt.Errorf("write: %w", syscall.EPIPE), PubErrUncertain},
+		{fmt.Errorf("use closed conn: %w", net.ErrClosed), PubErrUncertain},
 	}
 	for _, tc := range cases {
 		if got := ClassifyPublicationError(tc.err); got != tc.want {

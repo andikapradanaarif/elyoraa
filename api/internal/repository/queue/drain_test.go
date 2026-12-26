@@ -321,3 +321,50 @@ func TestTerminalWritesSurviveJobOutlivingBudget(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// A drain timeout must not delete the durable queue row for a worker that
+// shutdown then cancels. Leaving it in inflight lets the next OpenBoltDB move
+// it back to jobs instead of stranding the visible in-progress comment.
+func TestBoltDrainTimeoutPreservesCancelledClaim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	b, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("OpenBoltDB: %v", err)
+	}
+
+	jobStarted := make(chan struct{})
+	q := NewWithBackend(1, ProcessorFunc(func(ctx context.Context, j domain.Review) (int, error) {
+		close(jobStarted)
+		<-ctx.Done()
+		return 0, ErrJobCancelled
+	}), nil, b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan struct{})
+	go func() { q.Start(ctx); close(startDone) }()
+	job := domain.Review{JobKey: "o/r/1/preserve", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "abc"}
+	if !q.Submit(ctx, job) {
+		t.Fatal("submit failed")
+	}
+	<-jobStarted
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	q.Stop(drainCtx)
+	drainCancel()
+	cancel()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not finish after cancellation")
+	}
+
+	b2, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = b2.Close() }()
+	got, ok := b2.Next(context.Background())
+	if !ok || got.JobKey != job.JobKey {
+		t.Fatalf("cancelled in-flight job was not preserved for restart: ok=%v job=%+v", ok, got)
+	}
+}

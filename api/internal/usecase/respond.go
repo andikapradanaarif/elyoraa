@@ -125,6 +125,9 @@ type respondActions struct {
 func parseRespondActions(out string) (respondActions, string, error) {
 	var acts respondActions
 	matches := findFencedBlocks(out, "elyoraa-actions")
+	if countOpeningFences(out, "elyoraa-actions") > len(matches) {
+		return respondActions{}, out, fmt.Errorf("unclosed elyoraa-actions fence")
+	}
 	if len(matches) == 0 {
 		return acts, out, nil
 	}
@@ -139,9 +142,17 @@ func parseRespondActions(out string) (respondActions, string, error) {
 // parsed — a malformed block probably truncated a real action — and runs
 // with no visible reply text at all.
 func validateRespondOutput(out string) error {
-	_, text, err := parseRespondActions(out)
+	acts, text, err := parseRespondActions(out)
 	if err != nil {
 		return err
+	}
+	analysis, create := false, false
+	for _, a := range acts.Actions {
+		analysis = analysis || a.Type == "request_issue_analysis"
+		create = create || a.Type == "create_issues"
+	}
+	if analysis && create {
+		return fmt.Errorf("request_issue_analysis and create_issues are mutually exclusive")
 	}
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("empty reply text")
@@ -370,6 +381,10 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 	var proposed []domain.ProposedIssue
 	dispatched := false        // request_review/request_split are mutually exclusive
 	issueAnalysisSent := false // duplicate analysis actions are idempotent, not parallel jobs
+	analysisDeclared := false
+	for _, a := range acts.Actions {
+		analysisDeclared = analysisDeclared || a.Type == "request_issue_analysis"
+	}
 
 	for _, a := range acts.Actions {
 		if r.metrics != nil {
@@ -418,6 +433,10 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 				notes = append(notes, note)
 			}
 		case "create_issues":
+			if analysisDeclared {
+				notes = append(notes, "\n- `create_issues` skipped — it cannot be combined with `request_issue_analysis`.")
+				continue
+			}
 			if len(a.Issues) == 0 {
 				slog.Warn("respond: create_issues with empty issues list", "job", j.JobKey)
 				continue

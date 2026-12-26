@@ -52,9 +52,13 @@ func (c *Cache) ListCloned() ([]ClonedRepo, error) {
 // ValidRepoSlug reports whether owner/repo is a well-formed GitHub slug —
 // the console writes this into the filesystem, so the shape is strict.
 func ValidRepoSlug(owner, repo string) bool {
+	lowerRepo := strings.ToLower(repo)
 	return repoSlug.MatchString(owner+"/"+repo) &&
 		owner != "." && repo != "." &&
-		!strings.Contains(repo, "..") && !strings.Contains(owner, "..")
+		!strings.Contains(repo, "..") && !strings.Contains(owner, "..") &&
+		!strings.HasSuffix(lowerRepo, ".git") &&
+		!strings.HasSuffix(lowerRepo, ".git.lock") &&
+		!strings.HasSuffix(lowerRepo, ".tmp-clone")
 }
 
 // CloneBare performs the initial registration clone for a repository that

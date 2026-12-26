@@ -103,6 +103,24 @@ func (r *ReviewUsecase) SetQueue(q *queue.Queue) {
 	r.tracker = q.Tracker()
 }
 
+// skipUnavailableRepo clears a job whose repository disappeared or was
+// disabled after enqueue. The queued/in-progress comment is deleted and its
+// ID cleared immediately so terminal bookkeeping or retries cannot edit a
+// stale status into a final-looking message.
+func (r *ReviewUsecase) skipUnavailableRepo(ctx context.Context, j *domain.Review, reason string) error {
+	if j.PendingCommentID != 0 {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+		_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+		cancel()
+		j.PendingCommentID = 0
+	}
+	if r.store != nil && j.DeliveryID != "" {
+		_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", reason)
+	}
+	slog.Info("skipping job: "+reason, "job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
+	return queue.ErrJobCancelled
+}
+
 // Process implements queue.Processor.
 func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts int, err error) {
 	attempts = 1
@@ -169,8 +187,15 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	ctx, cancel := context.WithTimeout(jobCtx, r.jobTimeout(&j))
 	defer cancel()
 
-	if r.cache != nil && r.cfg.RegisteredRepos != "" && !r.cache.Registered(j.Owner, j.Repo) {
-		return 0, queue.ErrJobCancelled
+	// Registration and repo policy are intake invariants for every job type,
+	// not just the PR-review path. A repo removed or disabled after enqueue
+	// must not run issue analysis, respond dispatch, or an accepted split.
+	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
+	switch {
+	case r.cache != nil && !r.cache.Registered(j.Owner, j.Repo):
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
+	case !repoEnabled(rc):
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 	}
 	if j.IsIssue() {
 		return r.processIssue(ctx, &j)
@@ -183,7 +208,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// running state so the PR reflects that work has actually started.
 	r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
 
-	if mentionCommand(j.TriggerComment) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
+	if mentionCommand(j.TriggerComment, r.cfg.BotHandle, r.cfg.MentionBareCommands) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
 		err := r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
 		if err == nil {
 			r.markStatus(ctx, j, "completed")
@@ -191,9 +216,6 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return 0, err
 	}
 	if j.IsSplit() && j.SplitCreate {
-		if !r.cache.Registered(j.Owner, j.Repo) {
-			return 0, queue.ErrJobCancelled
-		}
 		err := r.acceptProposal(ctx, &j)
 		if errors.Is(err, queue.ErrProposalChanged) {
 			_ = r.publishResult(ctx, j, "The proposal is no longer current. Request a new split before accepting.")
@@ -213,20 +235,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 
 	skipUnregistered := func() (int, error) {
-		// Repo unregistered after enqueue — audit/log only, nothing
-		// posts to GitHub. The pending comment is deleted so no stale
-		// "in progress" is left behind.
-		if j.PendingCommentID != 0 {
-			delCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
-			cancel()
-		}
-		if r.store != nil && j.DeliveryID != "" {
-			_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo not registered")
-		}
-		slog.Info("skipping job: repo not registered",
-			"job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
-		return attempts, queue.ErrJobCancelled
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
 	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return skipUnregistered()
@@ -297,20 +306,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 	}
 
-	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
+	rc = loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
 	if !repoEnabled(rc) {
-		// Policy disabled the repo after the job enqueued. Nothing posts to
-		// GitHub — mirror the unregistered skip and clear the pending note.
-		if j.PendingCommentID != 0 {
-			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
-			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
-			cancel()
-		}
-		if r.store != nil && j.DeliveryID != "" {
-			_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo disabled")
-		}
-		slog.Info("skipping job: repo disabled by policy", "job", j.JobKey)
-		return attempts, queue.ErrJobCancelled
+		// Policy disabled the repo after the job enqueued — mirror the
+		// unregistered skip and clear the pending note without posting further.
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 	}
 	gen := reviewExclusions(ctx, r.cache, j.Owner, j.Repo, j.IgnoredPaths)
 	prInfo.ExclusionsResolved = true
@@ -1331,8 +1331,11 @@ func (r *ReviewUsecase) verifyPublicationTarget(ctx context.Context, j *domain.R
 			return queue.ErrJobCancelled
 		}
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return nil
 }
@@ -1344,8 +1347,11 @@ func (r *ReviewUsecase) verifyTarget(ctx context.Context, j *domain.Review, prIn
 }
 
 func (r *ReviewUsecase) verifyTargetWithPolicy(ctx context.Context, j *domain.Review, prInfo *github.PRInfo, skipLabel string) error {
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	current, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
 	if ctx.Err() == context.Canceled {
@@ -1366,8 +1372,11 @@ func (r *ReviewUsecase) verifyTargetWithPolicy(ctx context.Context, j *domain.Re
 		r.markStatus(ctx, *j, "cancelled")
 		return queue.ErrJobCancelled
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	return nil
@@ -1619,8 +1628,11 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	if err != nil {
 		return attempts, err
 	}
-	p.Head, p.Base, p.Status = j.HeadSHA, j.BaseSHA, "open"
-	p.ID = fingerprint(key, j.HeadSHA, j.BaseSHA, j.DeliveryID, renderProposal(p))
+	// Base is the branch name, not its moving tip SHA: an unrelated merge
+	// advancing main must not invalidate the proposal, while retargeting the
+	// PR or pushing a new head still must.
+	p.Head, p.Base, p.Status = j.HeadSHA, prInfo.BaseRef, "open"
+	p.ID = fingerprint(key, j.HeadSHA, prInfo.BaseRef, j.DeliveryID, renderProposal(p))
 	response := r.formatSplitProposal(j, prInfo, size, gate, renderProposal(p)+r.stackHint(ctx, worktree, j, prInfo))
 	if err := r.verifyTarget(ctx, j, prInfo); err != nil {
 		return attempts, err

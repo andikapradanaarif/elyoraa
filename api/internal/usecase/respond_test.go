@@ -16,6 +16,9 @@ import (
 )
 
 func testWebhookUsecase(cfg *config.Config) *WebhookUsecase {
+	if cfg.BotHandle == "" {
+		cfg.BotHandle = "elyoraa"
+	}
 	q := queue.New(1, nil, nil, 8)
 	return &WebhookUsecase{cfg: cfg, d: dedup.New(), q: q, store: repository.NewWebhookStore(nil)}
 }
@@ -165,7 +168,7 @@ func TestApplySizeGate_SlashCommands(t *testing.T) {
 	// /split jumps straight to a proposal — dispatched, not triaged.
 	u = newUC()
 	j = domain.Review{Owner: "o", Repo: "r", PRNumber: 7, HeadSHA: "abc",
-		TriggerComment: "please /split this", TriggerAssociation: "MEMBER"}
+		TriggerComment: "@elyoraa /split", TriggerAssociation: "MEMBER"}
 	u.applySizeGate(context.Background(), &j, domain.RepoConfig{}, smallPRInfo(), sizeStats{})
 	if j.Type != "split" || j.SplitCreate || j.Origin != domain.OriginDispatched {
 		t.Fatalf("/split should produce a dispatched proposal, got type=%q create=%v origin=%q",
@@ -424,6 +427,13 @@ func TestValidateRespondOutput(t *testing.T) {
 	}
 	if err := validateRespondOutput("```elyoraa-actions\n{\"actions\":[]}\n```"); err == nil {
 		t.Fatal("reply with no visible text should fail validation")
+	}
+	if err := validateRespondOutput("visible reply\n```elyoraa-actions\n{\"actions\":[]}"); err == nil {
+		t.Fatal("unclosed actions fence should fail validation")
+	}
+	both := "visible reply\n```elyoraa-actions\n" + `{"actions":[{"type":"request_issue_analysis"},{"type":"create_issues","issues":[{"title":"A","body":"b"}]}]}` + "\n```"
+	if err := validateRespondOutput(both); err == nil {
+		t.Fatal("request_issue_analysis and create_issues together should fail validation")
 	}
 }
 

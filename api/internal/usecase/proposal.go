@@ -62,7 +62,8 @@ func renderProposal(p queue.Proposal) string {
 
 func bindProposal(store *queue.Journal, ctx context.Context, j *domain.Review) bool {
 	p, err := store.Proposal(ctx, proposalKey(j))
-	if err != nil || p.ID == "" || p.Head != j.HeadSHA || p.Base != j.BaseSHA || p.Status != "open" {
+	bindable := p.Status == "open" || (p.Status == "accepted" && !p.IssuesComplete)
+	if err != nil || p.ID == "" || p.Head != j.HeadSHA || !bindable {
 		return false
 	}
 	j.ProposalID = p.ID
@@ -79,30 +80,33 @@ func (r *ReviewUsecase) acceptProposal(ctx context.Context, j *domain.Review) er
 	if err != nil {
 		return err
 	}
-	if p.ID != j.ProposalID || p.Head != j.HeadSHA || p.Base != j.BaseSHA || len(p.Issues) == 0 {
+	if p.ID != j.ProposalID || p.Head != j.HeadSHA || len(p.Issues) == 0 {
 		return queue.ErrProposalChanged
 	}
 	pr, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
 	if err != nil {
 		return err
 	}
-	if pr.IsDraft || pr.Closed || pr.Merged || pr.HeadSHA != p.Head || pr.BaseSHA != p.Base {
+	if pr.IsDraft || pr.Closed || pr.Merged || pr.HeadSHA != p.Head || pr.BaseRef != p.Base {
 		return queue.ErrProposalChanged
 	}
+	current := p
 	if p.Status == "open" {
 		next := p
 		next.Status = "accepted"
 		next.AcceptedBy = j.DeliveryID
+		next.IssuesComplete = false
 		if err = store.ReplaceProposal(ctx, key, p, next); err != nil {
 			if r.metrics != nil && errors.Is(err, queue.ErrProposalChanged) {
 				r.metrics.IncSplitEvent("rejected_stale")
 			}
 			return err
 		}
+		current = next
 		if r.metrics != nil {
 			r.metrics.IncSplitEvent("accepted")
 		}
-	} else if p.Status != "accepted" || p.AcceptedBy != j.DeliveryID {
+	} else if p.Status != "accepted" || (p.IssuesComplete && p.AcceptedBy != j.DeliveryID) {
 		if r.metrics != nil {
 			r.metrics.IncSplitEvent("rejected_stale")
 		}
@@ -111,6 +115,13 @@ func (r *ReviewUsecase) acceptProposal(ctx context.Context, j *domain.Review) er
 	note, createErr := r.createIssues(ctx, j, p.Issues)
 	if err = r.publishResult(ctx, *j, "Accepted the saved split proposal."+note); err != nil {
 		return err
+	}
+	if createErr == nil && !current.IssuesComplete {
+		complete := current
+		complete.IssuesComplete = true
+		if err = store.ReplaceProposal(ctx, key, current, complete); err != nil {
+			return err
+		}
 	}
 	return createErr
 }

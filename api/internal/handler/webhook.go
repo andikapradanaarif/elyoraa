@@ -82,22 +82,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("webhook received", "event", eventType, "delivery", deliveryID)
 
-	// GitHub sends a ping event when the webhook is first configured.
-	// Respond with 200 so GitHub marks the webhook as active.
-	if eventType == "ping" {
-		slog.Info("webhook ping received", "delivery", deliveryID)
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	if h.cfg.Paused {
-		// Global kill switch: acknowledge and drop everything while the
-		// server stays healthy for probes.
-		slog.Info("webhook dropped: paused", "event", eventType, "delivery", deliveryID)
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
 	ctx := usecase.WithDeliveryID(r.Context(), deliveryID)
 	ctx = usecase.WithEventType(ctx, eventType)
 

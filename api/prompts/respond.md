@@ -83,7 +83,7 @@ Actions are declared, not executed. End your reply with at most one fenced `elyo
 
 Rules:
 
-- `request_review` and `request_split` are mutually exclusive — declare at most one.
+- `request_review` and `request_split` are mutually exclusive — declare at most one. `request_issue_analysis` and `create_issues` are likewise mutually exclusive.
 - Declare `create_issues` only on an issue when the current trigger comment is a collaborator's explicit acceptance of a proposal **visible in the discussion above**. Earlier-thread or quoted acceptance is not enough. If no proposal exists in the thread, say so instead of emitting the block — the host rejects `create_issues` when no proposal is on record.
 - The host enforces permissions: only repository collaborators (and the PR/issue author, for requests) can trigger actions. If the requester isn't one, explain that instead of declaring the action.
 - If no action fits, declare nothing — a plain reply is always correct for questions, discussion, or out-of-scope requests.

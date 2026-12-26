@@ -56,7 +56,28 @@ var fetchRacePatterns = []string{
 func serverGitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	argv := []string{"--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
 	argv = append(argv, args...)
-	return exec.CommandContext(ctx, "git", argv...)
+	cmd := exec.CommandContext(ctx, "git", argv...)
+	isolateChildProcessGroup(cmd)
+	return cmd
+}
+
+// isolateChildProcessGroup mirrors the worker-side git/crush process
+// isolation. Server-side fetches can spawn credential helpers and transports;
+// cancellation must kill that tree rather than only the git leader.
+func isolateChildProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if err == syscall.ESRCH {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
 }
 
 func (c *Cache) gitCommand(ctx context.Context, tokenFile string, args ...string) *exec.Cmd {
@@ -203,19 +224,23 @@ func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaul
 	// from the default branch — it must stay fresh even when the PR targets
 	// a different base, or a policy change on main is silently missed.
 	defBranch := ""
-	if out, err := serverGitCommand(ctx, "-C", bare, "symbolic-ref", "--short", "-q", "HEAD").Output(); err == nil {
+	if out, err := c.gitCommand(ctx, "", "-C", bare, "symbolic-ref", "--short", "-q", "HEAD").Output(); err == nil {
 		defBranch = strings.TrimSpace(string(out))
 	}
 	updateHEAD := func(branch string) {
-		if err := serverGitCommand(ctx, "-C", bare, "symbolic-ref", "HEAD", "refs/heads/"+branch).Run(); err == nil {
+		if err := c.gitCommand(ctx, "", "-C", bare, "symbolic-ref", "HEAD", "refs/heads/"+branch).Run(); err == nil {
 			defBranch = branch
 		}
 	}
-	// GitHub knows the remote's default branch authoritatively. A rename
-	// (master → main) leaves the bare HEAD pointing at a ref the remote
-	// deleted, so trust the hint over the stale symref.
+	// GitHub knows the remote's default branch authoritatively. Use it to
+	// select this fetch's refspecs, but do not move the symref until a fetch
+	// actually succeeds — otherwise a failed fetch can leave HEAD pointing at
+	// a ref the clone has never fetched.
+	effectiveDefBranch := defBranch
+	desiredHEAD := ""
 	if defaultBranchHint != "" && defaultBranchHint != defBranch {
-		updateHEAD(defaultBranchHint)
+		effectiveDefBranch = defaultBranchHint
+		desiredHEAD = defaultBranchHint
 	}
 	buildRefspecs := func() []string {
 		rs := []string{
@@ -224,11 +249,11 @@ func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaul
 		switch {
 		case baseRef != "":
 			rs = append(rs, "+refs/heads/"+baseRef+":refs/heads/"+baseRef)
-			if defBranch != "" && defBranch != baseRef {
-				rs = append(rs, "+refs/heads/"+defBranch+":refs/heads/"+defBranch)
+			if effectiveDefBranch != "" && effectiveDefBranch != baseRef {
+				rs = append(rs, "+refs/heads/"+effectiveDefBranch+":refs/heads/"+effectiveDefBranch)
 			}
-		case defBranch != "":
-			rs = append(rs, "+refs/heads/"+defBranch+":refs/heads/"+defBranch)
+		case effectiveDefBranch != "":
+			rs = append(rs, "+refs/heads/"+effectiveDefBranch+":refs/heads/"+effectiveDefBranch)
 		default:
 			rs = append(rs, "HEAD")
 		}
@@ -241,6 +266,9 @@ func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaul
 		cmd := c.gitCommand(ctx, tokenFile, args...)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
+			if desiredHEAD != "" {
+				updateHEAD(desiredHEAD)
+			}
 			return nil
 		}
 		fetchErr := fmt.Errorf("git fetch: %w\n%s", err, out)
@@ -258,6 +286,9 @@ func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaul
 			if ferr := c.fetch(ctx, bare, tokenFile); ferr != nil {
 				return ferr
 			}
+			if desiredHEAD != "" {
+				updateHEAD(desiredHEAD)
+			}
 			return nil
 		}
 		// The remote default branch may have been renamed without the hint
@@ -266,7 +297,8 @@ func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaul
 		if strings.Contains(msg, "couldn't find remote ref") && !resolvedRemote {
 			resolvedRemote = true
 			if branch := c.remoteDefaultBranch(ctx, bare, tokenFile); branch != "" {
-				updateHEAD(branch)
+				effectiveDefBranch = branch
+				desiredHEAD = branch
 				refspecs = buildRefspecs()
 				continue
 			}
@@ -423,6 +455,14 @@ func (c *Cache) AddWorktree(ctx context.Context, owner, repo string, prNumber in
 			return
 		}
 		done = true
+		unlock := c.lockFetch(bare)
+		defer unlock()
+		release, err := c.repoLock(context.Background(), bare)
+		if err != nil {
+			slog.Warn("worktree cleanup could not acquire repository lock", "worktree", worktreePath, "error", err)
+			return
+		}
+		defer release()
 		c.removeWorktree(worktreePath, bare)
 	}
 
@@ -467,13 +507,14 @@ func (c *Cache) Sweep(ctx context.Context, ttl time.Duration) error {
 				// than the TTL truly belongs to no one.
 				bare := filepath.Dir(path) + ".git"
 				unlock := c.lockFetch(bare)
-				defer unlock()
 				release, err := c.repoLock(ctx, bare)
 				if err != nil {
+					unlock()
 					return err
 				}
-				defer release()
 				c.removeWorktree(path, bare)
+				release()
+				unlock()
 			}
 			return filepath.SkipDir
 		}
@@ -486,12 +527,23 @@ func (c *Cache) Sweep(ctx context.Context, ttl time.Duration) error {
 // base. Removing a clone unregisters the repo — under the manual registry
 // model this stays off unless WORKSPACE_DISK_BUDGET_GB is set.
 func (c *Cache) EvictLRU(ctx context.Context, budgetGB int) error {
+	// hasActiveWorktrees prunes dead git metadata as a side effect. Check the
+	// budget before scanning so an already-compliant workspace does not pay
+	// for — or race with — unlocked maintenance it does not need.
+	used, err := c.diskUsageGB(c.base)
+	if err != nil {
+		return err
+	}
+	if used < int64(budgetGB) {
+		return nil
+	}
+
 	// Walk all bare clones and find the one with the oldest last-reviewed file
 	// that has no active worktrees.
 	var oldest string
 	var oldestTime time.Time
 
-	err := filepath.Walk(c.base, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(c.base, func(path string, info os.FileInfo, err error) error {
 		if err != nil || !info.IsDir() {
 			return nil
 		}
@@ -526,14 +578,6 @@ func (c *Cache) EvictLRU(ctx context.Context, budgetGB int) error {
 	}
 
 	if oldest == "" {
-		return nil
-	}
-
-	used, err := c.diskUsageGB(c.base)
-	if err != nil {
-		return err
-	}
-	if used < int64(budgetGB) {
 		return nil
 	}
 

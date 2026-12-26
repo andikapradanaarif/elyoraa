@@ -25,7 +25,16 @@ type validatedReview struct {
 }
 
 func validateFinalReview(ctx context.Context, j *domain.Review, pr *github.PRInfo, review *domain.Output, policy domain.RepoConfig, locations locationPlan) (validatedReview, error) {
-	if ctx.Err() != nil || pr.Owner != j.Owner || pr.Repo != j.Repo || pr.Number != j.PRNumber ||
+	if ctx.Err() == context.Canceled {
+		return validatedReview{}, queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		// A deadline is an exhausted job budget, not proof of supersession:
+		// recording it as cancellation would hide a failure that operators
+		// must be able to inspect and retry.
+		return validatedReview{}, ctx.Err()
+	}
+	if pr.Owner != j.Owner || pr.Repo != j.Repo || pr.Number != j.PRNumber ||
 		pr.HeadSHA != j.HeadSHA || pr.BaseSHA != j.BaseSHA {
 		return validatedReview{}, queue.ErrJobCancelled
 	}

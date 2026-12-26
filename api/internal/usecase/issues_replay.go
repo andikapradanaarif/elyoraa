@@ -68,41 +68,59 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 	}
 	var resolved map[string]string
 	var links strings.Builder
+	create := func(p domain.ProposedIssue, id, marker string) (string, error) {
+		if resolved == nil {
+			resolved = r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
+		}
+		var labels []string
+		for _, l := range append([]string{r.cfg.BotHandle}, p.Labels...) {
+			if label, ok := resolved[strings.ToLower(strings.TrimSpace(l))]; ok {
+				labels = append(labels, label)
+			}
+		}
+		issue, err := r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, p.Title, p.Body+"\n\n"+marker, labels)
+		if err == nil {
+			return issue.URL, nil
+		}
+		if github.IsConfirmedIssueNotCreated(err) {
+			// A definitive validation/permission rejection cannot have
+			// created the issue. Free the title so a corrected retry is not
+			// deadlocked forever; timeouts, 408s and 5xx stay pending for
+			// marker reconciliation because the write may have committed.
+			release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if releaseErr := journal.Release(release, id); releaseErr != nil {
+				slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
+			}
+			cancel()
+		}
+		return "", err
+	}
 	for _, p := range plan {
 		normalized := strings.ToLower(strings.Join(strings.Fields(p.Title), " "))
 		id := fingerprint(source, normalized)
 		marker := "<!-- elyoraa-issue:" + id + " -->"
 		if ctx.Err() != nil {
+			if links.Len() > 0 {
+				return "\n\n**Issue results**" + links.String(), ctx.Err()
+			}
 			return "", ctx.Err()
 		}
 		url, won, err := journal.Reserve(ctx, id, "")
 		if err == nil && won {
-			if resolved == nil {
-				resolved = r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
-			}
-			var labels []string
-			for _, l := range append([]string{r.cfg.BotHandle}, p.Labels...) {
-				if label, ok := resolved[strings.ToLower(strings.TrimSpace(l))]; ok {
-					labels = append(labels, label)
-				}
-			}
-			var issue *github.CreatedIssue
-			issue, err = r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, p.Title, p.Body+"\n\n"+marker, labels)
-			if err == nil {
-				url = issue.URL
-			} else if github.IsConfirmedIssueNotCreated(err) {
-				// A definitive validation/permission rejection cannot have
-				// created the issue. Free the title so a corrected retry is not
-				// deadlocked forever; timeouts and 5xx stay pending for marker
-				// reconciliation because the write may have committed.
-				release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				if releaseErr := journal.Release(release, id); releaseErr != nil {
-					slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
-				}
-				cancel()
-			}
+			url, err = create(p, id, marker)
 		} else if err == nil && url == "" {
-			url, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)
+			var found string
+			found, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)
+			if err == nil {
+				if found != "" {
+					url = found
+				} else {
+					// FindMarkedIssue scanned every page without error: absence is
+					// confirmed, not merely unknown. Adopt the pending reservation
+					// and re-create instead of deadlocking this title forever.
+					url, err = create(p, id, marker)
+				}
+			}
 		} else if err == nil {
 			fmt.Fprintf(&links, "\n- %s — %s", url, p.Title)
 			continue

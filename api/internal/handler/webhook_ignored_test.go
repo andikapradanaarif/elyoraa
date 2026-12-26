@@ -26,6 +26,11 @@ import (
 
 func testWebhookUsecase(t *testing.T, cfg *config.Config) *usecase.WebhookUsecase {
 	t.Helper()
+	return testWebhookUsecaseWithQueue(t, cfg, queue.New(1, nil, nil, 2))
+}
+
+func testWebhookUsecaseWithQueue(t *testing.T, cfg *config.Config, q *queue.Queue) *usecase.WebhookUsecase {
+	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +43,7 @@ func testWebhookUsecase(t *testing.T, cfg *config.Config) *usecase.WebhookUsecas
 	if err != nil {
 		t.Fatal(err)
 	}
-	return usecase.NewWebhookUsecase(cfg, gh, dedup.New(), queue.New(1, nil, nil, 2), repository.NewWebhookStore(nil), nil, metrics.New())
+	return usecase.NewWebhookUsecase(cfg, gh, dedup.New(), q, repository.NewWebhookStore(nil), nil, metrics.New())
 }
 
 // Unsupported GitHub event types must be acknowledged with 200 so GitHub does

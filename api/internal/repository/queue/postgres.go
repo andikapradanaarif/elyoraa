@@ -282,7 +282,8 @@ func marshalJob(j domain.Review) []byte {
 // ON CONFLICT DO UPDATE never fired on the insert path, silently dropping
 // the transition. Mutation args are numbered from $4 on the enqueue path
 // ($3 is the incoming EnqueuedAt used by the regression guard) and from $3
-// on all other paths ($1 key, $2 delivery).
+// on all other paths ($1 key, $2 delivery, $3 incoming enqueue time, so
+// those mutation args likewise start at $4).
 func (t *PostgresJobTracker) upsert(ctx context.Context, j domain.Review, enqueue bool, set string, args ...any) {
 	payload := marshalJob(j)
 	tx, err := t.pool.Begin(ctx)
@@ -321,8 +322,16 @@ func (t *PostgresJobTracker) upsert(ctx context.Context, j domain.Review, enqueu
 		)`
 		full = append([]any{j.JobKey, j.DeliveryID, j.EnqueuedAt}, args...)
 	} else {
-		q += ` AND ($2::text = '' OR COALESCE(delivery_id, '') IN ('', $2))`
-		full = append([]any{j.JobKey, j.DeliveryID}, args...)
+		// Lifecycle writes normally stay within their delivery. The one
+		// exception is the Submit/fast-worker race for a replacement delivery:
+		// Started can arrive before Enqueued has advanced the row, and its
+		// newer enqueue timestamp proves it is the current lifecycle. Older
+		// terminal writes still fail this ordering and cannot overwrite it.
+		q += ` AND (
+			($2::text = '' OR COALESCE(delivery_id, '') IN ('', $2))
+			OR $3::timestamptz > COALESCE(NULLIF(job->>'EnqueuedAt', '')::timestamptz, '-infinity'::timestamptz)
+		)`
+		full = append([]any{j.JobKey, j.DeliveryID, j.EnqueuedAt}, args...)
 	}
 	if _, err := tx.Exec(ctx, q, full...); err != nil {
 		slog.Error("job tracker upsert: update", "job", j.JobKey, "error", err)
@@ -349,16 +358,25 @@ func (t *PostgresJobTracker) Enqueued(ctx context.Context, j domain.Review) {
 }
 
 func (t *PostgresJobTracker) Started(ctx context.Context, j domain.Review) {
-	t.upsert(ctx, j, false, `status = '`+JobStatusProcessing+`', started_at = now(), instance = $3, updated_at = now()`, t.instance)
+	enqueuedAt := j.EnqueuedAt
+	if enqueuedAt.IsZero() {
+		enqueuedAt = time.Now()
+		j.EnqueuedAt = enqueuedAt
+	}
+	t.upsert(ctx, j, false, `status = '`+JobStatusProcessing+`', error = NULL, attempts = 0,
+		refined_lines = NULL, attempt_seconds = NULL, actions = NULL,
+		started_at = now(), finished_at = NULL, instance = $4, delivery_id = $5,
+		job_type = $6, job = $7, enqueued_at = $8, updated_at = now()`,
+		t.instance, j.DeliveryID, j.Type, marshalJob(j), enqueuedAt)
 }
 
 func (t *PostgresJobTracker) Completed(ctx context.Context, j domain.Review, attempts int) {
-	t.upsert(ctx, j, false, `status = '`+JobStatusCompleted+`', error = NULL, attempts = $3,
+	t.upsert(ctx, j, false, `status = '`+JobStatusCompleted+`', error = NULL, attempts = $4,
 		finished_at = now(), updated_at = now()`, attempts)
 }
 
 func (t *PostgresJobTracker) Cancelled(ctx context.Context, j domain.Review, attempts int) {
-	t.upsert(ctx, j, false, `status = '`+JobStatusCancelled+`', attempts = $3,
+	t.upsert(ctx, j, false, `status = '`+JobStatusCancelled+`', attempts = $4,
 		finished_at = now(), updated_at = now()`, attempts)
 }
 
@@ -367,7 +385,7 @@ func (t *PostgresJobTracker) Failed(ctx context.Context, j domain.Review, attemp
 	if err != nil {
 		msg = err.Error()
 	}
-	t.upsert(ctx, j, false, `status = '`+JobStatusFailed+`', error = $3, attempts = $4,
+	t.upsert(ctx, j, false, `status = '`+JobStatusFailed+`', error = $4, attempts = $5,
 		finished_at = now(), updated_at = now()`, msg, attempts)
 }
 
@@ -441,7 +459,7 @@ func (t *PostgresJobTracker) ListFiltered(ctx context.Context, f JobFilter) []Jo
 	rows, err := t.pool.Query(ctx, `
 		SELECT `+recordCols+` FROM job_records
 		WHERE ($1::text = '' OR status = $1)
-		  AND ($2::text = '' OR job_type = $2)
+		  AND ($2::text = '' OR COALESCE(NULLIF(job_type, ''), 'review') = COALESCE(NULLIF($2::text, ''), 'review'))
 		  AND ($3::text = '' OR owner || '/' || repo = $3)
 		  AND ($4::int = 0 OR pr_number = $4)
 		ORDER BY updated_at DESC LIMIT 500`, f.Status, f.Type, f.Repo, f.PR)

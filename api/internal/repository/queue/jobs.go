@@ -70,11 +70,18 @@ func (f JobFilter) empty() bool { return f.Status == "" && f.Type == "" && f.Rep
 
 // matches applies the filter Go-side — memory and Bolt trackers use it
 // directly; the Postgres tracker pushes the same clauses into SQL.
+func normalizedRecordType(t string) string {
+	if t == "" {
+		return "review"
+	}
+	return t
+}
+
 func (f JobFilter) matches(r JobRecord) bool {
 	if f.Status != "" && r.Status != f.Status {
 		return false
 	}
-	if f.Type != "" && r.Type != f.Type {
+	if f.Type != "" && normalizedRecordType(r.Type) != normalizedRecordType(f.Type) {
 		return false
 	}
 	if f.Repo != "" && r.Owner+"/"+r.Repo != f.Repo {
@@ -208,7 +215,14 @@ func (m *MemoryJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*Jo
 		}
 	}
 	if !enqueue && !rec.matches(j.DeliveryID) {
-		return
+		// A fast worker for a replacement delivery can win the race with the
+		// tracker's Enqueued write. Its payload carries the newer enqueue time,
+		// so let it advance the stale row; an old worker's terminal write does
+		// not satisfy this ordering and remains delivery-scoped out.
+		if !j.EnqueuedAt.After(rec.EnqueuedAt) {
+			return
+		}
+		*rec = queuedRecord(j)
 	}
 	if enqueue && enqueueRegression(rec, j) {
 		return
@@ -223,11 +237,29 @@ func (m *MemoryJobTracker) Enqueued(_ context.Context, j domain.Review) {
 	})
 }
 
+// applyStarted carries the claimed payload into the record. This matters
+// when Started wins the Submit race or advances a legacy row whose delivery
+// was empty: Enqueued may arrive later and must reconcile with the same
+// payload rather than a stale shell.
+func applyStarted(r *JobRecord, j domain.Review) {
+	r.DeliveryID = j.DeliveryID
+	r.Type = j.Type
+	r.Owner, r.Repo, r.PRNumber = j.Owner, j.Repo, j.PRNumber
+	r.Job = j
+	if !j.EnqueuedAt.IsZero() {
+		r.EnqueuedAt = j.EnqueuedAt
+	}
+	r.Status = JobStatusProcessing
+	r.Error, r.Attempts = "", 0
+	r.Actions = nil
+	r.FinishedAt, r.DurationSeconds = nil, 0
+	now := time.Now()
+	r.StartedAt = &now
+}
+
 func (m *MemoryJobTracker) Started(_ context.Context, j domain.Review) {
 	m.upsert(j, false, func(r *JobRecord) {
-		r.Status = JobStatusProcessing
-		now := time.Now()
-		r.StartedAt = &now
+		applyStarted(r, j)
 	})
 }
 
@@ -364,7 +396,10 @@ func (t *BoltJobTracker) upsert(j domain.Review, enqueue bool, mutate func(*JobR
 			}
 		}
 		if !enqueue && !rec.matches(j.DeliveryID) {
-			return nil
+			if !j.EnqueuedAt.After(rec.EnqueuedAt) {
+				return nil
+			}
+			rec = queuedRecord(j)
 		}
 		if enqueue && enqueueRegression(&rec, j) {
 			return nil
@@ -388,9 +423,7 @@ func (t *BoltJobTracker) Enqueued(_ context.Context, j domain.Review) {
 
 func (t *BoltJobTracker) Started(_ context.Context, j domain.Review) {
 	t.upsert(j, false, func(r *JobRecord) {
-		r.Status = JobStatusProcessing
-		now := time.Now()
-		r.StartedAt = &now
+		applyStarted(r, j)
 	})
 }
 

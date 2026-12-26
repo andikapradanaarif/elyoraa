@@ -23,7 +23,8 @@ func (c *Cache) ConfigureRegistry(list string) error {
 	allowed := map[string]bool{}
 	for _, entry := range strings.Split(list, ",") {
 		slug := strings.ToLower(strings.TrimSpace(entry))
-		if !repoSlug.MatchString(slug) || strings.HasSuffix(slug, "/.") || strings.HasSuffix(slug, "/..") {
+		owner, repo, ok := strings.Cut(slug, "/")
+		if !ok || !ValidRepoSlug(owner, repo) {
 			return fmt.Errorf("invalid REGISTERED_REPOS entry %q", slug)
 		}
 		allowed[slug] = true

@@ -97,6 +97,7 @@ func TestValidRepoSlug(t *testing.T) {
 		{"", "repo"}, {"owner", ""}, {"..", "repo"}, {"owner", ".."},
 		{".", "repo"}, {"owner", "."},
 		{"owner", "repo/evil"}, {"o wner", "repo"},
+		{"owner", "repo.git"}, {"owner", "repo.git.lock"}, {"owner", "repo.tmp-clone"},
 	} {
 		if cache.ValidRepoSlug(bad[0], bad[1]) {
 			t.Errorf("slug %v must be rejected", bad)

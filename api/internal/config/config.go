@@ -45,7 +45,7 @@ type Config struct {
 	QueueBackend            string
 	QueueFilePath           string
 	// QueueJobLease bounds how long a Postgres queue claim may run before
-	// another replica may reclaim it. 0 = ReviewTimeout + 5m.
+	// another replica may reclaim it. 0 = max(ReviewTimeout, RespondTimeout) + 5m.
 	QueueJobLease         time.Duration
 	MaxPatchBytes         int
 	MaxChangedFiles       int

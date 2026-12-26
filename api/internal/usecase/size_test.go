@@ -102,6 +102,11 @@ func TestClassifyOversize(t *testing.T) {
 		{"re-review", "@elyoraa re-review", oversizeReview},
 		{"full review", "please do a full review", oversizeReview},
 		{"review wins over create", "don't split it, just review anyway", oversizeReview},
+		{"bare breakdown is not acceptance", "breakdown", oversizePropose},
+		{"negated split", "don't split", oversizePropose},
+		{"negated create issues", "do not create issues", oversizePropose},
+		{"negated breakdown", "don't like this breakdown", oversizePropose},
+		{"affirmative breakdown", "yes, use this breakdown", oversizeCreate},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,7 +261,7 @@ func TestRenderSplitPrompt(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Huge refactor", "15 min", "42", "a.go",
-		"git diff def456...abc123", "truncated",
+		`"diff","def456...abc123","--","<file>"`, "truncated",
 		"File and line counts above are partial",
 	} {
 		if !strings.Contains(out, want) {

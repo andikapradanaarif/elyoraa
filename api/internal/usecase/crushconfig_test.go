@@ -304,6 +304,7 @@ func TestGitAskpass_HostLock(t *testing.T) {
 	}{
 		{"username", "Username for 'https://github.com/o/r.git':", "x-access-token\n", false},
 		{"password no userinfo", "Password for 'https://github.com/o/r.git':", "tok-value", false},
+		{"password repo named username", "Password for 'https://github.com/o/UsernameService.git':", "tok-value", false},
 		{"password with userinfo", "Password for 'https://x-access-token@github.com/o/r.git':", "tok-value", false},
 		{"port", "Password for 'https://github.com:8443/o/r.git':", "tok-value", false},
 		{"http downgrade", "Password for 'http://github.com/o/r.git':", "", true},
