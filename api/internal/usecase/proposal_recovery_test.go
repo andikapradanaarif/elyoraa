@@ -20,6 +20,7 @@ import (
 // issue scan proves the ambiguous write never landed, a retry may adopt the
 // pending operation and finish the same proposal exactly once.
 func TestAcceptProposalRetriesIncompleteIssueCreation(t *testing.T) {
+	advanceLease := freezeIssueLeaseClock(t, time.Unix(1_800_000_000, 0))
 	var posts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -91,18 +92,31 @@ func TestAcceptProposalRetriesIncompleteIssueCreation(t *testing.T) {
 	if !bindProposal(r.q.Journal(), ctx, &j) {
 		t.Fatal("incomplete accepted proposal did not rebind")
 	}
+	if err := r.acceptProposal(ctx, &j); err == nil {
+		t.Fatal("active lease allowed immediate acceptance retry")
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("active lease allowed a duplicate issue POST: posts=%d", posts.Load())
+	}
+
+	advanceLease(2*time.Minute + time.Second)
+	j.DeliveryID = "third"
+	j.ProposalID = ""
+	if !bindProposal(r.q.Journal(), ctx, &j) {
+		t.Fatal("incomplete accepted proposal did not rebind after lease expiry")
+	}
 	if err := r.acceptProposal(ctx, &j); err != nil {
-		t.Fatalf("incomplete acceptance retry: %v", err)
+		t.Fatalf("post-expiry acceptance retry: %v", err)
 	}
 	if posts.Load() != 2 {
-		t.Fatalf("confirmed-absent issue was not recreated exactly once: posts=%d", posts.Load())
+		t.Fatalf("confirmed-absent issue was not recreated exactly once after lease expiry: posts=%d", posts.Load())
 	}
 	stored, err = r.q.Journal().Proposal(ctx, proposalKey(&j))
 	if err != nil || !stored.IssuesComplete {
 		t.Fatalf("completed proposal = %+v, %v", stored, err)
 	}
 
-	j.DeliveryID = "third"
+	j.DeliveryID = "fourth"
 	if !errors.Is(r.acceptProposal(ctx, &j), queue.ErrProposalChanged) {
 		t.Fatal("completed proposal accepted a new delivery")
 	}

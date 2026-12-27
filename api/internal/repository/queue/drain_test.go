@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -423,5 +424,52 @@ func TestBoltDrainTimeoutPreservesCancelledClaim(t *testing.T) {
 	got, ok := b2.Next(context.Background())
 	if !ok || got.JobKey != job.JobKey {
 		t.Fatalf("cancelled in-flight job was not preserved for restart: ok=%v job=%+v", ok, got)
+	}
+}
+
+// A shutdown-cancelled GitHub or git step usually returns a wrapped
+// context.Canceled rather than ErrJobCancelled. During drain timeout that is
+// still an interrupted claim and must survive for restart recovery.
+func TestBoltDrainTimeoutPreservesWrappedCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	b, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("OpenBoltDB: %v", err)
+	}
+
+	jobStarted := make(chan struct{})
+	q := NewWithBackend(1, ProcessorFunc(func(ctx context.Context, j domain.Review) (int, error) {
+		close(jobStarted)
+		<-ctx.Done()
+		return 0, fmt.Errorf("fetch PR: %w", context.Canceled)
+	}), nil, b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan struct{})
+	go func() { q.Start(ctx); close(startDone) }()
+	job := domain.Review{JobKey: "o/r/1/wrapped-cancel", Owner: "o", Repo: "r", PRNumber: 1, HeadSHA: "abc"}
+	if !q.Submit(ctx, job) {
+		t.Fatal("submit failed")
+	}
+	<-jobStarted
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	q.Stop(drainCtx)
+	drainCancel()
+	cancel()
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not finish after cancellation")
+	}
+
+	b2, err := OpenBoltDB(path, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = b2.Close() }()
+	got, ok := b2.Next(context.Background())
+	if !ok || got.JobKey != job.JobKey {
+		t.Fatalf("shutdown-cancelled job was not preserved for restart: ok=%v job=%+v", ok, got)
 	}
 }

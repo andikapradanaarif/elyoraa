@@ -131,6 +131,20 @@ func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 	if got := mentionCommand(fourBackticks, "elyoraa", false); got != "review" {
 		t.Fatalf("four-backtick fence with inner triple fence parsed as %q", got)
 	}
+	escapedBacktick := "Type a backtick (\\`) to quote `@elyoraa /accept please` in chat."
+	if got := mentionCommand(escapedBacktick, "elyoraa", false); got != "" {
+		t.Fatalf("escaped backtick altered inline-span parsing: %q", got)
+	}
+	if detectMention(escapedBacktick, "elyoraa", false) {
+		t.Fatal("escaped backtick exposed an inline-code mention")
+	}
+	doubleEscapedBacktick := "\\\\`@elyoraa /accept`"
+	if got := mentionCommand(doubleEscapedBacktick, "elyoraa", false); got != "" {
+		t.Fatalf("backslash pair should leave the backtick available as a code-span delimiter: %q", got)
+	}
+	if detectMention(doubleEscapedBacktick, "elyoraa", false) {
+		t.Fatal("backslash-pair inline code exposed a mention")
+	}
 	if got := mentionCommand("elyoraa /review", "elyoraa", true); got != "review" {
 		t.Fatalf("bare-handle command parsed as %q", got)
 	}

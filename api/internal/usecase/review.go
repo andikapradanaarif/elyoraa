@@ -212,6 +212,12 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return 0, err
 	}
 	if j.IsSplit() && j.SplitCreate {
+		if r.cache != nil && r.gh != nil {
+			token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
+			if tokenErr == nil {
+				_ = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
+			}
+		}
 		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
 			return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 		}

@@ -39,6 +39,11 @@ func stripInlineCodeSpans(text string) string {
 	var out strings.Builder
 	out.Grow(len(text))
 	for pos := 0; pos < len(text); {
+		if text[pos] == '\\' && pos+1 < len(text) {
+			out.WriteString(text[pos : pos+2])
+			pos += 2
+			continue
+		}
 		if text[pos] != '`' {
 			out.WriteByte(text[pos])
 			pos++

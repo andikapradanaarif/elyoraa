@@ -254,7 +254,7 @@ func (q *Queue) worker(ctx context.Context, id int) {
 					q.metrics.IncJobOutcome(jobType, "completed")
 				}
 				log.Info("job completed", "attempts", attempts)
-			case errors.Is(err, ErrJobCancelled):
+			case errors.Is(err, ErrJobCancelled) || (q.stopping.Load() && ctx.Err() != nil):
 				// Shutdown cancelled this worker before the drain finished. Deleting
 				// the durable row here would strand its visible "in progress" comment;
 				// leave the row claimed so the backend's restart/lease recovery runs it.

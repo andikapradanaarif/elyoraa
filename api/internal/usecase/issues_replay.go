@@ -19,9 +19,13 @@ func fingerprint(parts ...string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00"))))
 }
 
+// issueLeaseNow is package-level so recovery tests can cross a lease expiry
+// without slowing the suite down with real multi-minute sleeps.
+var issueLeaseNow = time.Now
+
 func issuePendingLease(deliveryID string, commentTimeout time.Duration) string {
 	lease := max(2*commentTimeout, 2*time.Minute)
-	return fmt.Sprintf("pending:%s:%d", deliveryID, time.Now().Add(lease).Unix())
+	return fmt.Sprintf("pending:%s:%d", deliveryID, issueLeaseNow().Add(lease).Unix())
 }
 
 func issueOperationPending(value string) bool {
@@ -117,15 +121,6 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 				slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
 			}
 			cancel()
-		} else {
-			// The write may or may not have committed, but this worker is no
-			// longer actively trying. Mark only our own lease abandoned so a
-			// retry can reconcile immediately instead of waiting for expiry.
-			abandon, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			if _, abandonErr := journal.CompareAndSwapPending(abandon, id, pending, "pending:abandoned"); abandonErr != nil {
-				slog.Warn("abandon unconfirmed issue operation", "operation", id, "job", j.JobKey, "error", abandonErr)
-			}
-			cancel()
 		}
 		return "", err
 	}
@@ -150,7 +145,7 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 			if err == nil {
 				if found != "" {
 					url = found
-				} else if issuePendingRecoverable(stored, time.Now()) {
+				} else if issuePendingRecoverable(stored, issueLeaseNow()) {
 					// Absence was proven by a complete scan. Transfer the abandoned,
 					// legacy, or expired reservation atomically: only the single CAS
 					// winner may send another POST, while a live lease blocks retry.

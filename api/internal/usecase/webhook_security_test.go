@@ -349,6 +349,71 @@ func TestProcessReviewReadsReenabledPolicyAfterFetchPR(t *testing.T) {
 	}
 }
 
+func TestAcceptedSplitRefreshesDisabledPolicyBeforeExecution(t *testing.T) {
+	base, src := policyRepoFixture(t, true)
+	commitPolicy(t, src, false)
+	var issuePosts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/7":
+			_, _ = fmt.Fprint(w, `{"state":"open","base":{"ref":"main"},"head":{"sha":"head"}}`)
+		case "/repos/o/r/labels":
+			_, _ = fmt.Fprint(w, `[{"name":"elyoraa"}]`)
+		case "/repos/o/r/issues":
+			if r.Method == http.MethodGet {
+				_, _ = fmt.Fprint(w, `[]`)
+				return
+			}
+			issuePosts.Add(1)
+			_, _ = fmt.Fprint(w, `{"number":8,"html_url":"https://example.com/8"}`)
+		case "/repos/o/r/issues/7/comments":
+			_, _ = fmt.Fprint(w, `{"id":123}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	store := &countingWebhookStore{}
+	r := &ReviewUsecase{
+		cfg: &config.Config{
+			BotHandle: "elyoraa", CommentTimeout: time.Second,
+			ReviewTimeout: time.Minute, RespondTimeout: time.Minute,
+		},
+		d:     dedup.New(),
+		gh:    fixtureClient(t, server.URL),
+		store: store,
+		cache: cache.New(base, filepath.Join(base, "askpass"), filepath.Join(base, "tokens"), "https://github.com"),
+		q:     queue.New(1, nil, nil, 2),
+	}
+	j := domain.Review{
+		JobKey: "o/r/7/head", DeliveryID: "accept-delivery", Owner: "o", Repo: "r", PRNumber: 7,
+		Type: "split", SplitCreate: true, InstallationID: 1, HeadSHA: "head", TriggerAssociation: "MEMBER",
+	}
+	proposal, err := parseProposal("```json\n" + `{"proposal_markdown":"Sequence","issues":[{"title":"Store","body":"Original scope"}]}` + "\n```")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal.ID, proposal.Status, proposal.Head, proposal.Base = "version", "open", "head", "main"
+	if err := r.q.Journal().ReplaceProposal(t.Context(), proposalKey(&j), queue.Proposal{}, proposal); err != nil {
+		t.Fatal(err)
+	}
+	if !bindProposal(r.q.Journal(), t.Context(), &j) {
+		t.Fatal("proposal did not bind")
+	}
+
+	_, err = r.Process(t.Context(), j)
+	if !errors.Is(err, queue.ErrJobCancelled) || store.lastStatus() != "skipped" {
+		t.Fatalf("disabled accepted split err=%v status=%q", err, store.lastStatus())
+	}
+	if issuePosts.Load() != 0 {
+		t.Fatalf("disabled accepted split created %d issues", issuePosts.Load())
+	}
+}
+
 func TestProcessSkipsUnregisteredNonReviewJobAndDeletesPendingComment(t *testing.T) {
 	var deleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
