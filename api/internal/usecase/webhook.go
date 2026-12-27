@@ -106,7 +106,6 @@ func (u *WebhookUsecase) Handle(ctx context.Context, body []byte, signature stri
 	deliveryID := u.deliveryID(ctx)
 
 	if err := u.gh.VerifyWebhookSignature(body, signature, u.cfg.GitHubWebhookSecret); err != nil {
-		_ = u.store.UpdateStatus(ctx, deliveryID, "failed", fmt.Sprintf("signature: %v", err))
 		return domain.Review{}, fmt.Errorf("signature: %w", err)
 	}
 
@@ -120,6 +119,18 @@ func (u *WebhookUsecase) Handle(ctx context.Context, body []byte, signature stri
 	defer cancel()
 
 	eventType, _ := ctx.Value(eventTypeKey).(string)
+
+	// Ping and the global pause are authenticated webhook handling too: an
+	// unsigned or wrongly-signed request must never learn which mode the
+	// server is in, much less be acknowledged as a valid ping.
+	if eventType == "ping" {
+		slog.Info("webhook ping received", "delivery", deliveryID)
+		return domain.Review{}, nil
+	}
+	if u.cfg.Paused {
+		slog.Info("webhook dropped: paused", "event", eventType, "delivery", deliveryID)
+		return domain.Review{}, nil
+	}
 
 	switch eventType {
 	case "pull_request":
@@ -417,7 +428,7 @@ func (u *WebhookUsecase) handleIssueComment(ctx context.Context, deliveryID stri
 			WebhookReceivedAt:  time.Now(),
 			EnqueuedAt:         time.Now(),
 		}
-		if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(comment.GetBody()) == "" {
+		if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(comment.GetBody(), u.cfg.BotHandle, u.cfg.MentionBareCommands) == "" {
 			review.Type = "respond"
 			review.JobKey = dedup.RespondKey(owner, repoName, issueNumber, comment.GetID())
 		}
@@ -478,20 +489,106 @@ func (u *WebhookUsecase) isBotMentioned(body string) bool {
 }
 
 // mentionCommand parses exact slash commands that bypass both the keyword
-// router and the respond agent — `@elyoraa /review`, `/split`, `/accept`.
-// Returns "" when the trigger is natural language.
-func mentionCommand(body string) string {
-	for _, field := range strings.Fields(stripNonActionableMarkdown(body)) {
-		switch strings.ToLower(field) {
-		case "/review", "/rereview":
-			return "review"
-		case "/split":
-			return "split"
-		case "/accept":
-			return "accept"
+// router and the respond agent. The command token must be the first token
+// after the bot mention (whitespace or punctuation such as "@bot: /accept"
+// is fine), or — when bare commands are explicitly enabled — the first token
+// of an actionable line. Prose before the slash token never counts, so a
+// negation or an example like "explain the /review handler" cannot fire work.
+func mentionCommand(body, botHandle string, allowBare bool) string {
+	handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(botHandle), "@"))
+	if handle == "" {
+		return ""
+	}
+	for line := range strings.SplitSeq(stripNonActionableMarkdown(body), "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		if cmd := commandAfterMention(lower, "@"+handle, false); cmd != "" {
+			return cmd
+		}
+		if allowBare {
+			// Bare-command mode accepts either an exact slash command opening
+			// its own line (for example `@bot` on one line, `/review` on the
+			// next) or the historical bare-handle form (`elyoraa /review`).
+			if cmd := slashCommandToken(lower); cmd != "" {
+				return cmd
+			}
+			if strings.HasPrefix(lower, handle) {
+				if cmd := commandAfterMention(lower, handle, true); cmd != "" {
+					return cmd
+				}
+			}
 		}
 	}
 	return ""
+}
+
+func slashCommandToken(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return ""
+	}
+	switch fields[0] {
+	case "/review", "/rereview":
+		return "review"
+	case "/split":
+		return "split"
+	case "/accept":
+		return "accept"
+	}
+	return ""
+}
+
+// commandAfterMention finds a mention with strict token boundaries and
+// parses a slash command only when it is the first token after that mention.
+// atLineStart additionally requires the mention itself to open the line;
+// it is used for the opt-in bare-handle form.
+func commandAfterMention(line, mention string, atLineStart bool) string {
+	offset := 0
+	for {
+		idx := strings.Index(line[offset:], mention)
+		if idx < 0 {
+			return ""
+		}
+		pos := offset + idx
+		end := pos + len(mention)
+		offset = pos + 1
+		if atLineStart && pos != 0 {
+			continue
+		}
+		if !mentionBoundaries(line, pos, end) {
+			continue
+		}
+		rest := strings.TrimLeft(line[end:], " 	")
+		rest = strings.TrimLeft(rest, ",:;.!?")
+		rest = strings.TrimLeft(rest, " 	")
+		if cmd := slashCommandToken(rest); cmd != "" {
+			return cmd
+		}
+	}
+}
+
+func mentionBoundaries(text string, pos, end int) bool {
+	if pos > 0 {
+		switch text[pos-1] {
+		case ' ', '	', '(', '[', ',', ';':
+		default:
+			return false
+		}
+	}
+	if end < len(text) {
+		switch text[end] {
+		case ' ', '	', ')', ']', ',', '!', '?', ':', ';':
+		case '.':
+			if end+1 < len(text) {
+				after := text[end+1]
+				if (after >= 'a' && after <= 'z') || (after >= '0' && after <= '9') {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // mayCreateIssues reports whether the trigger's author_association permits
@@ -636,7 +733,7 @@ func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc
 	// Slash commands are exact user intent — they bypass the gate entirely.
 	// `/accept` still requires an outstanding proposal and collaborator
 	// permissions. Otherwise normal budget routing applies.
-	switch mentionCommand(r.TriggerComment) {
+	switch mentionCommand(r.TriggerComment, u.cfg.BotHandle, u.cfg.MentionBareCommands) {
 	case "review":
 		r.Origin = domain.OriginDispatched
 		return
@@ -818,7 +915,7 @@ func (u *WebhookUsecase) requiresDispatchAuthorization(j domain.Review, rc domai
 	if j.TriggerKind == "" {
 		return false
 	}
-	if mentionCommand(j.TriggerComment) != "" {
+	if mentionCommand(j.TriggerComment, u.cfg.BotHandle, u.cfg.MentionBareCommands) != "" {
 		return true
 	}
 	return mentionRouterFor(u.cfg, rc) != "agent"
@@ -885,7 +982,7 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	// never claim a review slot: as a same-PR job of a different type it
 	// would otherwise cancel the in-flight split whose proposal the human is
 	// trying to accept, and it must not consume mention quota either.
-	if mentionCommand(review.TriggerComment) == "accept" && !review.SplitCreate && review.Origin == domain.OriginDispatched {
+	if mentionCommand(review.TriggerComment, u.cfg.BotHandle, u.cfg.MentionBareCommands) == "accept" && !review.SplitCreate && review.Origin == domain.OriginDispatched {
 		if evt != nil {
 			_ = u.store.Record(ctx, evt)
 		}
@@ -1278,7 +1375,7 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 		WebhookReceivedAt:  time.Now(),
 		EnqueuedAt:         time.Now(),
 	}
-	if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(review.GetBody()) == "" {
+	if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(review.GetBody(), u.cfg.BotHandle, u.cfg.MentionBareCommands) == "" {
 		r.Type = "respond"
 		r.JobKey = dedup.RespondKey(owner, repoName, pr.GetNumber(), review.GetID())
 	}
@@ -1434,7 +1531,7 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 		WebhookReceivedAt:   time.Now(),
 		EnqueuedAt:          time.Now(),
 	}
-	if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(comment.GetBody()) == "" {
+	if mentionRouterFor(u.cfg, rc) == "agent" && mentionCommand(comment.GetBody(), u.cfg.BotHandle, u.cfg.MentionBareCommands) == "" {
 		r.Type = "respond"
 		r.JobKey = dedup.RespondKey(owner, repoName, pr.GetNumber(), comment.GetID())
 	}
@@ -1481,7 +1578,8 @@ func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, bo
 	}
 
 	issue := isEvent.GetIssue()
-	if issue == nil || !u.isBotMentioned(issue.GetBody()) {
+	sender := strings.ToLower(isEvent.GetSender().GetLogin())
+	if issue == nil || issue.GetState() == "closed" || strings.HasSuffix(sender, "[bot]") || strings.Contains(sender, "github-actions") || !u.isBotMentioned(issue.GetBody()) {
 		_ = u.store.Record(ctx, &domain.WebhookEvent{
 			DeliveryID: deliveryID, EventType: "issues",
 			Action: action, Status: "ignored", Payload: body, ReceivedAt: time.Now(),

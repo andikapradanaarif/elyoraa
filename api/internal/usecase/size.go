@@ -324,7 +324,6 @@ var oversizeCreateKeywords = []string{
 	"make issue",
 	"make them",
 	"break it down",
-	"breakdown",
 	"split it",
 	"split into",
 	"go ahead",
@@ -342,11 +341,73 @@ func classifyOversize(triggerComment string) oversizeAction {
 		}
 	}
 	for _, kw := range oversizeCreateKeywords {
-		if strings.Contains(body, kw) {
+		if containsUnnegated(body, kw) {
 			return oversizeCreate
 		}
 	}
+	// "Breakdown" is also the noun naming the proposal itself, so the bare
+	// noun is not consent. Require an affirmative or an explicit acceptance
+	// phrase around it — and never honor a negated one.
+	if affirmativeBreakdown(body) {
+		return oversizeCreate
+	}
 	return oversizePropose
+}
+
+func containsUnnegated(body, kw string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(body[offset:], kw)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		if !keywordNegated(body, pos) {
+			return true
+		}
+		offset = pos + len(kw)
+	}
+}
+
+func keywordNegated(body string, pos int) bool {
+	start := max(0, pos-48)
+	prefix := body[start:pos]
+	if cut := strings.LastIndexAny(prefix, "\n.!?;"); cut >= 0 {
+		prefix = prefix[cut+1:]
+	}
+	for _, neg := range []string{"don't", "do not", "dont", "never", "not "} {
+		if strings.Contains(prefix, neg) {
+			return true
+		}
+	}
+	return false
+}
+
+func affirmativeBreakdown(body string) bool {
+	if !containsUnnegated(body, "breakdown") {
+		return false
+	}
+	for _, phrase := range []string{
+		"use this breakdown", "use the breakdown",
+		"accept this breakdown", "accept the breakdown",
+		"like this breakdown", "like the breakdown",
+		"breakdown please", "go with the breakdown", "go with this breakdown",
+	} {
+		if strings.Contains(body, phrase) && !keywordNegated(body, strings.Index(body, phrase)) {
+			return true
+		}
+	}
+	fields := strings.FieldsFunc(body, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == ',' || r == '.' || r == '!' || r == ':'
+	})
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "yes", "yep", "yeah", "lgtm", "approved", "accept":
+		return true
+	}
+	return false
 }
 
 func manifestLimit(limit int) int { return max(300, limit) }

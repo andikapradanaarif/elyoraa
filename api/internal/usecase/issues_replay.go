@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,34 @@ import (
 
 func fingerprint(parts ...string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00"))))
+}
+
+// issueLeaseNow is package-level so recovery tests can cross a lease expiry
+// without slowing the suite down with real multi-minute sleeps.
+var issueLeaseNow = time.Now
+
+func issuePendingLease(deliveryID string, commentTimeout time.Duration) string {
+	lease := max(2*commentTimeout, 2*time.Minute)
+	return fmt.Sprintf("pending:%s:%d", deliveryID, issueLeaseNow().Add(lease).Unix())
+}
+
+func issueOperationPending(value string) bool {
+	return value == "" || strings.HasPrefix(value, "pending:")
+}
+
+func issuePendingRecoverable(value string, now time.Time) bool {
+	if value == "" || value == "pending:abandoned" {
+		return true
+	}
+	if !strings.HasPrefix(value, "pending:") {
+		return false
+	}
+	cut := strings.LastIndex(value, ":")
+	if cut < 0 || cut+1 == len(value) {
+		return false
+	}
+	expiry, err := strconv.ParseInt(value[cut+1:], 10, 64)
+	return err == nil && expiry <= now.Unix()
 }
 
 // Freeze the first authorized batch for a delivery before any external write.
@@ -68,43 +97,67 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 	}
 	var resolved map[string]string
 	var links strings.Builder
+	create := func(p domain.ProposedIssue, id, marker, pending string) (string, error) {
+		if resolved == nil {
+			resolved = r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
+		}
+		var labels []string
+		for _, l := range append([]string{r.cfg.BotHandle}, p.Labels...) {
+			if label, ok := resolved[strings.ToLower(strings.TrimSpace(l))]; ok {
+				labels = append(labels, label)
+			}
+		}
+		issue, err := r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, p.Title, p.Body+"\n\n"+marker, labels)
+		if err == nil {
+			return issue.URL, nil
+		}
+		if github.IsConfirmedIssueNotCreated(err) {
+			// A definitive validation/permission rejection cannot have
+			// created the issue. Free the title so a corrected retry is not
+			// deadlocked forever; timeouts, 408s and 5xx stay pending for
+			// marker reconciliation because the write may have committed.
+			release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if releaseErr := journal.Release(release, id, pending); releaseErr != nil {
+				slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
+			}
+			cancel()
+		}
+		return "", err
+	}
 	for _, p := range plan {
 		normalized := strings.ToLower(strings.Join(strings.Fields(p.Title), " "))
 		id := fingerprint(source, normalized)
 		marker := "<!-- elyoraa-issue:" + id + " -->"
 		if ctx.Err() != nil {
+			if links.Len() > 0 {
+				return "\n\n**Issue results**" + links.String(), ctx.Err()
+			}
 			return "", ctx.Err()
 		}
-		url, won, err := journal.Reserve(ctx, id, "")
+		pending := issuePendingLease(j.DeliveryID, r.cfg.CommentTimeout)
+		stored, won, err := journal.Reserve(ctx, id, pending)
+		var url string
 		if err == nil && won {
-			if resolved == nil {
-				resolved = r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
-			}
-			var labels []string
-			for _, l := range append([]string{r.cfg.BotHandle}, p.Labels...) {
-				if label, ok := resolved[strings.ToLower(strings.TrimSpace(l))]; ok {
-					labels = append(labels, label)
-				}
-			}
-			var issue *github.CreatedIssue
-			issue, err = r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, p.Title, p.Body+"\n\n"+marker, labels)
+			url, err = create(p, id, marker, pending)
+		} else if err == nil && issueOperationPending(stored) {
+			var found string
+			found, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)
 			if err == nil {
-				url = issue.URL
-			} else if github.IsConfirmedIssueNotCreated(err) {
-				// A definitive validation/permission rejection cannot have
-				// created the issue. Free the title so a corrected retry is not
-				// deadlocked forever; timeouts and 5xx stay pending for marker
-				// reconciliation because the write may have committed.
-				release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				if releaseErr := journal.Release(release, id); releaseErr != nil {
-					slog.Warn("release rejected issue operation", "operation", id, "job", j.JobKey, "error", releaseErr)
+				if found != "" {
+					url = found
+				} else if issuePendingRecoverable(stored, issueLeaseNow()) {
+					// Absence was proven by a complete scan. Transfer the abandoned,
+					// legacy, or expired reservation atomically: only the single CAS
+					// winner may send another POST, while a live lease blocks retry.
+					var claimed bool
+					claimed, err = journal.CompareAndSwapPending(ctx, id, stored, pending)
+					if err == nil && claimed {
+						url, err = create(p, id, marker, pending)
+					}
 				}
-				cancel()
 			}
-		} else if err == nil && url == "" {
-			url, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)
 		} else if err == nil {
-			fmt.Fprintf(&links, "\n- %s — %s", url, p.Title)
+			fmt.Fprintf(&links, "\n- %s — %s", stored, p.Title)
 			continue
 		}
 		if err == nil && url != "" {

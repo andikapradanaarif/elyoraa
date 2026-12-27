@@ -1,7 +1,9 @@
 package usecase
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
@@ -505,5 +508,19 @@ func TestOversizedFindingSkippedSmallerBlockerSurvives(t *testing.T) {
 	}
 	if !strings.Contains(body, github.FindingsOmittedMarker) {
 		t.Fatal("findings-omitted marker missing")
+	}
+}
+
+func TestPublicationDeadlineIsNotMisclassifiedAsCancellation(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	j := &domain.Review{}
+	pr := &github.PRInfo{}
+	if _, err := validateFinalReview(ctx, j, pr, &domain.Output{}, domain.RepoConfig{}, locationPlan{}); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, queue.ErrJobCancelled) {
+		t.Fatalf("validateFinalReview deadline mapped to %v", err)
+	}
+	r := &ReviewUsecase{}
+	if err := r.verifyPublicationTarget(ctx, j, pr, ""); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, queue.ErrJobCancelled) {
+		t.Fatalf("verifyPublicationTarget deadline mapped to %v", err)
 	}
 }

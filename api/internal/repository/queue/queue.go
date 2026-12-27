@@ -210,6 +210,7 @@ func (q *Queue) worker(ctx context.Context, id int) {
 		}
 
 		func() {
+			preserveClaimOnDrain := false
 			// Terminal bookkeeping must outlive the job context: shutdown
 			// cancels the root context while workers unwind, and a Postgres
 			// or Bolt write armed with that cancelled context would silently
@@ -238,7 +239,9 @@ func (q *Queue) worker(ctx context.Context, id int) {
 				if q.metrics != nil {
 					q.metrics.DecActiveReviews()
 				}
-				terminal(func(tctx context.Context) { q.backend.MarkDone(tctx, j) })
+				if !preserveClaimOnDrain {
+					terminal(func(tctx context.Context) { q.backend.MarkDone(tctx, j) })
+				}
 			}()
 
 			attempts, err := q.processor.Process(ctx, j)
@@ -251,7 +254,11 @@ func (q *Queue) worker(ctx context.Context, id int) {
 					q.metrics.IncJobOutcome(jobType, "completed")
 				}
 				log.Info("job completed", "attempts", attempts)
-			case errors.Is(err, ErrJobCancelled):
+			case errors.Is(err, ErrJobCancelled) || (q.stopping.Load() && ctx.Err() != nil):
+				// Shutdown cancelled this worker before the drain finished. Deleting
+				// the durable row here would strand its visible "in progress" comment;
+				// leave the row claimed so the backend's restart/lease recovery runs it.
+				preserveClaimOnDrain = q.stopping.Load() && ctx.Err() != nil
 				if q.tracker != nil {
 					terminal(func(tctx context.Context) { q.tracker.Cancelled(tctx, j, attempts) })
 				}

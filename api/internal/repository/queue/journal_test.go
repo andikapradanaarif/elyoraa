@@ -60,6 +60,59 @@ func checkReplay(t *testing.T, j *Journal) {
 		t.Fatalf("recovery telemetry did not round-trip: %+v", rows[0])
 	}
 }
+
+func checkPendingCAS(t *testing.T, j *Journal) {
+	t.Helper()
+	ctx := t.Context()
+	if _, won, err := j.Reserve(ctx, "pending-op", "pending:first:9999999999"); err != nil || !won {
+		t.Fatalf("reserve pending: won=%v err=%v", won, err)
+	}
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			won, err := j.CompareAndSwapPending(ctx, "pending-op", "pending:first:9999999999", "pending:second:9999999999")
+			if err != nil {
+				t.Error(err)
+			}
+			if won {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("CAS winners %d", wins.Load())
+	}
+	if err := j.Confirm(ctx, "pending-op", "https://example.com/issue/1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Confirm(ctx, "pending-op", "https://example.com/issue/2"); err == nil {
+		t.Fatal("conflicting confirmation accepted")
+	}
+}
+
+func TestJournalPendingCAS(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { checkPendingCAS(t, NewJournal(nil)) })
+	t.Run("bolt", func(t *testing.T) {
+		b, err := OpenBoltDB(filepath.Join(t.TempDir(), "queue.db"), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = b.Close() }()
+		checkPendingCAS(t, NewJournal(b))
+	})
+	t.Run("postgres", func(t *testing.T) {
+		pool := testPool(t)
+		if _, err := pool.Exec(t.Context(), "TRUNCATE issue_operations"); err != nil {
+			t.Fatal(err)
+		}
+		checkPendingCAS(t, &Journal{pool: pool})
+	})
+}
+
 func TestJournal(t *testing.T) {
 	t.Run("memory", func(t *testing.T) { checkJournal(t, NewJournal(nil)) })
 	t.Run("bolt", func(t *testing.T) {

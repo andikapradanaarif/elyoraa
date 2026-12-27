@@ -88,7 +88,7 @@ func TestMentionAuthorizationIntake(t *testing.T) {
 
 func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 	quoted := "> @elyoraa /accept\n> @elyoraa /split"
-	if got := mentionCommand(quoted); got != "" {
+	if got := mentionCommand(quoted, "elyoraa", false); got != "" {
 		t.Fatalf("quoted slash command parsed as %q", got)
 	}
 	if got := classifyOversize("> @elyoraa go ahead and create the issues"); got != oversizePropose {
@@ -99,8 +99,60 @@ func TestQuotedMarkdownDoesNotTriggerCommands(t *testing.T) {
 	}
 	// A quoted opening fence must not swallow the real unquoted mention below.
 	mixed := "> ```text\n> example\n> ```\n@elyoraa /review"
-	if got := mentionCommand(mixed); got != "review" {
+	if got := mentionCommand(mixed, "elyoraa", false); got != "review" {
 		t.Fatalf("real mention after quoted fence parsed as %q", got)
+	}
+	for _, body := range []string{
+		"```text\n@elyoraa /accept\n```",
+		"`@elyoraa /accept`",
+		"``@elyoraa /accept``",
+		"@elyoraa don't /accept this yet",
+		"@elyoraa explain the /review handler",
+	} {
+		if got := mentionCommand(body, "elyoraa", false); got != "" {
+			t.Fatalf("non-command %q parsed as %q", body, got)
+		}
+	}
+	for body, want := range map[string]string{
+		"@elyoraa: /accept": "accept",
+		"@elyoraa, /review": "review",
+		"@elyoraa   /split": "split",
+		"@elyoraa; /review": "review",
+	} {
+		if got := mentionCommand(body, "elyoraa", false); got != want {
+			t.Fatalf("anchored command %q parsed as %q, want %q", body, got, want)
+		}
+	}
+
+	if got := mentionCommand("```@elyoraa /accept```\n@elyoraa /review", "elyoraa", false); got != "review" {
+		t.Fatalf("inline triple-backtick span swallowed the real mention: %q", got)
+	}
+	fourBackticks := "````text\n```\n@elyoraa /accept\n```\n````\n@elyoraa /review"
+	if got := mentionCommand(fourBackticks, "elyoraa", false); got != "review" {
+		t.Fatalf("four-backtick fence with inner triple fence parsed as %q", got)
+	}
+	escapedBacktick := "Type a backtick (\\`) to quote `@elyoraa /accept please` in chat."
+	if got := mentionCommand(escapedBacktick, "elyoraa", false); got != "" {
+		t.Fatalf("escaped backtick altered inline-span parsing: %q", got)
+	}
+	if detectMention(escapedBacktick, "elyoraa", false) {
+		t.Fatal("escaped backtick exposed an inline-code mention")
+	}
+	doubleEscapedBacktick := "\\\\`@elyoraa /accept`"
+	if got := mentionCommand(doubleEscapedBacktick, "elyoraa", false); got != "" {
+		t.Fatalf("backslash pair should leave the backtick available as a code-span delimiter: %q", got)
+	}
+	if detectMention(doubleEscapedBacktick, "elyoraa", false) {
+		t.Fatal("backslash-pair inline code exposed a mention")
+	}
+	if got := mentionCommand("elyoraa /review", "elyoraa", true); got != "review" {
+		t.Fatalf("bare-handle command parsed as %q", got)
+	}
+	if got := mentionCommand("/review", "elyoraa", true); got != "review" {
+		t.Fatalf("bare slash command parsed as %q", got)
+	}
+	if got := mentionCommand("don't /review", "elyoraa", true); got != "" {
+		t.Fatalf("negated bare command parsed as %q", got)
 	}
 }
 

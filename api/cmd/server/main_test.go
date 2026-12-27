@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/handler"
@@ -110,5 +111,16 @@ func TestListenServersAdminConflictFailsBeforeStartup(t *testing.T) {
 	}
 	if publicLn != nil || adminLn != nil {
 		t.Fatal("failed bind leaked a listener handle")
+	}
+}
+
+func TestQueueLeaseDefaultsToLongestJobTimeout(t *testing.T) {
+	cfg := &config.Config{ReviewTimeout: 10 * time.Minute, RespondTimeout: 20 * time.Minute}
+	if got := queueLease(cfg); got != 25*time.Minute {
+		t.Fatalf("default lease = %s, want respond timeout plus slack", got)
+	}
+	cfg.QueueJobLease = 30 * time.Minute
+	if got := queueLease(cfg); got != 30*time.Minute {
+		t.Fatalf("explicit lease = %s", got)
 	}
 }

@@ -150,16 +150,16 @@ func TestStoredAcceptanceAndGitHubContext(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch p := strings.TrimPrefix(req.URL.Path, "/api/v3"); p {
 		case "/app/installations/1/access_tokens":
-			fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
 		case "/repos/o/r/pulls/7":
-			fmt.Fprint(w, `{"state":"open","base":{"sha":"base"},"head":{"sha":"head"}}`)
+			_, _ = fmt.Fprint(w, `{"state":"open","base":{"sha":"new-base","ref":"main"},"head":{"sha":"head"}}`)
 		case "/repos/o/r/issues/42":
-			fmt.Fprint(w, `{"number":42,"title":"requirement","body":"specific constraint"}`)
+			_, _ = fmt.Fprint(w, `{"number":42,"title":"requirement","body":"specific constraint"}`)
 		case "/repos/o/r/commits/head/check-runs":
-			fmt.Fprint(w, `{"check_runs":[{"name":"build","conclusion":"failure","head_sha":"head"}]}`)
+			_, _ = fmt.Fprint(w, `{"check_runs":[{"name":"build","conclusion":"failure","head_sha":"head"}]}`)
 		case "/repos/o/r/check-runs", "/repos/o/r/check-runs/11":
 			checks.Add(1)
-			fmt.Fprint(w, `{"id":11}`)
+			_, _ = fmt.Fprint(w, `{"id":11}`)
 		case "/repos/o/r/pulls/7/comments":
 			var payload struct {
 				InReplyTo int64 `json:"in_reply_to"`
@@ -168,18 +168,18 @@ func TestStoredAcceptanceAndGitHubContext(t *testing.T) {
 				t.Errorf("incorrect reply target %v", payload)
 			}
 			replies.Add(1)
-			fmt.Fprint(w, `{"id":55}`)
+			_, _ = fmt.Fprint(w, `{"id":55}`)
 		case "/repos/o/r/labels":
-			fmt.Fprint(w, `[{"name":"bot"}]`)
+			_, _ = fmt.Fprint(w, `[{"name":"bot"}]`)
 		case "/repos/o/r/issues":
 			var payload struct{ Title, Body string }
 			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Title != "Store" || !strings.HasPrefix(payload.Body, "Original scope\n") {
 				t.Errorf("unexpected issue %+v", payload)
 			}
 			writes.Add(1)
-			fmt.Fprint(w, `{"number":8,"html_url":"https://example.com/8"}`)
+			_, _ = fmt.Fprint(w, `{"number":8,"html_url":"https://example.com/8"}`)
 		case "/repos/o/r/issues/7/comments":
-			fmt.Fprint(w, `{"id":123}`)
+			_, _ = fmt.Fprint(w, `{"id":123}`)
 		default:
 			t.Errorf("unexpected %s", p)
 			http.NotFound(w, req)
@@ -194,7 +194,7 @@ func TestStoredAcceptanceAndGitHubContext(t *testing.T) {
 	if err != nil || !strings.Contains(renderProposal(p), "Original scope") {
 		t.Fatal(err)
 	}
-	p.ID, p.Status, p.Head, p.Base = "version", "open", "head", "base"
+	p.ID, p.Status, p.Head, p.Base = "version", "open", "head", "main"
 	if err := r.q.Journal().ReplaceProposal(ctx, proposalKey(&j), queue.Proposal{}, p); err != nil {
 		t.Fatal(err)
 	}

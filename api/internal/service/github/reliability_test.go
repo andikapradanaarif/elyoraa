@@ -8,12 +8,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
@@ -145,6 +147,11 @@ func TestClassifyPublicationErrorAndFindMarkedReview(t *testing.T) {
 		{mkErr(429, "Too many requests"), PubErrRateLimit},
 		{mkErr(502, "Bad gateway"), PubErrUncertain},
 		{context.DeadlineExceeded, PubErrUncertain},
+		{errors.New(`Post "https://api.github.com/x": stream error: stream ID 1; INTERNAL_ERROR`), PubErrUncertain},
+		{errors.New(`Post "https://api.github.com/x": http2: server sent GOAWAY and closed the connection`), PubErrUncertain},
+		{errors.New("write tcp: broken pipe"), PubErrUncertain},
+		{fmt.Errorf("write: %w", syscall.EPIPE), PubErrUncertain},
+		{fmt.Errorf("use closed conn: %w", net.ErrClosed), PubErrUncertain},
 	}
 	for _, tc := range cases {
 		if got := ClassifyPublicationError(tc.err); got != tc.want {

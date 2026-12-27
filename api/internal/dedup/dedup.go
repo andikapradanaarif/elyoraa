@@ -260,8 +260,16 @@ func canSupersede(cur, n *domain.Review) bool {
 	// human redirected intent — e.g. a dispatched review after a dispatched
 	// split); equal rank and same type is a duplicate of intent, and
 	// restarting a job mid-side-effects (a second acceptance killing a
-	// running issue-creation) risks duplicate work.
-	return nRank > curRank || (nRank == curRank && n.Type != cur.Type)
+	// running issue-creation) risks duplicate work. The zero type is the
+	// legacy spelling of "review", never a different type.
+	return nRank > curRank || (nRank == curRank && normalizedType(n.Type) != normalizedType(cur.Type))
+}
+
+func normalizedType(t string) string {
+	if t == "" {
+		return "review"
+	}
+	return t
 }
 
 // UpdateJob mutates the stored copy of an in-flight job — used when a job

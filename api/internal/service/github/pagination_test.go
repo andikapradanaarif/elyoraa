@@ -121,8 +121,8 @@ func TestListIssueCommentsKeepsNewest(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.Query().Get("direction") != "desc" {
-			t.Error("issue comments must be queried newest first")
+		if r.URL.Query().Get("direction") != "" || r.URL.Query().Get("sort") != "" {
+			t.Error("single-issue comments endpoint does not support newest-first ordering")
 		}
 		page := r.URL.Query().Get("page")
 		if page == "" {
@@ -134,18 +134,22 @@ func TestListIssueCommentsKeepsNewest(t *testing.T) {
 		case "2":
 			w.Header().Set("Link", `<https://api.github.com/comments?page=3>; rel="next", <https://api.github.com/comments?page=3>; rel="last"`)
 		}
-		// direction=desc: page 1 holds ids 250..151, page 2 holds 150..51.
+		// Real GitHub behavior: oldest-first pages hold ids 1..100,
+		// 101..200, and 201..250 regardless of requested sort parameters.
 		var lo, hi int
 		switch page {
 		case "1":
-			lo, hi = 151, 250
+			lo, hi = 1, 100
 		case "2":
-			lo, hi = 51, 150
+			lo, hi = 101, 200
 		case "3":
-			lo, hi = 1, 50
+			lo, hi = 201, 250
+		default:
+			t.Errorf("unexpected comments page %s", page)
+			return
 		}
 		var items []string
-		for id := hi; id >= lo; id-- {
+		for id := lo; id <= hi; id++ {
 			items = append(items, fmt.Sprintf(`{"id":%d,"body":"c%d","user":{"login":"alice"},"created_at":"2026-01-01T00:00:00Z"}`, id, id))
 		}
 		_, _ = fmt.Fprintf(w, `[%s]`, strings.Join(items, ","))
@@ -164,6 +168,120 @@ func TestListIssueCommentsKeepsNewest(t *testing.T) {
 		if got[i].ID != got[i-1].ID+1 {
 			t.Fatalf("non-chronological output at %d", i)
 		}
+	}
+}
+
+func TestBotHandleLeadingAtIsNormalized(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch p {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/pulls/1/reviews":
+			_, _ = fmt.Fprint(w, `[{"id":1,"commit_id":"head","state":"COMMENTED","user":{"login":"elyoraa[bot]"},"body":"x\n<!-- elyoraa-verdict -->","submitted_at":"2026-01-01T00:00:00Z"}]`)
+		case "/repos/o/r/issues":
+			if got := r.URL.Query().Get("creator"); got != "elyoraa[bot]" {
+				t.Errorf("creator query = %q, want elyoraa[bot]", got)
+			}
+			_, _ = fmt.Fprint(w, `[{"number":2,"user":{"login":"elyoraa[bot]"},"body":"x\n<!-- elyoraa-issue:abc -->","html_url":"https://example.com/issues/2"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	prev, err := previousReview(t.Context(), testGoClient(t, server), "o", "r", 1, "@elyoraa", 0)
+	if err != nil || prev == nil {
+		t.Fatalf("@-prefixed handle did not match prior review: %+v, %v", prev, err)
+	}
+	c := newEnterpriseTestClient(t, server.URL)
+	url, err := c.FindMarkedIssue(t.Context(), 1, "o", "r", "@elyoraa", "<!-- elyoraa-issue:abc -->")
+	if err != nil || url != "https://example.com/issues/2" {
+		t.Fatalf("@-prefixed handle issue lookup = %q, %v", url, err)
+	}
+}
+
+func TestFindMarkedIssueStopsNonAdvancingPagination(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		switch p {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/o/r/issues":
+			requests++
+			w.Header().Set("Link", `<https://api.github.com/issues?page=2>; rel="next"`)
+			_, _ = fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	c := newEnterpriseTestClient(t, server.URL)
+	url, err := c.FindMarkedIssue(t.Context(), 1, "o", "r", "elyoraa", "<!-- elyoraa-issue:missing -->")
+	if err != nil || url != "" {
+		t.Fatalf("missing marked issue = %q, %v", url, err)
+	}
+	if requests != 2 {
+		t.Fatalf("non-advancing pagination requests = %d, want 2", requests)
+	}
+}
+
+func TestListIssueCommentsResolvesNextOnlyPagination(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		if p == "/app/installations/1/access_tokens" {
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+			return
+		}
+		if p != "/repos/o/r/issues/1/comments" {
+			http.NotFound(w, r)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		// Some GitHub Enterprise responses expose rel="next" but no rel="last".
+		// The resolver must scan forward instead of treating next=2 as the tail.
+		switch page {
+		case "1":
+			w.Header().Set("Link", `<https://api.github.com/comments?page=2>; rel="next"`)
+		case "2":
+			w.Header().Set("Link", `<https://api.github.com/comments?page=3>; rel="next"`)
+		case "3":
+		default:
+			t.Errorf("unexpected comments page %s", page)
+			return
+		}
+		var lo, hi int
+		switch page {
+		case "1":
+			lo, hi = 1, 100
+		case "2":
+			lo, hi = 101, 200
+		case "3":
+			lo, hi = 201, 220
+		}
+		var items []string
+		for id := lo; id <= hi; id++ {
+			items = append(items, fmt.Sprintf(`{"id":%d,"body":"c%d","user":{"login":"alice"},"created_at":"2026-01-01T00:00:00Z"}`, id, id))
+		}
+		_, _ = fmt.Fprintf(w, `[%s]`, strings.Join(items, ","))
+	}))
+	defer server.Close()
+
+	c := newEnterpriseTestClient(t, server.URL)
+	got, err := c.ListIssueComments(t.Context(), 1, "o", "r", 1, 100, 256<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 100 || got[0].ID != 121 || got[len(got)-1].ID != 220 {
+		t.Fatalf("wrong next-only window: len=%d first=%d last=%d", len(got), got[0].ID, got[len(got)-1].ID)
 	}
 }
 

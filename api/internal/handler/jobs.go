@@ -13,13 +13,11 @@ import (
 // ListJobs returns all tracked job outcomes, most recently updated first.
 // Optional query param: ?status=failed|completed|processing|queued
 func (h *Handler) ListJobs(w http.ResponseWriter, r *http.Request) {
-	jobs := h.uc.ListJobs(r.Context())
 	status := r.URL.Query().Get("status")
+	jobs := h.uc.ListJobsFiltered(r.Context(), queue.JobFilter{Status: status})
 	out := make([]map[string]any, 0, len(jobs))
 	for _, j := range jobs {
-		if status == "" || j.Status == status {
-			out = append(out, jobRecordJSON(j))
-		}
+		out = append(out, jobRecordJSON(j))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
 }

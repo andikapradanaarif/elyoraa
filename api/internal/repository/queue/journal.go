@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -152,7 +153,7 @@ var operationsBucket = []byte("issue_operations")
 var historyBucket = []byte("review_attempts")
 
 // Reserve returns the original value, plus whether this caller won the insert.
-// An empty value is a pending GitHub write. Only the winner may send it.
+// Empty or pending:* values are pending GitHub writes. Only the winner may send it.
 func (j *Journal) Reserve(ctx context.Context, key, value string) (stored string, won bool, err error) {
 	if err = ctx.Err(); err != nil {
 		return
@@ -193,21 +194,69 @@ func (j *Journal) Reserve(ctx context.Context, key, value string) (stored string
 	return
 }
 
-// Release removes a pending empty reservation after GitHub definitively
-// rejects the write. It never clears a confirmed URL or another writer's
-// non-empty value, so uncertain outcomes remain conservatively pending.
-func (j *Journal) Release(ctx context.Context, key string) error {
+// CompareAndSwapPending atomically transfers a pending reservation. Only the
+// caller observing exactly expected may replace it, so concurrent recovery
+// workers cannot both send the same GitHub write.
+func (j *Journal) CompareAndSwapPending(ctx context.Context, key, expected, next string) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	switch {
 	case j.pool != nil:
-		_, err := j.pool.Exec(ctx, "DELETE FROM issue_operations WHERE operation_key=$1 AND value=''", key)
+		tag, err := j.pool.Exec(ctx, "UPDATE issue_operations SET value=$3 WHERE operation_key=$1 AND value=$2", key, expected, next)
+		return tag.RowsAffected() == 1, err
+	case j.db != nil:
+		won := false
+		err := j.db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket(operationsBucket)
+			if b == nil || string(b.Get([]byte(key))) != expected {
+				return nil
+			}
+			won = true
+			return b.Put([]byte(key), []byte(next))
+		})
+		return won, err
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		v, ok := j.operations[key]
+		if !ok || v != expected {
+			return false, nil
+		}
+		j.operations[key] = next
+		return true, nil
+	}
+}
+
+// Release removes a pending reservation after GitHub definitively rejects
+// the write. It accepts legacy empty rows and bounded pending leases, but
+// never clears another writer's confirmed URL.
+func (j *Journal) Release(ctx context.Context, key string, expected ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	expectedValue := ""
+	if len(expected) > 0 {
+		expectedValue = expected[0]
+	}
+	releasable := func(value string) bool {
+		if expectedValue != "" {
+			return value == "" || value == expectedValue
+		}
+		return value == "" || strings.HasPrefix(value, "pending:")
+	}
+	switch {
+	case j.pool != nil:
+		_, err := j.pool.Exec(ctx, "DELETE FROM issue_operations WHERE operation_key=$1 AND (value='' OR value=$2 OR ($2='' AND value LIKE 'pending:%'))", key, expectedValue)
 		return err
 	case j.db != nil:
 		return j.db.Update(func(tx *bolt.Tx) error {
 			b := tx.Bucket(operationsBucket)
-			if string(b.Get([]byte(key))) != "" {
+			if b == nil {
+				return nil
+			}
+			v := b.Get([]byte(key))
+			if v == nil || !releasable(string(v)) {
 				return nil
 			}
 			return b.Delete([]byte(key))
@@ -215,7 +264,7 @@ func (j *Journal) Release(ctx context.Context, key string) error {
 	default:
 		j.mu.Lock()
 		defer j.mu.Unlock()
-		if j.operations[key] == "" {
+		if releasable(j.operations[key]) {
 			delete(j.operations, key)
 		}
 		return nil
@@ -232,7 +281,7 @@ func (j *Journal) Confirm(ctx context.Context, key, url string) error {
 	}
 	switch {
 	case j.pool != nil:
-		tag, err := j.pool.Exec(ctx, "UPDATE issue_operations SET value=$2 WHERE operation_key=$1 AND value IN ('',$2)", key, url)
+		tag, err := j.pool.Exec(ctx, "UPDATE issue_operations SET value=$2 WHERE operation_key=$1 AND (value IN ('',$2) OR value LIKE 'pending:%')", key, url)
 		if err != nil {
 			return err
 		}
@@ -246,7 +295,7 @@ func (j *Journal) Confirm(ctx context.Context, key, url string) error {
 				return invalid
 			}
 			v := b.Get([]byte(key))
-			if v == nil || len(v) > 0 && string(v) != url {
+			if v == nil || len(v) > 0 && string(v) != url && !strings.HasPrefix(string(v), "pending:") {
 				return invalid
 			}
 			return b.Put([]byte(key), []byte(url))
@@ -254,7 +303,7 @@ func (j *Journal) Confirm(ctx context.Context, key, url string) error {
 	default:
 		j.mu.Lock()
 		defer j.mu.Unlock()
-		if v, ok := j.operations[key]; !ok || v != "" && v != url {
+		if v, ok := j.operations[key]; !ok || v != "" && v != url && !strings.HasPrefix(v, "pending:") {
 			return invalid
 		}
 		j.operations[key] = url

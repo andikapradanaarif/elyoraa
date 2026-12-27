@@ -15,8 +15,12 @@ import (
 // proposed head from reviving a superseded proposal. The ID fences retries.
 type Proposal struct {
 	ID, Head, Base, Status, AcceptedBy string
-	Markdown                           string                 `json:"proposal_markdown"`
-	Issues                             []domain.ProposedIssue `json:"issues"`
+	// IssuesComplete records that the accepted batch reached a confirmed
+	// terminal state for every issue. JSON-only: old rows simply decode false
+	// and are retried idempotently through the issue-operation journal.
+	IssuesComplete bool                   `json:"issues_complete,omitempty"`
+	Markdown       string                 `json:"proposal_markdown"`
+	Issues         []domain.ProposedIssue `json:"issues"`
 }
 
 var proposalBucket = []byte("split_proposals")

@@ -231,7 +231,7 @@ func TestReplacementDelivery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer b.Close()
+		defer func() { _ = b.Close() }()
 		tr, err := NewBoltJobTracker(b.db)
 		if err != nil {
 			t.Fatal(err)
@@ -239,6 +239,85 @@ func TestReplacementDelivery(t *testing.T) {
 		testReplacementDelivery(t, tr)
 	})
 	t.Run("postgres", func(t *testing.T) { testReplacementDelivery(t, NewPostgresJobTracker(testPool(t), "test")) })
+}
+
+func testFastWorkerLifecycle(t *testing.T, tr JobTracker) {
+	t.Helper()
+	ctx := t.Context()
+	base := time.Now().Truncate(time.Microsecond)
+	oldJob := testJob()
+	oldJob.EnqueuedAt = base
+	tr.Enqueued(ctx, oldJob)
+	tr.Completed(ctx, oldJob, 1)
+
+	fast := testJob()
+	fast.DeliveryID = "d-fast"
+	fast.EnqueuedAt = base.Add(time.Second)
+	// Started wins the race with Enqueued: it must advance the old terminal
+	// row into the new delivery's lifecycle rather than being delivery-scoped
+	// out as a stale write.
+	tr.Started(ctx, fast)
+	rec, ok := tr.Get(ctx, fast.JobKey)
+	if !ok || rec.Status != JobStatusProcessing || rec.DeliveryID != "d-fast" {
+		t.Fatalf("fast Started did not advance row: %+v", rec)
+	}
+	if !rec.EnqueuedAt.Equal(fast.EnqueuedAt) || rec.Job.DeliveryID != fast.DeliveryID {
+		t.Fatalf("fast Started did not carry the new delivery payload: %+v", rec)
+	}
+	tr.Enqueued(ctx, fast)
+	rec, _ = tr.Get(ctx, fast.JobKey)
+	if rec.Status != JobStatusProcessing {
+		t.Fatalf("late Enqueued regressed processing row to %q", rec.Status)
+	}
+	tr.Completed(ctx, fast, 1)
+	tr.Enqueued(ctx, fast)
+	rec, _ = tr.Get(ctx, fast.JobKey)
+	if rec.Status != JobStatusCompleted {
+		t.Fatalf("late Enqueued regressed terminal row to %q", rec.Status)
+	}
+}
+
+func TestFastWorkerLifecycleDoesNotRegress(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testFastWorkerLifecycle(t, NewMemoryJobTracker(10)) })
+	t.Run("bolt", func(t *testing.T) {
+		b, err := OpenBoltDB(filepath.Join(t.TempDir(), "jobs.db"), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = b.Close() }()
+		tr, err := NewBoltJobTracker(b.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testFastWorkerLifecycle(t, tr)
+	})
+	t.Run("postgres", func(t *testing.T) { testFastWorkerLifecycle(t, NewPostgresJobTracker(testPool(t), "test")) })
+}
+
+func TestJobFilterTreatsEmptyTypeAsReview(t *testing.T) {
+	ctx := t.Context()
+	tr := NewMemoryJobTracker(10)
+	legacy := testJob()
+	legacy.JobKey = "legacy"
+	legacy.Type = ""
+	modern := testJob()
+	modern.JobKey = "modern"
+	modern.Type = "review"
+	other := testJob()
+	other.JobKey = "other"
+	other.Type = "split"
+	for _, j := range []domain.Review{legacy, modern, other} {
+		tr.Enqueued(ctx, j)
+	}
+	got := tr.ListFiltered(ctx, JobFilter{Type: "review"})
+	if len(got) != 2 {
+		t.Fatalf("review filter matched %d rows, want legacy empty type plus modern review: %+v", len(got), got)
+	}
+	for _, rec := range got {
+		if rec.JobKey == "other" {
+			t.Fatalf("split row matched review filter: %+v", rec)
+		}
+	}
 }
 
 func TestDailyCapCountsStartedJobs(t *testing.T) {

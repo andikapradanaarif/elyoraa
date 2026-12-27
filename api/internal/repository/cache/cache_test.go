@@ -456,6 +456,11 @@ func TestConfiguredRegistry(t *testing.T) {
 	if c.ConfigureRegistry("o/..") == nil {
 		t.Fatal("invalid registration")
 	}
+	for _, slug := range []string{"o/x.git", "o/x.git.lock", "o/x.tmp-clone"} {
+		if c.ConfigureRegistry(slug) == nil {
+			t.Fatalf("reserved registration path %q accepted", slug)
+		}
+	}
 	if err := c.ConfigureRegistry("o/r"); err != nil {
 		t.Fatal(err)
 	}
@@ -1046,5 +1051,98 @@ func TestFetchPR_RefDFConflictFallsBack(t *testing.T) {
 	}
 	if got := gitSHA(t, bare, "refs/remotes/origin/pr/7"); got == "" {
 		t.Fatal("pr head missing after fallback")
+	}
+}
+
+func TestServerGitCommandIsolatesProcessGroup(t *testing.T) {
+	cmd := serverGitCommand(t.Context(), "--version")
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || cmd.Cancel == nil {
+		t.Fatalf("server git command is not process-group isolated: %+v", cmd.SysProcAttr)
+	}
+}
+
+// A failed fetch must not move the bare HEAD to the hinted default branch:
+// the symref is proof that the branch exists locally, so it is repaired only
+// after a successful fetch.
+func TestFetchPRDoesNotMoveHEADWhenFetchFails(t *testing.T) {
+	owner, repo := "o", "r"
+	seedDir, _, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+	preClone(t, c, seedDir, owner, repo)
+	bare := c.barePath(owner, repo)
+	out, err := exec.Command("git", "-C", bare, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "main" {
+		t.Fatalf("precondition HEAD = %q err %v", strings.TrimSpace(string(out)), err)
+	}
+	// Break the file:// remote after registration. The hint says the default
+	// moved, but no successful fetch may validate that claim.
+	if err := os.RemoveAll(filepath.Join(seedDir, owner, repo+".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.FetchPR(t.Context(), owner, repo, "tok", "main", "renamed-main", 7); err == nil {
+		t.Fatal("FetchPR unexpectedly succeeded with missing remote")
+	}
+	out, err = exec.Command("git", "-C", bare, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "main" {
+		t.Fatalf("failed fetch moved HEAD: %q err %v", strings.TrimSpace(string(out)), err)
+	}
+}
+
+// Under budget, EvictLRU must be a pure no-op — even the worktree prune
+// hidden inside its candidate scan must not run without the repo locks.
+func TestEvictLRUUnderBudgetDoesNotPruneWorktrees(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	bare := c.barePath("o", "r")
+	orphan := filepath.Join(c.worktreeBase("o", "r"), "wt-1-deadbeef00-dead")
+	if err := os.MkdirAll(filepath.Dir(orphan), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, bare, "worktree", "add", "--detach", orphan, sha)
+	if err := os.RemoveAll(orphan); err != nil {
+		t.Fatal(err)
+	}
+	before, err := exec.Command("git", "-C", bare, "worktree", "list", "--porcelain").Output()
+	if err != nil || !strings.Contains(string(before), orphan) {
+		t.Fatalf("precondition missing stale worktree registration: %q, %v", before, err)
+	}
+	if err := c.EvictLRU(t.Context(), 1); err != nil {
+		t.Fatalf("EvictLRU under budget: %v", err)
+	}
+	after, err := exec.Command("git", "-C", bare, "worktree", "list", "--porcelain").Output()
+	if err != nil || !strings.Contains(string(after), orphan) {
+		t.Fatalf("under-budget eviction scan pruned worktree metadata: %q, %v", after, err)
+	}
+}
+
+// Routine worktree cleanup participates in the same clone/fetch exclusion as
+// eviction and removal. Otherwise a cleanup can race those operations and
+// delete repository metadata underneath them.
+func TestWorktreeCleanupWaitsForFetchLock(t *testing.T) {
+	seed, _, sha := seedBareRepo(t, "o", "r")
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seed)
+	preClone(t, c, seed, "o", "r")
+	wt, cleanup, err := c.AddWorktree(t.Context(), "o", "r", 5, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare := c.barePath("o", "r")
+	unlock := c.lockFetch(bare)
+	done := make(chan struct{})
+	go func() { cleanup(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("cleanup finished while fetch lock was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup did not finish after fetch lock release")
+	}
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Fatal("worktree survived cleanup")
 	}
 }

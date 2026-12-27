@@ -103,6 +103,24 @@ func (r *ReviewUsecase) SetQueue(q *queue.Queue) {
 	r.tracker = q.Tracker()
 }
 
+// skipUnavailableRepo clears a job whose repository disappeared or was
+// disabled after enqueue. The queued/in-progress comment is deleted and its
+// ID cleared immediately so terminal bookkeeping or retries cannot edit a
+// stale status into a final-looking message.
+func (r *ReviewUsecase) skipUnavailableRepo(ctx context.Context, j *domain.Review, reason string) error {
+	if j.PendingCommentID != 0 {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
+		_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
+		cancel()
+		j.PendingCommentID = 0
+	}
+	if r.store != nil && j.DeliveryID != "" {
+		_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", reason)
+	}
+	slog.Info("skipping job: "+reason, "job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
+	return queue.ErrJobCancelled
+}
+
 // Process implements queue.Processor.
 func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts int, err error) {
 	attempts = 1
@@ -169,8 +187,11 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	ctx, cancel := context.WithTimeout(jobCtx, r.jobTimeout(&j))
 	defer cancel()
 
-	if r.cache != nil && r.cfg.RegisteredRepos != "" && !r.cache.Registered(j.Owner, j.Repo) {
-		return 0, queue.ErrJobCancelled
+	// Registration is an intake invariant for every job type. Enabled policy
+	// is deliberately checked only after refreshing the default branch below:
+	// a stale bare HEAD must not keep a re-enabled repo disabled forever.
+	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
 	if j.IsIssue() {
 		return r.processIssue(ctx, &j)
@@ -183,7 +204,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// running state so the PR reflects that work has actually started.
 	r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
 
-	if mentionCommand(j.TriggerComment) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
+	if mentionCommand(j.TriggerComment, r.cfg.BotHandle, r.cfg.MentionBareCommands) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
 		err := r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
 		if err == nil {
 			r.markStatus(ctx, j, "completed")
@@ -191,8 +212,14 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return 0, err
 	}
 	if j.IsSplit() && j.SplitCreate {
-		if !r.cache.Registered(j.Owner, j.Repo) {
-			return 0, queue.ErrJobCancelled
+		if r.cache != nil && r.gh != nil {
+			token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
+			if tokenErr == nil {
+				_ = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
+			}
+		}
+		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
+			return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 		}
 		err := r.acceptProposal(ctx, &j)
 		if errors.Is(err, queue.ErrProposalChanged) {
@@ -213,20 +240,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	}
 
 	skipUnregistered := func() (int, error) {
-		// Repo unregistered after enqueue — audit/log only, nothing
-		// posts to GitHub. The pending comment is deleted so no stale
-		// "in progress" is left behind.
-		if j.PendingCommentID != 0 {
-			delCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
-			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
-			cancel()
-		}
-		if r.store != nil && j.DeliveryID != "" {
-			_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo not registered")
-		}
-		slog.Info("skipping job: repo not registered",
-			"job", j.JobKey, "repo", j.Owner+"/"+j.Repo)
-		return attempts, queue.ErrJobCancelled
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
 	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return skipUnregistered()
@@ -299,18 +313,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 
 	rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo)
 	if !repoEnabled(rc) {
-		// Policy disabled the repo after the job enqueued. Nothing posts to
-		// GitHub — mirror the unregistered skip and clear the pending note.
-		if j.PendingCommentID != 0 {
-			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommentTimeout)
-			_ = r.gh.DeleteComment(delCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID)
-			cancel()
-		}
-		if r.store != nil && j.DeliveryID != "" {
-			_ = r.store.UpdateStatus(ctx, j.DeliveryID, "skipped", "repo disabled")
-		}
-		slog.Info("skipping job: repo disabled by policy", "job", j.JobKey)
-		return attempts, queue.ErrJobCancelled
+		// Policy disabled the repo after the job enqueued — mirror the
+		// unregistered skip and clear the pending note without posting further.
+		return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 	}
 	gen := reviewExclusions(ctx, r.cache, j.Owner, j.Repo, j.IgnoredPaths)
 	prInfo.ExclusionsResolved = true
@@ -1331,8 +1336,11 @@ func (r *ReviewUsecase) verifyPublicationTarget(ctx context.Context, j *domain.R
 			return queue.ErrJobCancelled
 		}
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return nil
 }
@@ -1344,8 +1352,11 @@ func (r *ReviewUsecase) verifyTarget(ctx context.Context, j *domain.Review, prIn
 }
 
 func (r *ReviewUsecase) verifyTargetWithPolicy(ctx context.Context, j *domain.Review, prInfo *github.PRInfo, skipLabel string) error {
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	current, err := r.gh.GetPRMetadata(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber)
 	if ctx.Err() == context.Canceled {
@@ -1366,8 +1377,11 @@ func (r *ReviewUsecase) verifyTargetWithPolicy(ctx context.Context, j *domain.Re
 		r.markStatus(ctx, *j, "cancelled")
 		return queue.ErrJobCancelled
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return queue.ErrJobCancelled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	return nil
@@ -1385,6 +1399,33 @@ func (r *ReviewUsecase) markFailed(ctx context.Context, j domain.Review, msg str
 // from the issue text alone and mentions that the repo isn't available.
 func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (attempts int, err error) {
 	attempts = 1
+
+	// Try to refresh the default branch before reading repo policy. The policy
+	// check must happen after this fetch attempt: otherwise a stale disabled
+	// bare HEAD can permanently hide a repo that has since been re-enabled.
+	workdir := ""
+	var cleanup func()
+	repoAvailable := false
+	token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
+	var fetchErr error
+	if r.cache != nil {
+		if tokenErr == nil {
+			fetchErr = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
+		}
+		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
+			return attempts, r.skipUnavailableRepo(ctx, j, "repo disabled")
+		}
+		if tokenErr == nil && fetchErr == nil {
+			// Use the default branch HEAD as the worktree base.
+			wt, cl, wtErr := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, "HEAD")
+			if wtErr == nil {
+				workdir = wt
+				cleanup = cl
+				repoAvailable = true
+			}
+		}
+	}
+
 	body := pendingBody(j, jobBudget(r.cfg, *j))
 	if j.PendingCommentID != 0 {
 		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
@@ -1398,25 +1439,6 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 			slog.Warn("failed to post pending comment", "error", err)
 		} else {
 			j.PendingCommentID = commentID
-		}
-	}
-
-	// Try to get a worktree so Crush can search the repo code.
-	// If the repo isn't cloned, fall back to a temp dir and tell Crush.
-	workdir := ""
-	var cleanup func()
-	repoAvailable := false
-
-	token, tokenErr := r.gh.InstallationToken(ctx, j.InstallationID)
-	if tokenErr == nil {
-		if fetchErr := r.cache.Fetch(ctx, j.Owner, j.Repo, token); fetchErr == nil {
-			// Use the default branch HEAD as the worktree base.
-			wt, cl, wtErr := r.cache.AddWorktree(ctx, j.Owner, j.Repo, j.PRNumber, "HEAD")
-			if wtErr == nil {
-				workdir = wt
-				cleanup = cl
-				repoAvailable = true
-			}
 		}
 	}
 
@@ -1619,8 +1641,11 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	if err != nil {
 		return attempts, err
 	}
-	p.Head, p.Base, p.Status = j.HeadSHA, j.BaseSHA, "open"
-	p.ID = fingerprint(key, j.HeadSHA, j.BaseSHA, j.DeliveryID, renderProposal(p))
+	// Base is the branch name, not its moving tip SHA: an unrelated merge
+	// advancing main must not invalidate the proposal, while retargeting the
+	// PR or pushing a new head still must.
+	p.Head, p.Base, p.Status = j.HeadSHA, prInfo.BaseRef, "open"
+	p.ID = fingerprint(key, j.HeadSHA, prInfo.BaseRef, j.DeliveryID, renderProposal(p))
 	response := r.formatSplitProposal(j, prInfo, size, gate, renderProposal(p)+r.stackHint(ctx, worktree, j, prInfo))
 	if err := r.verifyTarget(ctx, j, prInfo); err != nil {
 		return attempts, err

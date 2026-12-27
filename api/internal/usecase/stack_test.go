@@ -137,8 +137,11 @@ func TestOnlyPublishedProposalCanBeAccepted(t *testing.T) {
 	j.HeadSHA = "other"
 	check(false)
 	j.HeadSHA = "head"
+	// BaseSHA is a moving branch tip, not proposal identity: an unrelated merge
+	// advancing main must not orphan the accepted comparison. The base branch
+	// name is still checked against current PR metadata at acceptance time.
 	j.BaseSHA = "other"
-	check(false)
+	check(true)
 }
 
 func fixtureClient(t *testing.T, url string) *github.Client {

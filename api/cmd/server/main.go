@@ -29,6 +29,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// queueLease covers the longest job runtime plus cleanup slack. Respond
+// jobs can outlive review jobs when RESPOND_TIMEOUT is larger; using only
+// REVIEW_TIMEOUT would requeue those live jobs on another replica.
+func queueLease(cfg *config.Config) time.Duration {
+	if cfg.QueueJobLease > 0 {
+		return cfg.QueueJobLease
+	}
+	return max(cfg.ReviewTimeout, cfg.RespondTimeout) + 5*time.Minute
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(runHealthcheck())
@@ -98,12 +108,7 @@ func main() {
 	// The queue lease is also the dedup orphan horizon: a job can't
 	// legitimately outlive it, so a claim older than it with no queue row
 	// belongs to a dead replica.
-	lease := cfg.QueueJobLease
-	if lease <= 0 {
-		// A job can't legitimately outlive its timeout; the lease covers
-		// that plus slack for cleanup so only a dead worker's row lapses.
-		lease = cfg.ReviewTimeout + 5*time.Minute
-	}
+	lease := queueLease(cfg)
 
 	var d dedup.Interface
 	if cfg.QueueBackend == "postgres" {
