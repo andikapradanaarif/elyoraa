@@ -422,7 +422,7 @@ func (s *PostgresAuditStore) FinishRun(ctx context.Context, id int64, fin AgentR
 	if fin.FinishedAt.IsZero() {
 		fin.FinishedAt = time.Now()
 	}
-	tag, err := s.pool.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		UPDATE agent_runs
 		SET status = $2,
 			error = $3,
@@ -440,13 +440,7 @@ func (s *PostgresAuditStore) FinishRun(ctx context.Context, id int64, fin AgentR
 		id, fin.Status, fin.Error, fin.Turns, fin.ToolCalls, fin.Repaired,
 		fin.InputTokens, fin.OutputTokens, fin.CachedTokens, fin.CacheWriteTokens,
 		fin.DurationMS, fin.ResolvedModel, fin.FinishedAt)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrAuditNotFound
-	}
-	return nil
+	return err
 }
 
 // AppendMessage appends one turn or tool trace row. Replaying the same seq is

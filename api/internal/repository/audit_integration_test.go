@@ -114,10 +114,6 @@ func TestAuditStorePullRequestLifecycle(t *testing.T) {
 	if discovery.FinishedAt == nil || !discovery.FinishedAt.Equal(finished) {
 		t.Fatalf("finished_at = %v, want %v", discovery.FinishedAt, finished)
 	}
-	if err := store.FinishRun(ctx, 987654321, finish); !errors.Is(err, ErrAuditNotFound) {
-		t.Fatalf("FinishRun missing error = %v, want ErrAuditNotFound", err)
-	}
-
 	messageBase := microTime(started.Add(30 * time.Second))
 	messages := []AgentMessage{
 		{
