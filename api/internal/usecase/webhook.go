@@ -74,6 +74,7 @@ type WebhookUsecase struct {
 	limiter    *rateLimiter
 	feedback   *feedbackDeduper
 	cache      *cache.Cache
+	projects   *repository.ProjectStore
 	metrics    *metrics.Registry
 	policyMu   sync.Mutex
 	policyTTL  map[string]remotePolicyCacheEntry
@@ -98,6 +99,12 @@ func NewWebhookUsecase(cfg *config.Config, client *github.Client, d dedup.Interf
 		metrics:    m,
 		policyTTL:  map[string]remotePolicyCacheEntry{},
 	}
+}
+
+// SetProjectStore installs the optional DB-backed project registry. Nil keeps
+// disk/REGISTERED_REPOS eligibility behavior unchanged.
+func (u *WebhookUsecase) SetProjectStore(projects *repository.ProjectStore) {
+	u.projects = projects
 }
 
 // Handle validates a webhook, records the event, and submits a review job to the queue.
@@ -193,19 +200,22 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 		if beforeSHA != "" && beforeSHA != headSHA {
 			if repo := prEvent.GetRepo(); repo != nil {
 				if ownerRepo := strings.SplitN(repo.GetFullName(), "/", 2); len(ownerRepo) == 2 {
-					if rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), ownerRepo[0], ownerRepo[1]); err == nil &&
-						u.repoDropReason(ownerRepo[0], ownerRepo[1], rc) == "" {
-						for _, commentID := range u.d.CancelPR(ctx, ownerRepo[0], ownerRepo[1], pr.GetNumber(), beforeSHA) {
-							if commentID == 0 {
-								continue
+					syncOwner, syncRepo := u.intakeSlug(ownerRepo[0], ownerRepo[1])
+					if rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), syncOwner, syncRepo); err == nil {
+						dropReason, dropErr := u.repoDropReason(ctx, syncOwner, syncRepo, rc, true)
+						if dropErr == nil && dropReason == "" {
+							for _, commentID := range u.d.CancelPR(ctx, syncOwner, syncRepo, pr.GetNumber(), beforeSHA) {
+								if commentID == 0 {
+									continue
+								}
+								// No replacement job takes over the cancelled
+								// review's pending comment — edit it here or the
+								// "in progress" note stays on the PR forever.
+								editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.cfg.CommentTimeout)
+								_ = u.gh.EditComment(editCtx, prEvent.GetInstallation().GetID(), syncOwner, syncRepo, commentID,
+									"Review skipped because new commits were pushed. Re-mention me to review the current version.")
+								cancel()
 							}
-							// No replacement job takes over the cancelled
-							// review's pending comment — edit it here or the
-							// "in progress" note stays on the PR forever.
-							editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.cfg.CommentTimeout)
-							_ = u.gh.EditComment(editCtx, prEvent.GetInstallation().GetID(), ownerRepo[0], ownerRepo[1], commentID,
-								"Review skipped because new commits were pushed. Re-mention me to review the current version.")
-							cancel()
 						}
 					}
 				}
@@ -232,7 +242,7 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 		_ = u.store.Record(ctx, u.prWebhookEvent(deliveryID, prEvent, body, "failed", "invalid repository"))
 		return domain.Review{}, fmt.Errorf("invalid repository")
 	}
-	owner, repoName := ownerRepo[0], ownerRepo[1]
+	owner, repoName := u.intakeSlug(ownerRepo[0], ownerRepo[1])
 	rc, err := u.intakePolicy(ctx, prEvent.GetInstallation().GetID(), owner, repoName)
 	if err != nil {
 		return domain.Review{}, err
@@ -260,7 +270,7 @@ func (u *WebhookUsecase) handlePullRequest(ctx context.Context, deliveryID strin
 	// disabled repo never promises a review that can't happen.
 	if pr.GetDraft() {
 		_ = u.store.Record(ctx, u.prWebhookEvent(deliveryID, prEvent, body, "ignored", ""))
-		if u.repoDropReason(owner, repoName, rc) == "" {
+		if dropReason, dropErr := u.repoDropReason(ctx, owner, repoName, rc, true); dropErr == nil && dropReason == "" {
 			u.postAutoSkipNotice(review, "This PR is a draft — skipping automated review. I'll pick it up when it's marked ready for review.")
 		}
 		return domain.Review{}, nil
@@ -364,7 +374,7 @@ func (u *WebhookUsecase) handleIssueComment(ctx context.Context, deliveryID stri
 		_ = u.store.Record(ctx, u.commentWebhookEvent(deliveryID, cmEvent, body, "failed", "invalid repository"))
 		return domain.Review{}, fmt.Errorf("invalid repository")
 	}
-	owner, repoName := ownerRepo[0], ownerRepo[1]
+	owner, repoName := u.intakeSlug(ownerRepo[0], ownerRepo[1])
 
 	issueNumber := issue.GetNumber()
 	instID := cmEvent.GetInstallation().GetID()
@@ -374,7 +384,11 @@ func (u *WebhookUsecase) handleIssueComment(ctx context.Context, deliveryID stri
 	}
 	labels := labelNames(issue.Labels)
 
-	if reason := u.repoDropReason(owner, repoName, rc); reason != "" {
+	reason, dropErr := u.repoDropReason(ctx, owner, repoName, rc, issue.IsPullRequest())
+	if dropErr != nil {
+		return domain.Review{}, dropErr
+	}
+	if reason != "" {
 		_ = u.store.Record(ctx, u.commentWebhookEvent(deliveryID, cmEvent, body, "dropped", reason))
 		return domain.Review{}, nil
 	}
@@ -651,7 +665,11 @@ type sizeStats struct {
 // count generated files (bun.lock, *.pb.*), so an oversize nomination from
 // counters is re-measured with per-file data before the job is typed.
 func (u *WebhookUsecase) applySizeGate(ctx context.Context, r *domain.Review, rc domain.RepoConfig, prInfo *github.PRInfo, st sizeStats) {
-	if r.IsIssue() || u.repoDropReason(r.Owner, r.Repo, rc) != "" {
+	if r.IsIssue() {
+		return
+	}
+	reason, dropErr := u.repoDropReason(ctx, r.Owner, r.Repo, rc, r.IsPR())
+	if dropErr != nil || reason != "" {
 		return
 	}
 
@@ -881,14 +899,40 @@ func (u *WebhookUsecase) postAutoSkipNotice(review domain.Review, body string) {
 	}
 }
 
-func (u *WebhookUsecase) repoDropReason(owner, repo string, rc domain.RepoConfig) string {
+func (u *WebhookUsecase) intakeSlug(owner, repo string) (string, string) {
+	if u.projects == nil {
+		return owner, repo
+	}
+	return normalizeProjectSlug(owner, repo)
+}
+
+func (u *WebhookUsecase) repoDropReason(ctx context.Context, owner, repo string, rc domain.RepoConfig, pr bool) (string, error) {
+	// In DB mode the projects table is authoritative. Check it before the
+	// cache predicate so a disabled project is reported as disabled rather
+	// than as an unregistered clone, and so registry errors fail closed.
+	if u.projects != nil {
+		proj, err := u.projects.Get(ctx, owner, repo)
+		switch {
+		case errors.Is(err, repository.ErrProjectNotFound):
+			return "repo not registered", nil
+		case err != nil:
+			slog.Error("project registry lookup failed", "repo", owner+"/"+repo, "error", err)
+			return "", fmt.Errorf("project registry: %w", err)
+		case !proj.Enabled:
+			return "project disabled", nil
+		case pr && !proj.PRReviewEnabled:
+			return "pr review disabled", nil
+		case !pr && !proj.IssueReviewEnabled:
+			return "issue review disabled", nil
+		}
+	}
 	if u.cache != nil && !u.cache.Registered(owner, repo) {
-		return "repo not registered"
+		return "repo not registered", nil
 	}
 	if !repoEnabled(rc) {
-		return "repo disabled in " + repoConfigFile
+		return "repo disabled in " + repoConfigFile, nil
 	}
-	return ""
+	return "", nil
 }
 
 func (u *WebhookUsecase) allowMention(ctx context.Context, review domain.Review) (bool, time.Duration, error) {
@@ -922,6 +966,9 @@ func (u *WebhookUsecase) requiresDispatchAuthorization(j domain.Review, rc domai
 }
 
 func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review, evt *domain.WebhookEvent, rc domain.RepoConfig) (domain.Review, error) {
+	if u.projects != nil {
+		review.Owner, review.Repo = normalizeProjectSlug(review.Owner, review.Repo)
+	}
 	// Pre-admission intake checks (tracker reads, rate limiting, the daily
 	// cap, audit writes) are detached from the webhook HTTP request: GitHub
 	// may already have hung up, and a dead socket must never break admission
@@ -930,11 +977,15 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 	ctx, stopIntake := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer stopIntake()
 
-	// WORKSPACE_BASE is the repo registry: only pre-cloned repos are served.
-	// Webhooks for anything else are acknowledged and dropped silently —
-	// no pending comment, no queue slot. Registration is a manual
-	// `git clone --bare` on the server.
-	if reason := u.repoDropReason(review.Owner, review.Repo, rc); reason != "" {
+	// Registration is an intake invariant. In DB mode the projects table is
+	// authoritative; otherwise the disk/REGISTERED_REPOS registry decides.
+	// Anything else is acknowledged and dropped silently — no pending
+	// comment, no queue slot.
+	reason, dropErr := u.repoDropReason(ctx, review.Owner, review.Repo, rc, review.IsPR())
+	if dropErr != nil {
+		return domain.Review{}, dropErr
+	}
+	if reason != "" {
 		if evt != nil {
 			_ = u.store.Record(ctx, evt)
 		}
@@ -1182,6 +1233,11 @@ func (u *WebhookUsecase) enqueueReview(ctx context.Context, review domain.Review
 		u.metrics.IncMentionAck("check")
 	}
 
+	if u.projects != nil {
+		if err := u.projects.TouchActivity(enqueueCtx, job.Owner, job.Repo, time.Now()); err != nil {
+			slog.Warn("project activity update failed", "repo", job.Owner+"/"+job.Repo, "error", err)
+		}
+	}
 	_ = u.store.UpdateStatus(enqueueCtx, review.DeliveryID, "queued", "")
 	return *job, nil
 }
@@ -1312,14 +1368,18 @@ func (u *WebhookUsecase) handlePullRequestReview(ctx context.Context, deliveryID
 		})
 		return domain.Review{}, fmt.Errorf("invalid repository")
 	}
-	owner, repoName := ownerRepo[0], ownerRepo[1]
+	owner, repoName := u.intakeSlug(ownerRepo[0], ownerRepo[1])
 	instID := rvEvent.GetInstallation().GetID()
 	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
 	if err != nil {
 		return domain.Review{}, err
 	}
 
-	if reason := u.repoDropReason(owner, repoName, rc); reason != "" {
+	reason, dropErr := u.repoDropReason(ctx, owner, repoName, rc, true)
+	if dropErr != nil {
+		return domain.Review{}, dropErr
+	}
+	if reason != "" {
 		_ = u.store.Record(ctx, &domain.WebhookEvent{
 			DeliveryID: deliveryID, EventType: "pull_request_review",
 			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
@@ -1462,7 +1522,7 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 		})
 		return domain.Review{}, fmt.Errorf("invalid repository")
 	}
-	owner, repoName := ownerRepo[0], ownerRepo[1]
+	owner, repoName := u.intakeSlug(ownerRepo[0], ownerRepo[1])
 	instID := rcEvent.GetInstallation().GetID()
 	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
 	if err != nil {
@@ -1473,7 +1533,11 @@ func (u *WebhookUsecase) handlePullRequestReviewComment(ctx context.Context, del
 	if threadRoot == 0 {
 		threadRoot = comment.GetID()
 	}
-	if reason := u.repoDropReason(owner, repoName, rc); reason != "" {
+	reason, dropErr := u.repoDropReason(ctx, owner, repoName, rc, true)
+	if dropErr != nil {
+		return domain.Review{}, dropErr
+	}
+	if reason != "" {
 		_ = u.store.Record(ctx, &domain.WebhookEvent{
 			DeliveryID: deliveryID, EventType: "pull_request_review_comment",
 			Action: action, Owner: owner, Repo: repoName, PRNumber: pr.GetNumber(),
@@ -1600,7 +1664,7 @@ func (u *WebhookUsecase) handleIssues(ctx context.Context, deliveryID string, bo
 		})
 		return domain.Review{}, fmt.Errorf("invalid repository")
 	}
-	owner, repoName := ownerRepo[0], ownerRepo[1]
+	owner, repoName := u.intakeSlug(ownerRepo[0], ownerRepo[1])
 	instID := isEvent.GetInstallation().GetID()
 	rc, err := u.intakePolicy(ctx, instID, owner, repoName)
 	if err != nil {

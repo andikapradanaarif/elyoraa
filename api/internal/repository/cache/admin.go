@@ -61,6 +61,20 @@ func ValidRepoSlug(owner, repo string) bool {
 		!strings.HasSuffix(lowerRepo, ".tmp-clone")
 }
 
+// DefaultBranch returns the bare clone HEAD branch name, or an empty string
+// when the clone or symref is unavailable. It is metadata only — callers
+// must tolerate empty values.
+func (c *Cache) DefaultBranch(ctx context.Context, owner, repo string) string {
+	if !c.IsCloned(owner, repo) {
+		return ""
+	}
+	out, err := c.gitCommand(ctx, "", "-C", c.barePath(owner, repo), "symbolic-ref", "--short", "-q", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // CloneBare performs the initial registration clone for a repository that
 // may not be registered yet — the clone itself is the registration in
 // disk-registry mode. The clone is atomic: it completes in a temp dir and

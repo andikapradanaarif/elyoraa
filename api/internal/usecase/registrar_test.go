@@ -24,7 +24,7 @@ func TestRegistrarFailedCloneCanRetry(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(base, "o", "r.git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Register(context.Background(), "o", "r"); err != nil {
+	if err := r.Register(context.Background(), "o", "r", ""); err != nil {
 		t.Fatalf("failed registration retry rejected: %v", err)
 	}
 	if _, exists := r.pending[key]; exists {
@@ -36,15 +36,15 @@ func TestRegistrarRejectsActiveAndCapsConcurrentClones(t *testing.T) {
 	c := cache.New(t.TempDir(), "", t.TempDir(), "")
 	r := NewProjectRegistrar(context.Background(), c, nil)
 	r.pending["o/r"] = &CloneStatus{Owner: "o", Repo: "r", State: "cloning"}
-	if err := r.Register(context.Background(), "o", "r"); !errors.Is(err, errCloneInProgress) {
-		t.Fatalf("active registration error = %v, want errCloneInProgress", err)
+	if err := r.Register(context.Background(), "o", "r", ""); !errors.Is(err, ErrCloneInProgress) {
+		t.Fatalf("active registration error = %v, want ErrCloneInProgress", err)
 	}
 
 	r.pending["o/r"] = &CloneStatus{Owner: "o", Repo: "r", State: "failed"}
 	r.cloneSem <- struct{}{}
 	r.cloneSem <- struct{}{}
-	if err := r.Register(context.Background(), "o", "r"); !errors.Is(err, errTooManyConcurrentClones) {
-		t.Fatalf("full clone semaphore error = %v, want errTooManyConcurrentClones", err)
+	if err := r.Register(context.Background(), "o", "r", ""); !errors.Is(err, ErrTooManyConcurrentClones) {
+		t.Fatalf("full clone semaphore error = %v, want ErrTooManyConcurrentClones", err)
 	}
 	<-r.cloneSem
 	<-r.cloneSem

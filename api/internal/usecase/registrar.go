@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -9,11 +10,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andikapradanaarif/elyoraa/internal/repository"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/cache"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
-// CloneStatus is the console-visible state of one repository registration.
+// CloneStatus is the console-visible state of one repository registration in
+// disk-registry mode. DB-backed projects return repository.Project instead.
 type CloneStatus struct {
 	Owner string `json:"owner"`
 	Repo  string `json:"repo"`
@@ -22,13 +25,16 @@ type CloneStatus struct {
 }
 
 // ProjectRegistrar registers repositories by bare-cloning them into the
-// workspace — the clone is the registry in disk mode. Clones run in the
+// workspace. Without a ProjectStore the clone itself remains the registry;
+// with one the Postgres projects table is authoritative and the bare clone is
+// local execution state that can be recreated on demand. Clones run in the
 // background because large repositories outlast any reasonable HTTP write
-// timeout; progress is exposed through List.
+// timeout.
 type ProjectRegistrar struct {
 	cache *cache.Cache
 	gh    *github.Client
 	ctx   context.Context
+	store *repository.ProjectStore
 
 	mu       sync.Mutex
 	pending  map[string]*CloneStatus
@@ -36,16 +42,33 @@ type ProjectRegistrar struct {
 }
 
 // NewProjectRegistrar creates the registrar. parent is the server lifetime
-// context: shutdown cancels in-flight registration clones.
-func NewProjectRegistrar(parent context.Context, c *cache.Cache, gh *github.Client) *ProjectRegistrar {
+// context: shutdown cancels in-flight registration clones. An optional
+// ProjectStore switches registration/policy state to Postgres; omitting it
+// preserves the original disk-only behavior exactly.
+func NewProjectRegistrar(parent context.Context, c *cache.Cache, gh *github.Client, stores ...*repository.ProjectStore) *ProjectRegistrar {
 	if parent == nil {
 		parent = context.Background()
 	}
-	return &ProjectRegistrar{cache: c, gh: gh, ctx: parent, pending: map[string]*CloneStatus{}, cloneSem: make(chan struct{}, 2)}
+	var store *repository.ProjectStore
+	if len(stores) > 0 {
+		store = stores[0]
+	}
+	return &ProjectRegistrar{cache: c, gh: gh, ctx: parent, store: store, pending: map[string]*CloneStatus{}, cloneSem: make(chan struct{}, 2)}
 }
 
-// List merges the on-disk registry with in-flight clone states.
-func (r *ProjectRegistrar) List(ctx context.Context) ([]CloneStatus, error) {
+// DBBacked reports whether the registrar uses the Postgres project registry.
+func (r *ProjectRegistrar) DBBacked() bool {
+	return r.store != nil
+}
+
+// List returns []repository.Project when DB-backed and []CloneStatus in
+// disk-registry mode. The handler serializes either shape directly; the two
+// console API shapes are intentionally different because disk mode has no
+// policy or audit metadata to report.
+func (r *ProjectRegistrar) List(ctx context.Context) (any, error) {
+	if r.store != nil {
+		return r.store.List(ctx)
+	}
 	cloned, err := r.cache.ListCloned()
 	if err != nil {
 		return nil, err
@@ -66,19 +89,33 @@ func (r *ProjectRegistrar) List(ctx context.Context) ([]CloneStatus, error) {
 	return out, nil
 }
 
+func normalizeProjectSlug(owner, repo string) (string, string) {
+	return strings.ToLower(strings.TrimSpace(owner)), strings.ToLower(strings.TrimSpace(repo))
+}
+
 // Register validates the slug and starts a bounded background registration
 // clone. Installation lookup and token minting run in that worker too, so a
 // slow GitHub API cannot consume the console request's write timeout. A
 // failed entry may be retried by registering the same repository again.
-func (r *ProjectRegistrar) Register(ctx context.Context, owner, repo string) error {
-	if !cache.ValidRepoSlug(owner, repo) {
-		return fmt.Errorf("invalid repository — use owner/repo form")
+func (r *ProjectRegistrar) Register(ctx context.Context, owner, repo, addedBy string) error {
+	if r.store != nil {
+		owner, repo = normalizeProjectSlug(owner, repo)
 	}
+	if !cache.ValidRepoSlug(owner, repo) {
+		return fmt.Errorf("%w — use owner/repo form", ErrInvalidRepository)
+	}
+	if r.store != nil {
+		return r.registerDB(ctx, owner, repo, addedBy)
+	}
+	return r.registerDisk(owner, repo)
+}
+
+func (r *ProjectRegistrar) registerDisk(owner, repo string) error {
 	key := owner + "/" + repo
 	r.mu.Lock()
 	if st, busy := r.pending[key]; busy && st.State != "failed" {
 		r.mu.Unlock()
-		return errCloneInProgress
+		return ErrCloneInProgress
 	}
 	r.pending[key] = &CloneStatus{Owner: owner, Repo: repo, State: "cloning"}
 	r.mu.Unlock()
@@ -91,8 +128,8 @@ func (r *ProjectRegistrar) Register(ctx context.Context, owner, repo string) err
 	select {
 	case r.cloneSem <- struct{}{}:
 	default:
-		r.finish(key, errTooManyConcurrentClones)
-		return errTooManyConcurrentClones
+		r.finish(key, ErrTooManyConcurrentClones)
+		return ErrTooManyConcurrentClones
 	}
 	go func() {
 		defer func() { <-r.cloneSem }()
@@ -101,10 +138,126 @@ func (r *ProjectRegistrar) Register(ctx context.Context, owner, repo string) err
 	return nil
 }
 
+func (r *ProjectRegistrar) registerDB(ctx context.Context, owner, repo, addedBy string) error {
+	proj, err := r.store.Get(ctx, owner, repo)
+	switch {
+	case err == nil && proj.CloneStatus == "cloning":
+		return ErrCloneInProgress
+	case err != nil && !errors.Is(err, repository.ErrProjectNotFound):
+		return err
+	}
+
+	if r.cache.IsCloned(owner, repo) {
+		branch := r.cache.DefaultBranch(ctx, owner, repo)
+		_, err := r.store.Upsert(ctx, repository.Project{
+			Owner:              owner,
+			Repo:               repo,
+			Enabled:            true,
+			PRReviewEnabled:    true,
+			IssueReviewEnabled: true,
+			CloneStatus:        "ready",
+			DefaultBranch:      branch,
+			AddedBy:            addedBy,
+		})
+		return err
+	}
+
+	// Acquire the worker slot before writing 'cloning': a saturated semaphore
+	// must never leave a DB row behind that looks like live clone progress.
+	select {
+	case r.cloneSem <- struct{}{}:
+	default:
+		return ErrTooManyConcurrentClones
+	}
+	if _, err := r.store.Upsert(ctx, repository.Project{
+		Owner:              owner,
+		Repo:               repo,
+		Enabled:            true,
+		PRReviewEnabled:    true,
+		IssueReviewEnabled: true,
+		CloneStatus:        "cloning",
+		AddedBy:            addedBy,
+	}); err != nil {
+		<-r.cloneSem
+		return err
+	}
+	go func() {
+		defer func() { <-r.cloneSem }()
+		r.cloneDB(owner, repo)
+	}()
+	return nil
+}
+
+// RetryClone restarts clone acquisition for an existing DB project. It is
+// deliberately conservative: an actively cloning row is never double-started.
+func (r *ProjectRegistrar) RetryClone(ctx context.Context, owner, repo string) error {
+	if r.store != nil {
+		owner, repo = normalizeProjectSlug(owner, repo)
+	}
+	if !cache.ValidRepoSlug(owner, repo) {
+		return fmt.Errorf("%w", ErrInvalidRepository)
+	}
+	if r.store == nil {
+		return fmt.Errorf("retry clone requires the database project registry")
+	}
+	proj, err := r.store.Get(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	if proj.CloneStatus == "cloning" {
+		return ErrCloneInProgress
+	}
+	if r.cache.IsCloned(owner, repo) {
+		branch := r.cache.DefaultBranch(ctx, owner, repo)
+		return r.store.UpdateCloneState(ctx, owner, repo, "ready", "", branch, proj.InstallationID)
+	}
+
+	select {
+	case r.cloneSem <- struct{}{}:
+	default:
+		return ErrTooManyConcurrentClones
+	}
+	if err := r.store.UpdateCloneState(ctx, owner, repo, "cloning", "", "", 0); err != nil {
+		<-r.cloneSem
+		return err
+	}
+	go func() {
+		defer func() { <-r.cloneSem }()
+		r.cloneDB(owner, repo)
+	}()
+	return nil
+}
+
+// Get returns one DB-backed project after slug normalization.
+func (r *ProjectRegistrar) Get(ctx context.Context, owner, repo string) (repository.Project, error) {
+	if r.store == nil {
+		return repository.Project{}, fmt.Errorf("project lookup requires the database project registry")
+	}
+	owner, repo = normalizeProjectSlug(owner, repo)
+	if !cache.ValidRepoSlug(owner, repo) {
+		return repository.Project{}, fmt.Errorf("%w", ErrInvalidRepository)
+	}
+	return r.store.Get(ctx, owner, repo)
+}
+
+// UpdatePolicy applies a partial project switchboard update.
+func (r *ProjectRegistrar) UpdatePolicy(ctx context.Context, owner, repo string, patch repository.ProjectPatch) (repository.Project, error) {
+	if r.store != nil {
+		owner, repo = normalizeProjectSlug(owner, repo)
+	}
+	if !cache.ValidRepoSlug(owner, repo) {
+		return repository.Project{}, fmt.Errorf("%w", ErrInvalidRepository)
+	}
+	if r.store == nil {
+		return repository.Project{}, fmt.Errorf("project policy requires the database project registry")
+	}
+	return r.store.UpdatePolicy(ctx, owner, repo, patch)
+}
+
 func (r *ProjectRegistrar) clone(key, owner, repo string) {
 	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Minute)
 	defer cancel()
-	instID, err := r.gh.FindInstallationID(ctx, owner, repo)
+	instID, err := r.findInstallation(ctx, owner, repo)
 	if err != nil {
 		r.finish(key, err)
 		return
@@ -122,6 +275,57 @@ func (r *ProjectRegistrar) clone(key, owner, repo string) {
 	defer cleanup()
 	slog.Info("registration clone started", "repo", key)
 	r.finish(key, r.cache.CloneBare(ctx, owner, repo, tokenFile))
+}
+
+func (r *ProjectRegistrar) findInstallation(ctx context.Context, owner, repo string) (int64, error) {
+	if r.gh == nil {
+		return 0, fmt.Errorf("github client unavailable")
+	}
+	return r.gh.FindInstallationID(ctx, owner, repo)
+}
+
+func (r *ProjectRegistrar) cloneDB(owner, repo string) {
+	key := owner + "/" + repo
+	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Minute)
+	defer cancel()
+
+	instID, err := r.findInstallation(ctx, owner, repo)
+	if err == nil {
+		var token string
+		token, err = r.gh.InstallationToken(ctx, instID)
+		if err != nil {
+			err = fmt.Errorf("installation token: %w", err)
+		} else {
+			var tokenFile string
+			var cleanup func()
+			tokenFile, cleanup, err = r.cache.WriteTokenFile(token)
+			if err == nil {
+				slog.Info("registration clone started", "repo", key)
+				err = r.cache.CloneBare(ctx, owner, repo, tokenFile)
+			}
+			if cleanup != nil {
+				defer cleanup()
+			}
+		}
+	}
+
+	branch := ""
+	status := "ready"
+	cloneErr := ""
+	if err != nil {
+		status = "failed"
+		cloneErr = publicCloneError(err)
+		slog.Warn("registration clone failed", "repo", key, "error", cloneErr)
+	} else {
+		branch = r.cache.DefaultBranch(ctx, owner, repo)
+		slog.Info("registration clone completed", "repo", key)
+	}
+	stateCtx, stateCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	updateErr := r.store.UpdateCloneState(stateCtx, owner, repo, status, cloneErr, branch, instID)
+	stateCancel()
+	if updateErr != nil {
+		slog.Error("failed to persist registration clone state", "repo", key, "error", updateErr)
+	}
 }
 
 var filesystemPathPattern = regexp.MustCompile(`(^|[\s"'(=])/[^\s"')]+`)
@@ -159,8 +363,8 @@ func (r *ProjectRegistrar) finish(key string, err error) {
 	slog.Info("registration clone completed", "repo", key)
 }
 
-// ClearFailed drops a failed entry so it stops cluttering the list. It
-// reports whether such an entry existed.
+// ClearFailed drops a failed disk-mode entry so it stops cluttering the list.
+// It reports whether such an entry existed.
 func (r *ProjectRegistrar) ClearFailed(key string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -171,10 +375,32 @@ func (r *ProjectRegistrar) ClearFailed(key string) bool {
 	return false
 }
 
-// Remove unregisters a repository by deleting its bare clone.
+// Remove unregisters a repository. DB mode deletes the project row first —
+// historical publications and agent runs survive through ON DELETE SET NULL —
+// then removes the bare clone when one exists. Pending/failed projects often
+// have no clone, so ErrRepoNotCloned is success there.
 func (r *ProjectRegistrar) Remove(ctx context.Context, owner, repo string) error {
-	if !cache.ValidRepoSlug(owner, repo) {
-		return fmt.Errorf("invalid repository slug")
+	if r.store != nil {
+		owner, repo = normalizeProjectSlug(owner, repo)
 	}
-	return r.cache.RemoveClone(ctx, owner, repo)
+	if !cache.ValidRepoSlug(owner, repo) {
+		return fmt.Errorf("%w", ErrInvalidRepository)
+	}
+	if r.store == nil {
+		return r.cache.RemoveClone(ctx, owner, repo)
+	}
+	proj, err := r.store.Get(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	if proj.CloneStatus == "cloning" {
+		return ErrCloneInProgress
+	}
+	if err := r.store.Delete(ctx, owner, repo); err != nil {
+		return err
+	}
+	if err := r.cache.RemoveClone(ctx, owner, repo); err != nil && !errors.Is(err, cache.ErrRepoNotCloned) {
+		return err
+	}
+	return nil
 }

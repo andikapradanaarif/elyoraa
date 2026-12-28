@@ -248,6 +248,9 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 		if tokenErr == nil {
 			fetchErr = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
 		}
+		if err := r.enforceProjectPolicy(ctx, j); err != nil {
+			return attempts, err
+		}
 		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
 			return attempts, r.skipUnavailableRepo(ctx, j, "repo disabled")
 		}

@@ -1,26 +1,47 @@
 import { createSignal, onSettled, Show } from "solid-js";
 import { Alert, Button, Chip, type ChipColor, Input, Table, type TableColumn } from "@/components";
-import { ApiError, type Project, projectsApi } from "@/services/api";
+import { ApiError, type Project, type ProjectPatch, projectsApi } from "@/services/api";
+import { timeAgo } from "@/services/format";
 
 interface ProjectRow extends Project {
 	key: string;
 }
 
-function stateChipColor(state: Project["state"]): ChipColor {
+type ToggleField = "enabled" | "pr_review_enabled" | "issue_review_enabled";
+
+function cloneState(p: Project): string {
+	return p.clone_status ?? p.state ?? "ready";
+}
+
+function cloneDetail(p: Project): string {
+	return p.clone_error ?? p.error ?? "";
+}
+
+function isDBProject(p: Project): boolean {
+	return p.clone_status !== undefined;
+}
+
+function stateChipColor(state: string): ChipColor {
 	switch (state) {
 		case "ready":
 			return "green";
 		case "cloning":
 			return "blue";
+		case "pending":
+			return "yellow";
 		default:
 			return "red";
 	}
 }
 
+function errorText(err: unknown, fallback: string): string {
+	return err instanceof ApiError && err.body ? err.body : fallback;
+}
+
 /**
- * Registered repositories. Adding one triggers a background bare clone on
- * the server — the clone itself is the registration — so the page polls
- * while any project is in the cloning state.
+ * Project registry and per-repository switchboard. In DB mode the server
+ * returns full project records; the legacy disk registry shape still renders
+ * as a read-only clone list because policy writes require DATABASE_URL.
  */
 export default function ProjectsPage() {
 	const [projects, setProjects] = createSignal<ProjectRow[]>([]);
@@ -30,11 +51,37 @@ export default function ProjectsPage() {
 	const [notice, setNotice] = createSignal("");
 	const [busy, setBusy] = createSignal(false);
 	const [loading, setLoading] = createSignal(true);
+	const [modelDrafts, setModelDrafts] = createSignal<Record<string, string>>({});
+	const [pending, setPending] = createSignal<Record<string, boolean>>({});
+
+	function rowKey(p: Project): string {
+		return `${p.owner}/${p.repo}`;
+	}
+
+	function actionKey(p: Project, action: string): string {
+		return `${rowKey(p)}:${action}`;
+	}
+
+	function isPending(p: Project, action: string): boolean {
+		return pending()[actionKey(p, action)] === true;
+	}
+
+	function markPending(key: string, value: boolean) {
+		setPending((current) => ({ ...current, [key]: value }));
+	}
 
 	async function load() {
 		try {
 			const res = await projectsApi.list();
-			setProjects(res.projects.map((p) => ({ ...p, key: `${p.owner}/${p.repo}` })));
+			const rows = res.projects.map((p) => ({ ...p, key: rowKey(p) }));
+			setProjects(rows);
+			setModelDrafts((current) => {
+				const next = { ...current };
+				for (const p of rows) {
+					if (!Object.hasOwn(next, p.key)) next[p.key] = p.model_override ?? "";
+				}
+				return next;
+			});
 			setExplicitRegistry(res.explicit_registry);
 		} catch {
 			setError("failed to load projects");
@@ -46,7 +93,7 @@ export default function ProjectsPage() {
 	onSettled(() => {
 		void load();
 		const timer = setInterval(() => {
-			if (projects().some((p) => p.state === "cloning")) {
+			if (projects().some((p) => cloneState(p) === "cloning")) {
 				void load();
 			}
 		}, 5_000);
@@ -70,64 +117,204 @@ export default function ProjectsPage() {
 			setSlug("");
 			await load();
 		} catch (err) {
-			setError(err instanceof ApiError && err.body ? err.body : "failed to add project");
+			setError(errorText(err, "failed to add project"));
 		} finally {
 			setBusy(false);
 		}
 	}
 
+	async function updatePolicy(p: Project, patch: ProjectPatch, action: string) {
+		const key = actionKey(p, action);
+		if (pending()[key]) return;
+		setError("");
+		setNotice("");
+		markPending(key, true);
+		try {
+			await projectsApi.update(p.owner, p.repo, patch);
+			await load();
+		} catch (err) {
+			setError(errorText(err, "failed to update project"));
+		} finally {
+			markPending(key, false);
+		}
+	}
+
+	function toggle(p: Project, field: ToggleField, checked: boolean) {
+		void updatePolicy(p, { [field]: checked } as ProjectPatch, field);
+	}
+
+	function saveModelOverride(p: Project) {
+		const key = rowKey(p);
+		void updatePolicy(p, { model_override: (modelDrafts()[key] ?? "").trim() }, "model");
+	}
+
+	async function retryClone(p: Project) {
+		const key = actionKey(p, "retry");
+		if (pending()[key]) return;
+		setError("");
+		setNotice("");
+		markPending(key, true);
+		try {
+			await projectsApi.retryClone(p.owner, p.repo);
+			setNotice(`retrying clone for ${p.owner}/${p.repo}`);
+			await load();
+		} catch (err) {
+			setError(errorText(err, "failed to retry clone"));
+		} finally {
+			markPending(key, false);
+		}
+	}
+
 	async function remove(p: Project) {
-		if (!window.confirm(`Remove ${p.owner}/${p.repo}? The bare clone is deleted and elyoraa stops serving it.`)) {
+		if (
+			!window.confirm(
+				`Remove ${p.owner}/${p.repo}? The bare clone is deleted; audit history is preserved.`,
+			)
+		) {
 			return;
 		}
+		const key = actionKey(p, "remove");
+		if (pending()[key]) return;
 		setError("");
+		markPending(key, true);
 		try {
 			await projectsApi.remove(p.owner, p.repo);
 			await load();
 		} catch (err) {
-			setError(err instanceof ApiError && err.body ? err.body : "failed to remove project");
+			setError(errorText(err, "failed to remove project"));
+		} finally {
+			markPending(key, false);
 		}
+	}
+
+	function policyToggle(p: ProjectRow, field: ToggleField, label: string, checked: boolean) {
+		return (
+			<label class="flex items-center gap-1.5 whitespace-nowrap text-xs text-ink-2">
+				<input
+					type="checkbox"
+					class="h-3.5 w-3.5 accent-primary-500"
+					checked={checked}
+					disabled={!isDBProject(p) || isPending(p, field)}
+					onChange={(e) => toggle(p, field, e.currentTarget.checked)}
+					aria-label={`${label} for ${p.owner}/${p.repo}`}
+				/>
+				<span>{label}</span>
+			</label>
+		);
 	}
 
 	const columns: TableColumn<ProjectRow>[] = [
 		{
 			label: "Repository",
-			class: "min-w-[240px]",
-			fnDataIndex: (p) => `${p.owner}/${p.repo}`,
+			class: "min-w-[230px]",
+			fnDataIndex: (p) => rowKey(p),
 			render: (p) => (
-				<span class="font-medium text-ink">
-					{p.owner}/{p.repo}
-				</span>
+				<div class="min-w-0">
+					<div class="font-medium text-ink">
+						{p.owner}/{p.repo}
+					</div>
+					<Show when={isDBProject(p)}>
+						<div class="mt-0.5 text-[11px] text-ink-3">
+							branch {p.default_branch || "—"} · activity {timeAgo(p.last_activity_at)}
+						</div>
+					</Show>
+				</div>
 			),
 		},
 		{
-			label: "State",
-			fnDataIndex: (p) => p.state,
+			label: "Clone status",
+			class: "min-w-[130px]",
+			fnDataIndex: (p) => cloneState(p),
 			render: (p) => (
-				<Chip size="sm" color={stateChipColor(p.state)}>
-					{p.state}
-				</Chip>
+				<div class="flex max-w-[280px] flex-col gap-1">
+					<div>
+						<Chip size="sm" color={stateChipColor(cloneState(p))}>
+							{cloneState(p)}
+						</Chip>
+					</div>
+					<Show when={cloneDetail(p)}>
+						<span class="block truncate text-xs text-danger-600" title={cloneDetail(p)}>
+							{cloneDetail(p)}
+						</span>
+					</Show>
+				</div>
 			),
 		},
 		{
-			label: "Detail",
-			class: "max-w-[360px]",
-			fnDataIndex: (p) => p.error ?? "",
+			label: "Reviews",
+			class: "min-w-[150px]",
+			fnDataIndex: (p) => p.enabled ?? true,
 			render: (p) => (
-				<span class="block truncate text-xs text-ink-3" title={p.error}>
-					{p.error || ""}
-				</span>
+				<div class="flex flex-col gap-1.5">
+					{policyToggle(p, "enabled", "Enabled", p.enabled ?? true)}
+					{policyToggle(p, "pr_review_enabled", "PR reviews", p.pr_review_enabled ?? true)}
+					{policyToggle(p, "issue_review_enabled", "Issue reviews", p.issue_review_enabled ?? true)}
+				</div>
+			),
+		},
+		{
+			label: "Model override",
+			class: "min-w-[230px]",
+			fnDataIndex: (p) => p.model_override ?? "",
+			render: (p) => (
+				<Show when={isDBProject(p)} fallback={<span class="text-ink-3">—</span>}>
+					<div class="flex items-start gap-2">
+						<Input
+							ariaLabel={`Model override for ${p.owner}/${p.repo}`}
+							value={modelDrafts()[rowKey(p)] ?? p.model_override ?? ""}
+							onInput={(e) =>
+								setModelDrafts((current) => ({ ...current, [rowKey(p)]: e.currentTarget.value }))
+							}
+							placeholder="server default"
+							wrapperClass="w-44"
+							class="h-8 text-xs"
+						/>
+						<Button
+							variant="outlined"
+							size="sm"
+							disabled={
+								isPending(p, "model") ||
+								(modelDrafts()[rowKey(p)] ?? "").trim() === (p.model_override ?? "")
+							}
+							isLoading={isPending(p, "model")}
+							onClick={() => saveModelOverride(p)}
+						>
+							Save
+						</Button>
+					</div>
+					<div class="mt-1 text-[11px] text-ink-3">empty uses the server default</div>
+				</Show>
 			),
 		},
 		{
 			label: "",
-			class: "text-right",
+			class: "text-right min-w-[150px]",
 			fnDataIndex: () => "",
 			render: (p) => (
-				<Show when={!explicitRegistry() && p.state !== "cloning"}>
-					<Button variant="outlined" color="danger" size="sm" onClick={() => void remove(p)}>
-						Remove
-					</Button>
+				<Show when={!explicitRegistry()}>
+					<div class="flex justify-end gap-2">
+						<Show when={isDBProject(p) && (cloneState(p) === "failed" || cloneState(p) === "pending")}>
+							<Button
+								variant="outlined"
+								size="sm"
+								isLoading={isPending(p, "retry")}
+								onClick={() => void retryClone(p)}
+							>
+								Retry clone
+							</Button>
+						</Show>
+						<Show when={cloneState(p) !== "cloning"}>
+							<Button
+								variant="outlined"
+								color="danger"
+								size="sm"
+								isLoading={isPending(p, "remove")}
+								onClick={() => void remove(p)}
+							>
+								Remove
+							</Button>
+						</Show>
+					</div>
 				</Show>
 			),
 		},

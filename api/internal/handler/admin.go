@@ -45,6 +45,8 @@ func (a *AdminHandler) RegisterConsole(mux *http.ServeMux, listJobs func(r *http
 	mux.HandleFunc("DELETE /admin/api/members/{id}", a.requireMaster(a.removeMember))
 	mux.HandleFunc("GET /admin/api/projects", a.requireMember(a.listProjects))
 	mux.HandleFunc("POST /admin/api/projects", a.requireMember(a.addProject))
+	mux.HandleFunc("PATCH /admin/api/projects/{owner}/{repo}", a.requireMember(a.updateProject))
+	mux.HandleFunc("POST /admin/api/projects/{owner}/{repo}/retry-clone", a.requireMember(a.retryProjectClone))
 	mux.HandleFunc("DELETE /admin/api/projects/{owner}/{repo}", a.requireMember(a.removeProject))
 	mux.HandleFunc("GET /admin/api/jobs", a.requireMember(a.listJobs))
 	mux.HandleFunc("GET /admin/api/activities", a.requireMember(a.activities))
@@ -291,6 +293,19 @@ func (a *AdminHandler) listProjects(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"projects": projects, "explicit_registry": a.explicitRegistry})
 }
 
+func writeProjectError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, repository.ErrProjectNotFound):
+		writeErr(w, http.StatusNotFound, "project not found")
+	case errors.Is(err, usecase.ErrCloneInProgress), errors.Is(err, usecase.ErrTooManyConcurrentClones):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, usecase.ErrInvalidRepository):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, "project operation failed")
+	}
+}
+
 func (a *AdminHandler) addProject(w http.ResponseWriter, r *http.Request) {
 	if a.explicitRegistry {
 		writeErr(w, http.StatusConflict, "REGISTERED_REPOS is set — manage the registry in the environment instead")
@@ -305,11 +320,56 @@ func (a *AdminHandler) addProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Owner, req.Repo = strings.TrimSpace(req.Owner), strings.TrimSpace(req.Repo)
-	if err := a.registrar.Register(r.Context(), req.Owner, req.Repo); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	if err := a.registrar.Register(r.Context(), req.Owner, req.Repo, memberOf(r).Email); err != nil {
+		writeProjectError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"cloning": true, "repo": req.Owner + "/" + req.Repo})
+	if !a.registrar.DBBacked() {
+		writeJSON(w, http.StatusAccepted, map[string]any{"cloning": true, "repo": req.Owner + "/" + req.Repo})
+		return
+	}
+	project, err := a.registrar.Get(r.Context(), req.Owner, req.Repo)
+	if err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, project)
+}
+
+func (a *AdminHandler) updateProject(w http.ResponseWriter, r *http.Request) {
+	if a.explicitRegistry || !a.registrar.DBBacked() {
+		writeErr(w, http.StatusNotFound, "project policy requires the database project registry")
+		return
+	}
+	var patch repository.ProjectPatch
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	project, err := a.registrar.UpdatePolicy(r.Context(), r.PathValue("owner"), r.PathValue("repo"), patch)
+	if err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, project)
+}
+
+func (a *AdminHandler) retryProjectClone(w http.ResponseWriter, r *http.Request) {
+	if a.explicitRegistry || !a.registrar.DBBacked() {
+		writeErr(w, http.StatusNotFound, "retry clone requires the database project registry")
+		return
+	}
+	owner, repo := r.PathValue("owner"), r.PathValue("repo")
+	if err := a.registrar.RetryClone(r.Context(), owner, repo); err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	project, err := a.registrar.Get(r.Context(), owner, repo)
+	if err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, project)
 }
 
 func (a *AdminHandler) removeProject(w http.ResponseWriter, r *http.Request) {
@@ -320,11 +380,15 @@ func (a *AdminHandler) removeProject(w http.ResponseWriter, r *http.Request) {
 	owner, repo := r.PathValue("owner"), r.PathValue("repo")
 	key := owner + "/" + repo
 	if err := a.registrar.Remove(r.Context(), owner, repo); err != nil {
-		if errors.Is(err, cache.ErrRepoNotCloned) && a.registrar.ClearFailed(key) {
+		if !a.registrar.DBBacked() && errors.Is(err, cache.ErrRepoNotCloned) && a.registrar.ClearFailed(key) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		if a.registrar.DBBacked() {
+			writeProjectError(w, err)
+		} else {
+			writeErr(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	a.registrar.ClearFailed(key)

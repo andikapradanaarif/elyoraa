@@ -43,7 +43,11 @@ func waitForProjectState(t *testing.T, registrar *usecase.ProjectRegistrar, owne
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, project := range projects {
+		items, ok := projects.([]usecase.CloneStatus)
+		if !ok {
+			t.Fatalf("disk registry list type = %T", projects)
+		}
+		for _, project := range items {
 			if project.Owner == owner && project.Repo == repo && project.State == state {
 				return
 			}
@@ -67,7 +71,7 @@ func TestRemoveProjectClearsFailedClone(t *testing.T) {
 	registrar := usecase.NewProjectRegistrar(context.Background(), cache.New(t.TempDir(), "", t.TempDir(), ""), gh)
 	a := NewAdmin(nil, registrar, nil, false)
 
-	if err := registrar.Register(context.Background(), "o", "r"); err != nil {
+	if err := registrar.Register(context.Background(), "o", "r", ""); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 	waitForProjectState(t, registrar, "o", "r", "failed")
@@ -81,7 +85,11 @@ func TestRemoveProjectClearsFailedClone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, project := range projects {
+	items, ok := projects.([]usecase.CloneStatus)
+	if !ok {
+		t.Fatalf("disk registry list type = %T", projects)
+	}
+	for _, project := range items {
 		if project.Owner == "o" && project.Repo == "r" {
 			t.Fatalf("failed project still listed after delete: %+v", project)
 		}

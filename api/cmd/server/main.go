@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,12 +81,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "database: %v\n", err)
 		os.Exit(1)
 	}
+	var projectStore *repository.ProjectStore
 	if db != nil {
 		if err := migration.New(db).Up(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "migrate: %v\n", err)
 			os.Exit(1)
 		}
 		defer db.Close()
+		projectStore = repository.NewProjectStore(db)
 	}
 
 	c := cache.New(cfg.WorkspaceBase, cfg.GitAskpassPath, tokenDir, cfg.GitBaseURL)
@@ -93,7 +96,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "token sweep: %v\n", err)
 		os.Exit(1)
 	}
-	if err := c.ConfigureRegistry(cfg.RegisteredRepos); err != nil {
+	if projectStore != nil {
+		if err := bootstrapProjectRegistry(ctx, c, projectStore, cfg.RegisteredRepos); err != nil {
+			fmt.Fprintf(os.Stderr, "project registry bootstrap: %v\n", err)
+			os.Exit(1)
+		}
+		c.SetRegisteredFunc(func(owner, repo string) bool {
+			lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			proj, err := projectStore.Get(lookupCtx, owner, repo)
+			return err == nil && proj.Enabled
+		})
+	} else if err := c.ConfigureRegistry(cfg.RegisteredRepos); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -124,6 +138,9 @@ func main() {
 	}
 
 	reviewUC := usecase.NewReviewUsecase(cfg, c, githubClient, d, store, m)
+	if projectStore != nil {
+		reviewUC.SetProjectStore(projectStore)
+	}
 	q := queue.NewWithBackend(cfg.MaxConcurrentReviews, reviewUC, m, qBackend)
 	q.SetRespondWorkers(cfg.MaxConcurrentResponds)
 	// The queue needs the usecase as its processor, so the usecase gets the
@@ -131,6 +148,9 @@ func main() {
 	reviewUC.SetQueue(q)
 
 	webhookUC := usecase.NewWebhookUsecase(cfg, githubClient, d, q, store, c, m)
+	if projectStore != nil {
+		webhookUC.SetProjectStore(projectStore)
+	}
 	h := handler.New(cfg, webhookUC, m)
 
 	// Web console: members and sessions live in Postgres, so the whole
@@ -146,9 +166,9 @@ func main() {
 				slog.Warn("master admin bootstrap failed", "error", err)
 			}
 		}
-		registrar := usecase.NewProjectRegistrar(ctx, c, githubClient)
+		registrar := usecase.NewProjectRegistrar(ctx, c, githubClient, projectStore)
 		adminUC = usecase.NewAdminUsecase(cfg, adminStore, registrar)
-		adminH = handler.NewAdmin(adminUC, registrar, store, cfg.RegisteredRepos != "")
+		adminH = handler.NewAdmin(adminUC, registrar, store, false)
 	}
 
 	mux := http.NewServeMux()
@@ -272,6 +292,59 @@ func main() {
 	if serverFailed {
 		os.Exit(1)
 	}
+}
+
+// bootstrapProjectRegistry reconciles the Postgres project registry with
+// operator-controlled inputs before any worker starts. Existing rows always
+// win: both disk and environment imports are EnsureImported/DO NOTHING calls,
+// never policy or clone-state overwrites.
+func bootstrapProjectRegistry(ctx context.Context, c *cache.Cache, store *repository.ProjectStore, registeredRepos string) error {
+	reset, err := store.ResetInterruptedClones(ctx, "interrupted by server restart")
+	if err != nil {
+		return fmt.Errorf("reset interrupted clones: %w", err)
+	}
+	if reset > 0 {
+		slog.Warn("reset interrupted project clones", "count", reset)
+	}
+
+	cloned, err := c.ListCloned()
+	if err != nil {
+		return fmt.Errorf("scan cloned repositories: %w", err)
+	}
+	for _, item := range cloned {
+		if err := store.EnsureImported(ctx, item.Owner, item.Repo, "ready", "import"); err != nil {
+			return fmt.Errorf("import disk clone %s/%s: %w", item.Owner, item.Repo, err)
+		}
+	}
+
+	if strings.TrimSpace(registeredRepos) == "" {
+		return nil
+	}
+	slog.Warn("REGISTERED_REPOS is deprecated when DATABASE_URL is set; imported entries do not overwrite database projects")
+	type envEntry struct {
+		slug  string
+		owner string
+		repo  string
+	}
+	entries := make([]envEntry, 0)
+	for _, entry := range strings.Split(registeredRepos, ",") {
+		slug := strings.ToLower(strings.TrimSpace(entry))
+		owner, repo, ok := strings.Cut(slug, "/")
+		if !ok || !cache.ValidRepoSlug(owner, repo) {
+			return fmt.Errorf("invalid REGISTERED_REPOS entry %q", slug)
+		}
+		entries = append(entries, envEntry{slug: slug, owner: owner, repo: repo})
+	}
+	for _, entry := range entries {
+		status := "pending"
+		if c.IsCloned(entry.owner, entry.repo) {
+			status = "ready"
+		}
+		if err := store.EnsureImported(ctx, entry.owner, entry.repo, status, "env"); err != nil {
+			return fmt.Errorf("import REGISTERED_REPOS entry %s: %w", entry.slug, err)
+		}
+	}
+	return nil
 }
 
 // listenServers reserves every required HTTP listener synchronously. Binding

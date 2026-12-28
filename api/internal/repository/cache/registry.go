@@ -14,6 +14,13 @@ import (
 
 var repoSlug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+$`)
 
+// SetRegisteredFunc installs the authoritative registration predicate used
+// when an external registry (the Postgres projects table) owns eligibility.
+// The callback is installed once at startup before workers begin.
+func (c *Cache) SetRegisteredFunc(fn func(owner, repo string) bool) {
+	c.registeredFunc = fn
+}
+
 // ConfigureRegistry is called once before workers start. An explicit list
 // replaces disk-based registration so a removed repository stays disabled.
 func (c *Cache) ConfigureRegistry(list string) error {
@@ -34,6 +41,9 @@ func (c *Cache) ConfigureRegistry(list string) error {
 }
 
 func (c *Cache) Registered(owner, repo string) bool {
+	if c.registeredFunc != nil {
+		return c.registeredFunc(owner, repo)
+	}
 	if c.allowed == nil {
 		return c.IsCloned(owner, repo)
 	}
@@ -68,7 +78,7 @@ func (c *Cache) repoLock(ctx context.Context, bare string) (func(), error) {
 }
 
 func (c *Cache) cloneAllowed(ctx context.Context, owner, repo, tokenFile string) error {
-	if c.allowed == nil || !c.Registered(owner, repo) {
+	if (c.allowed == nil && c.registeredFunc == nil) || !c.Registered(owner, repo) {
 		return ErrRepoNotCloned
 	}
 	dir, err := os.MkdirTemp(c.repoBase(owner), repo+"-*.tmp-clone")

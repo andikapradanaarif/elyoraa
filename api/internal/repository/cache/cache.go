@@ -88,15 +88,16 @@ func (c *Cache) gitCommand(ctx context.Context, tokenFile string, args ...string
 
 // Cache manages bare clones and per-review worktrees.
 type Cache struct {
-	allowed     map[string]bool
-	baseURL     string
-	base        string
-	askpassPath string
-	tokenDir    string
-	gitHost     string // host the askpass credential helper may answer for
-	mu          sync.Mutex
-	fetchMu     sync.Mutex
-	fetchLocks  map[string]*sync.Mutex
+	allowed        map[string]bool
+	registeredFunc func(owner, repo string) bool
+	baseURL        string
+	base           string
+	askpassPath    string
+	tokenDir       string
+	gitHost        string // host the askpass credential helper may answer for
+	mu             sync.Mutex
+	fetchMu        sync.Mutex
+	fetchLocks     map[string]*sync.Mutex
 	// activeWts tracks worktree paths created by this process, each mapped
 	// to the open file holding its flock. The lock file is the cross-process
 	// "in use" signal for sweeping: replicas share WORKSPACE_BASE when using

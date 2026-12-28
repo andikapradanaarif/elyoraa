@@ -1146,3 +1146,37 @@ func TestWorktreeCleanupWaitsForFetchLock(t *testing.T) {
 		t.Fatal("worktree survived cleanup")
 	}
 }
+
+func TestFetchRegisteredFuncCloneOnDemand(t *testing.T) {
+	owner, repo := "o", "ondemand"
+	seedDir, _, _ := seedBareRepo(t, owner, repo)
+	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
+
+	registered := false
+	c.SetRegisteredFunc(func(gotOwner, gotRepo string) bool {
+		return gotOwner == owner && gotRepo == repo && registered
+	})
+	if err := c.Fetch(context.Background(), owner, repo, "tok"); !errors.Is(err, ErrRepoNotCloned) {
+		t.Fatalf("unregistered callback Fetch = %v, want ErrRepoNotCloned", err)
+	}
+	if c.IsCloned(owner, repo) {
+		t.Fatal("unregistered callback Fetch created a clone")
+	}
+
+	registered = true
+	if err := c.Fetch(context.Background(), owner, repo, "tok"); err != nil {
+		t.Fatalf("registered callback Fetch did not clone on demand: %v", err)
+	}
+	if !c.IsCloned(owner, repo) {
+		t.Fatal("registered callback Fetch did not materialize the bare clone")
+	}
+	out, err := exec.Command("git", "-C", c.barePath(owner, repo), "config", "--get-all", "remote.origin.fetch").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range fetchRefspecs {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("on-demand clone missing refspec %q, got: %s", want, out)
+		}
+	}
+}

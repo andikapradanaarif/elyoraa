@@ -243,7 +243,7 @@ func (u *WebhookUsecase) intakePolicy(ctx context.Context, id int64, owner, repo
 	if u.cache == nil || !u.cache.Registered(owner, repo) {
 		return domain.RepoConfig{}, nil
 	}
-	if u.cfg.RegisteredRepos == "" {
+	if u.cfg.RegisteredRepos == "" || u.projects != nil {
 		local := loadRepoConfig(ctx, u.cache, owner, repo)
 		if repoEnabled(local) {
 			return local, nil
