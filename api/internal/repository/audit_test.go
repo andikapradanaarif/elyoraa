@@ -64,6 +64,15 @@ func TestAuditNormalizationHelpers(t *testing.T) {
 	if got := normalizeRepoSlug("  OWNER / RePo  "); got != "owner/repo" {
 		t.Fatalf("normalizeRepoSlug = %q, want owner/repo", got)
 	}
+	owner, repo, valid := splitRepoFilter("  OWNER / RePo  ")
+	if !valid || owner != "owner" || repo != "repo" {
+		t.Fatalf("splitRepoFilter valid = (%q, %q, %v), want owner/repo/true", owner, repo, valid)
+	}
+	for _, malformed := range []string{"missing-slash", "owner/repo/extra", "/repo", "owner/", " / "} {
+		if _, _, valid := splitRepoFilter(malformed); valid {
+			t.Fatalf("splitRepoFilter(%q) was accepted", malformed)
+		}
+	}
 	if got := normalizeFilterToken(" Completed "); got != "completed" {
 		t.Fatalf("normalizeFilterToken = %q", got)
 	}

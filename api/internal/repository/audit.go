@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -282,6 +283,18 @@ func normalizeFilterToken(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
+func splitRepoFilter(slug string) (owner, repo string, valid bool) {
+	slug = normalizeRepoSlug(slug)
+	if slug == "" {
+		return "", "", true
+	}
+	parts := strings.Split(slug, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
 func boundedLimit(limit int) int {
 	if limit <= 0 {
 		return 50
@@ -384,10 +397,13 @@ func (s *PostgresAuditStore) CreateRun(ctx context.Context, run AgentRun) (int64
 	}
 	run.Owner = normalizeProjectPart(run.Owner)
 	run.Repo = normalizeProjectPart(run.Repo)
+	run.SubjectType = normalizeFilterToken(run.SubjectType)
+	run.Phase = normalizeFilterToken(run.Phase)
+	run.Status = normalizeFilterToken(run.Status)
 	if run.Status == "" {
 		run.Status = "running"
 	}
-	if run.Attempt == 0 {
+	if run.Attempt <= 0 {
 		run.Attempt = 1
 	}
 	if run.StartedAt.IsZero() {
@@ -419,6 +435,7 @@ func (s *PostgresAuditStore) FinishRun(ctx context.Context, id int64, fin AgentR
 	if s.pool == nil {
 		return nil
 	}
+	fin.Status = normalizeFilterToken(fin.Status)
 	if fin.FinishedAt.IsZero() {
 		fin.FinishedAt = time.Now()
 	}
@@ -449,6 +466,7 @@ func (s *PostgresAuditStore) AppendMessage(ctx context.Context, msg AgentMessage
 	if s.pool == nil {
 		return nil
 	}
+	msg.Role = normalizeFilterToken(msg.Role)
 	if msg.CreatedAt.IsZero() {
 		msg.CreatedAt = time.Now()
 	}
@@ -471,20 +489,49 @@ func (s *PostgresAuditStore) ListRuns(ctx context.Context, f AgentRunFilter) ([]
 	if s.pool == nil {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+agentRunColumns+`
+	repoOwner, repoName, repoValid := splitRepoFilter(f.Repo)
+	if !repoValid {
+		return []AgentRun{}, nil
+	}
+	where := []string{}
+	args := []any{}
+	add := func(column string, value any) {
+		args = append(args, value)
+		where = append(where, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	if repoOwner != "" {
+		add("owner", repoOwner)
+		add("repo", repoName)
+	}
+	if subjectType := normalizeFilterToken(f.SubjectType); subjectType != "" {
+		add("subject_type", subjectType)
+	}
+	if f.SubjectNumber != 0 {
+		add("subject_number", f.SubjectNumber)
+	}
+	if jobKey := strings.TrimSpace(f.JobKey); jobKey != "" {
+		add("job_key", jobKey)
+	}
+	if status := normalizeFilterToken(f.Status); status != "" {
+		add("status", status)
+	}
+	if phase := normalizeFilterToken(f.Phase); phase != "" {
+		add("phase", phase)
+	}
+	whereSQL := "TRUE"
+	if len(where) > 0 {
+		whereSQL = strings.Join(where, " AND ")
+	}
+	limitPos := len(args) + 1
+	offsetPos := len(args) + 2
+	args = append(args, boundedLimit(f.Limit), boundedOffset(f.Offset))
+	query := fmt.Sprintf(`
+		SELECT %s
 		FROM agent_runs
-		WHERE ($1 = '' OR owner || '/' || repo = $1)
-		  AND ($2 = '' OR subject_type = $2)
-		  AND ($3 = 0 OR subject_number = $3)
-		  AND ($4 = '' OR job_key = $4)
-		  AND ($5 = '' OR status = $5)
-		  AND ($6 = '' OR phase = $6)
+		WHERE %s
 		ORDER BY started_at DESC, id DESC
-		LIMIT $7 OFFSET $8`,
-		normalizeRepoSlug(f.Repo), normalizeFilterToken(f.SubjectType), f.SubjectNumber,
-		strings.TrimSpace(f.JobKey), normalizeFilterToken(f.Status), normalizeFilterToken(f.Phase),
-		boundedLimit(f.Limit), boundedOffset(f.Offset))
+		LIMIT $%d OFFSET $%d`, agentRunColumns, whereSQL, limitPos, offsetPos)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -541,6 +588,9 @@ func (s *PostgresAuditStore) CreatePublication(ctx context.Context, pub Publicat
 	}
 	pub.Owner = normalizeProjectPart(pub.Owner)
 	pub.Repo = normalizeProjectPart(pub.Repo)
+	pub.SubjectType = normalizeFilterToken(pub.SubjectType)
+	pub.Verdict = normalizeFilterToken(pub.Verdict)
+	pub.GitHubKind = normalizeFilterToken(pub.GitHubKind)
 	if pub.PublishedAt.IsZero() {
 		pub.PublishedAt = time.Now()
 	}
@@ -574,7 +624,7 @@ func (s *PostgresAuditStore) LinkRunsToPublication(ctx context.Context, jobKey, 
 		UPDATE agent_runs
 		SET publication_id = $3
 		WHERE job_key = $1
-		  AND ($2 = '' OR delivery_id = $2)
+		  AND delivery_id = $2
 		  AND publication_id IS NULL`, jobKey, deliveryID, pubID)
 	return err
 }
@@ -584,17 +634,43 @@ func (s *PostgresAuditStore) ListPublications(ctx context.Context, f Publication
 	if s.pool == nil {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+publicationColumns+`
+	repoOwner, repoName, repoValid := splitRepoFilter(f.Repo)
+	if !repoValid {
+		return []Publication{}, nil
+	}
+	where := []string{}
+	args := []any{}
+	add := func(column string, value any) {
+		args = append(args, value)
+		where = append(where, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	if repoOwner != "" {
+		add("owner", repoOwner)
+		add("repo", repoName)
+	}
+	if subjectType := normalizeFilterToken(f.SubjectType); subjectType != "" {
+		add("subject_type", subjectType)
+	}
+	if f.SubjectNumber != 0 {
+		add("subject_number", f.SubjectNumber)
+	}
+	if verdict := normalizeFilterToken(f.Verdict); verdict != "" {
+		add("verdict", verdict)
+	}
+	whereSQL := "TRUE"
+	if len(where) > 0 {
+		whereSQL = strings.Join(where, " AND ")
+	}
+	limitPos := len(args) + 1
+	offsetPos := len(args) + 2
+	args = append(args, boundedLimit(f.Limit), boundedOffset(f.Offset))
+	query := fmt.Sprintf(`
+		SELECT %s
 		FROM publications
-		WHERE ($1 = '' OR owner || '/' || repo = $1)
-		  AND ($2 = '' OR subject_type = $2)
-		  AND ($3 = 0 OR subject_number = $3)
-		  AND ($4 = '' OR verdict = $4)
+		WHERE %s
 		ORDER BY published_at DESC, id DESC
-		LIMIT $5 OFFSET $6`,
-		normalizeRepoSlug(f.Repo), normalizeFilterToken(f.SubjectType), f.SubjectNumber,
-		normalizeFilterToken(f.Verdict), boundedLimit(f.Limit), boundedOffset(f.Offset))
+		LIMIT $%d OFFSET $%d`, publicationColumns, whereSQL, limitPos, offsetPos)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

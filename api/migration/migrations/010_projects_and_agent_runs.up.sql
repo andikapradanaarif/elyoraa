@@ -48,6 +48,7 @@ CREATE TABLE publications (
     published_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX publications_project_published ON publications (project_id, published_at DESC) WHERE project_id IS NOT NULL;
+CREATE INDEX publications_repo_published ON publications (owner, repo, published_at DESC);
 CREATE INDEX publications_subject_published ON publications (owner, repo, subject_type, subject_number, published_at DESC);
 CREATE INDEX publications_job_key ON publications (job_key, published_at DESC);
 CREATE INDEX publications_published ON publications (published_at DESC);
@@ -88,6 +89,7 @@ CREATE TABLE agent_runs (
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX agent_runs_project_started ON agent_runs (project_id, started_at DESC) WHERE project_id IS NOT NULL;
+CREATE INDEX agent_runs_publication ON agent_runs (publication_id, started_at ASC) WHERE publication_id IS NOT NULL;
 CREATE INDEX agent_runs_repo_started ON agent_runs (owner, repo, started_at DESC);
 CREATE INDEX agent_runs_subject_started ON agent_runs (owner, repo, subject_type, subject_number, started_at DESC);
 CREATE INDEX agent_runs_job_key ON agent_runs (job_key, started_at DESC);

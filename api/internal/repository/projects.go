@@ -137,11 +137,11 @@ func (s *ProjectStore) Upsert(ctx context.Context, p Project) (Project, error) {
 			model_override, settings, added_by, last_activity_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (owner, repo) DO UPDATE SET
-			installation_id = EXCLUDED.installation_id,
-			default_branch = EXCLUDED.default_branch,
+			installation_id = CASE WHEN EXCLUDED.installation_id <> 0 THEN EXCLUDED.installation_id ELSE projects.installation_id END,
+			default_branch = CASE WHEN EXCLUDED.default_branch <> '' THEN EXCLUDED.default_branch ELSE projects.default_branch END,
 			clone_status = EXCLUDED.clone_status,
 			clone_error = EXCLUDED.clone_error,
-			last_activity_at = COALESCE(EXCLUDED.last_activity_at, projects.last_activity_at),
+			last_activity_at = GREATEST(projects.last_activity_at, EXCLUDED.last_activity_at),
 			updated_at = now()
 		RETURNING `+projectColumns,
 		p.Owner, p.Repo, p.Enabled, p.PRReviewEnabled, p.IssueReviewEnabled,

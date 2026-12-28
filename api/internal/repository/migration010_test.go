@@ -89,6 +89,15 @@ func TestMigration010UpDownUpRoundTrip(t *testing.T) {
 			t.Fatalf("table %s missing after up", table)
 		}
 	}
+	for _, index := range []string{"publications_repo_published", "agent_runs_publication"} {
+		exists, err := migration010TableExists(ctx, pool, index)
+		if err != nil {
+			t.Fatalf("check index %s after up: %v", index, err)
+		}
+		if !exists {
+			t.Fatalf("index %s missing after up", index)
+		}
+	}
 
 	if err := migrator.Down(ctx); err != nil {
 		t.Fatalf("down migration 010: %v", err)

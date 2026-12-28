@@ -41,6 +41,7 @@ func TestProjectStoreUpsertNormalizesAndPreservesPolicyOnConflict(t *testing.T) 
 	owner, repo := uniqueProjectParts("upsert")
 	cleanupProjectAuditRows(t, pool, owner, repo)
 
+	activity := microTime(time.Now())
 	initial, err := store.Upsert(ctx, Project{
 		Owner:              " " + strings.ToUpper(owner) + " ",
 		Repo:               strings.ToUpper(repo),
@@ -50,6 +51,7 @@ func TestProjectStoreUpsertNormalizesAndPreservesPolicyOnConflict(t *testing.T) 
 		InstallationID:     42,
 		DefaultBranch:      "main",
 		CloneStatus:        "ready",
+		LastActivityAt:     &activity,
 	})
 	if err != nil {
 		t.Fatalf("Upsert initial: %v", err)
@@ -85,6 +87,25 @@ func TestProjectStoreUpsertNormalizesAndPreservesPolicyOnConflict(t *testing.T) 
 	}
 	if !conflict.Enabled || !conflict.PRReviewEnabled || !conflict.IssueReviewEnabled || conflict.ModelOverride != "" || len(conflict.Settings) != 0 {
 		t.Fatalf("upsert conflict clobbered admin policy: %+v", conflict)
+	}
+
+	olderActivity := activity.Add(-time.Hour)
+	preserved, err := store.Upsert(ctx, Project{
+		Owner:          owner,
+		Repo:           repo,
+		CloneStatus:    "ready",
+		InstallationID: 0,
+		DefaultBranch:  "",
+		LastActivityAt: &olderActivity,
+	})
+	if err != nil {
+		t.Fatalf("Upsert metadata-preserving conflict: %v", err)
+	}
+	if preserved.InstallationID != 43 || preserved.DefaultBranch != "trunk" {
+		t.Fatalf("zero/empty conflict inputs clobbered clone metadata: %+v", preserved)
+	}
+	if preserved.LastActivityAt == nil || !preserved.LastActivityAt.Equal(activity) {
+		t.Fatalf("older conflict activity moved timestamp backwards: got %v want %v", preserved.LastActivityAt, activity)
 	}
 }
 

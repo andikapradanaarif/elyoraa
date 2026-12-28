@@ -238,6 +238,9 @@ func TestAuditStorePullRequestLifecycle(t *testing.T) {
 	if err := store.LinkRunsToPublication(ctx, jobKey, deliveryID, pubID); err != nil {
 		t.Fatalf("LinkRunsToPublication: %v", err)
 	}
+	if err := store.LinkRunsToPublication(ctx, jobKey, "", pubID); err != nil {
+		t.Fatalf("LinkRunsToPublication empty delivery: %v", err)
+	}
 	linked, err := store.ListPublicationRuns(ctx, pubID)
 	if err != nil {
 		t.Fatalf("ListPublicationRuns: %v", err)
@@ -284,6 +287,136 @@ func TestAuditStorePullRequestLifecycle(t *testing.T) {
 	}
 	if _, err := store.GetPublication(ctx, 987654321); !errors.Is(err, ErrAuditNotFound) {
 		t.Fatalf("GetPublication missing error = %v, want ErrAuditNotFound", err)
+	}
+}
+
+func TestAuditStoreNormalizesTokensAndHandlesMalformedRepoFilters(t *testing.T) {
+	pool := testAdminPool(t)
+	store := NewAuditStore(pool)
+	ctx := context.Background()
+	owner, repo := uniqueProjectParts("audit-normalize")
+	cleanupProjectAuditRows(t, pool, owner, repo)
+
+	jobKey := owner + "/" + repo + "/55/head"
+	deliveryID := "delivery-normalize-" + repo
+	runID, err := store.CreateRun(ctx, AgentRun{
+		Owner:         strings.ToUpper(owner),
+		Repo:          strings.ToUpper(repo),
+		SubjectType:   " PR ",
+		SubjectNumber: 55,
+		JobKey:        jobKey,
+		DeliveryID:    deliveryID,
+		JobType:       "review",
+		Phase:         " DISCOVERY ",
+		Attempt:       -3,
+		Runner:        "crush",
+		Status:        " RUNNING ",
+		StartedAt:     microTime(time.Now().Add(-time.Minute)),
+	})
+	if err != nil {
+		t.Fatalf("CreateRun uppercase tokens: %v", err)
+	}
+	run, err := store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun normalized: %v", err)
+	}
+	if run.SubjectType != "pr" || run.Phase != "discovery" || run.Status != "running" || run.Attempt != 1 {
+		t.Fatalf("run tokens were not normalized/defaulted: %+v", run)
+	}
+	if err := store.AppendMessage(ctx, AgentMessage{RunID: runID, Seq: 1, Turn: 1, Role: " USER ", Content: "hello"}); err != nil {
+		t.Fatalf("AppendMessage uppercase role: %v", err)
+	}
+	messages, err := store.ListRunMessages(ctx, runID)
+	if err != nil {
+		t.Fatalf("ListRunMessages normalized: %v", err)
+	}
+	if len(messages) != 1 || messages[0].Role != "user" {
+		t.Fatalf("message role was not normalized: %+v", messages)
+	}
+	if err := store.FinishRun(ctx, runID, AgentRunFinish{Status: " COMPLETED ", FinishedAt: microTime(time.Now())}); err != nil {
+		t.Fatalf("FinishRun uppercase status: %v", err)
+	}
+	run, err = store.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "completed" {
+		t.Fatalf("finish status = %q, want completed", run.Status)
+	}
+
+	pubID, err := store.CreatePublication(ctx, Publication{
+		Owner:         strings.ToUpper(owner),
+		Repo:          strings.ToUpper(repo),
+		SubjectType:   " PR ",
+		SubjectNumber: 55,
+		JobKey:        jobKey,
+		DeliveryID:    deliveryID,
+		JobType:       "review",
+		Verdict:       " REQUEST_CHANGES ",
+		GitHubKind:    " PR_REVIEW ",
+		PublishedAt:   microTime(time.Now()),
+	})
+	if err != nil {
+		t.Fatalf("CreatePublication uppercase tokens: %v", err)
+	}
+	publication, err := store.GetPublication(ctx, pubID)
+	if err != nil {
+		t.Fatalf("GetPublication normalized: %v", err)
+	}
+	if publication.SubjectType != "pr" || publication.Verdict != "request_changes" || publication.GitHubKind != "pr_review" {
+		t.Fatalf("publication tokens were not normalized: %+v", publication)
+	}
+
+	for _, verdict := range []string{"REQUEST_CHANGES", "request_changes"} {
+		pubs, err := store.ListPublications(ctx, PublicationFilter{
+			Repo:          " " + strings.ToUpper(owner) + " / " + strings.ToUpper(repo) + " ",
+			SubjectType:   "PR",
+			SubjectNumber: 55,
+			Verdict:       verdict,
+		})
+		if err != nil {
+			t.Fatalf("ListPublications verdict %q: %v", verdict, err)
+		}
+		if len(pubs) != 1 || pubs[0].ID != pubID {
+			t.Fatalf("ListPublications verdict %q = %+v, want publication %d", verdict, pubs, pubID)
+		}
+	}
+	runs, err := store.ListRuns(ctx, AgentRunFilter{
+		Repo:          strings.ToUpper(owner) + "/" + strings.ToUpper(repo),
+		SubjectType:   "PR",
+		SubjectNumber: 55,
+		Status:        "COMPLETED",
+		Phase:         "DISCOVERY",
+	})
+	if err != nil {
+		t.Fatalf("ListRuns uppercase filters: %v", err)
+	}
+	if len(runs) != 1 || runs[0].ID != runID {
+		t.Fatalf("ListRuns uppercase filters = %+v, want run %d", runs, runID)
+	}
+
+	malformedRepos := []string{
+		"missing-slash",
+		owner + "/" + repo + "/extra",
+		"/" + repo,
+		owner + "/",
+		" / ",
+	}
+	for _, malformed := range malformedRepos {
+		pubs, err := store.ListPublications(ctx, PublicationFilter{Repo: malformed})
+		if err != nil {
+			t.Fatalf("ListPublications malformed repo %q returned error: %v", malformed, err)
+		}
+		if pubs == nil || len(pubs) != 0 {
+			t.Fatalf("ListPublications malformed repo %q = %+v, want empty non-nil slice", malformed, pubs)
+		}
+		runs, err := store.ListRuns(ctx, AgentRunFilter{Repo: malformed})
+		if err != nil {
+			t.Fatalf("ListRuns malformed repo %q returned error: %v", malformed, err)
+		}
+		if runs == nil || len(runs) != 0 {
+			t.Fatalf("ListRuns malformed repo %q = %+v, want empty non-nil slice", malformed, runs)
+		}
 	}
 }
 
