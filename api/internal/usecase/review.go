@@ -1063,7 +1063,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, fmt.Errorf("post review: %w", pubErr)
 	}
 	if !publication.replayed && publication.id != 0 {
-		evidenceComplete := safety.verifiedClean()
+		evidenceComplete := safety.verifiedClean() && len(publication.findings) == len(validated.output.Comments)
 		blockingCount := 0
 		for _, finding := range publication.findings {
 			if isBlockingSeverity(rc, finding.Severity) {

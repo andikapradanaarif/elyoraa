@@ -46,6 +46,9 @@ export function RunTrace(props: { run?: AgentRun; messages: AgentMessage[]; load
 								</Chip>
 								<span>turn {message.turn}</span>
 								<span>seq {message.seq}</span>
+								<Show when={message.truncated}>
+									<span class="text-ink-3">(truncated)</span>
+								</Show>
 								<Show when={message.tool_name}>
 									<span class="font-mono text-ink-2">{message.tool_name}</span>
 								</Show>
@@ -60,6 +63,9 @@ export function RunTrace(props: { run?: AgentRun; messages: AgentMessage[]; load
 							</header>
 							<Show when={message.content}>
 								<pre class="whitespace-pre-wrap break-words font-mono text-xs text-ink">{message.content}</pre>
+							</Show>
+							<Show when={prettyJSON(message.tool_calls)}>
+								{(calls) => <pre class="whitespace-pre-wrap break-words font-mono text-xs text-ink">{calls()}</pre>}
 							</Show>
 							<Show when={prettyJSON(message.tool_args)}>
 								{(args) => <pre class="mt-2 whitespace-pre-wrap break-words font-mono text-xs text-ink-2">args {args()}</pre>}

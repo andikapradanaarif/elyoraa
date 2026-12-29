@@ -70,7 +70,7 @@ const columns: TableColumn<PublicationRow>[] = [
 		fnDataIndex: (pub) => pub.findings_count,
 		render: (pub) => (
 			<span class="text-ink-2">
-				{pub.findings_count}/{pub.blocking_count} blocking
+				{pub.findings_count} ({pub.blocking_count} blocking)
 				<Show when={pub.created_issues?.length}>
 					<span class="text-ink-3"> · {pub.created_issues?.length} issue(s)</span>
 				</Show>
@@ -165,6 +165,8 @@ export default function PublicationsPage() {
 	}
 
 	async function inspectRun(run: AgentRun) {
+		setDetailError("");
+		setTraceMessages([]);
 		setTraceLoading(true);
 		setTraceRun(run);
 		try {

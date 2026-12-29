@@ -114,6 +114,22 @@ describe("RunsPage", () => {
 					latency_ms: 25,
 					created_at: new Date().toISOString(),
 				},
+				{
+					id: 2,
+					run_id: 5,
+					seq: 2,
+					turn: 1,
+					role: "assistant",
+					content: "",
+					content_bytes: 0,
+					truncated: true,
+					tool_calls: [{ name: "read_file", arguments: { path: "src/app.ts" } }],
+					input_tokens: 10,
+					output_tokens: 2,
+					cached_tokens: 0,
+					latency_ms: 20,
+					created_at: new Date().toISOString(),
+				},
 			],
 		});
 		const { container, dispose } = renderPage();
@@ -123,6 +139,8 @@ describe("RunsPage", () => {
 		await flush();
 
 		expect(container.textContent).toContain("I found a blocker.");
+		expect(container.textContent).toContain("read_file");
+		expect(container.textContent).toContain("(truncated)");
 		expect(container.textContent).toContain("turn 1");
 		expect(container.textContent).not.toContain("No turn-by-turn messages recorded for this run.");
 		dispose();
