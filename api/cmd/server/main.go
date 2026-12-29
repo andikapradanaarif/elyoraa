@@ -101,11 +101,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "project registry bootstrap: %v\n", err)
 			os.Exit(1)
 		}
-		c.SetRegisteredFunc(func(owner, repo string) bool {
-			lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			proj, err := projectStore.Get(lookupCtx, owner, repo)
-			return err == nil && proj.Enabled
+		c.SetRegisteredFunc(func(ctx context.Context, owner, repo string) (bool, error) {
+			proj, err := projectStore.Get(ctx, owner, repo)
+			switch {
+			case errors.Is(err, repository.ErrProjectNotFound):
+				return false, nil
+			case err != nil:
+				return false, err
+			default:
+				return proj.Enabled, nil
+			}
 		})
 	} else if err := c.ConfigureRegistry(cfg.RegisteredRepos); err != nil {
 		fmt.Fprintln(os.Stderr, err)

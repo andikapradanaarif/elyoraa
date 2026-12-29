@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/dedup"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
 	"github.com/andikapradanaarif/elyoraa/internal/repository"
+	"github.com/andikapradanaarif/elyoraa/internal/repository/cache"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 )
 
@@ -185,6 +189,48 @@ func TestWebhookProjectPolicyStillHonorsRepoConfigDisable(t *testing.T) {
 	}
 	if len(audit.updates) == 0 || audit.updates[len(audit.updates)-1].status != "dropped" || !strings.Contains(audit.updates[len(audit.updates)-1].err, "repo disabled") {
 		t.Fatalf("drop update = %+v, want repo disabled drop", audit.updates)
+	}
+}
+
+func TestIntakePolicyUnclonedDBProjectUsesRemoteRepoConfig(t *testing.T) {
+	pool := testProjectPool(t)
+	store := repository.NewProjectStore(pool)
+	ctx := context.Background()
+	owner, repo := uniqueRegistrarParts("webremote")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM projects WHERE owner = $1 AND repo = $2`, owner, repo)
+	})
+	upsertEnabledProject(t, store, owner, repo)
+
+	var contentReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
+		case "/app/installations/1/access_tokens":
+			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/repos/" + owner + "/" + repo + "/contents/.elyoraa.yml":
+			contentReads.Add(1)
+			_, _ = fmt.Fprint(w, `{"type":"file","encoding":"base64","content":"ZW5hYmxlZDogZmFsc2UK"}`)
+		default:
+			t.Errorf("unexpected endpoint %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	c := cache.New(t.TempDir(), "", t.TempDir(), "file://"+t.TempDir())
+	u := NewWebhookUsecase(p2Config(), fixtureClient(t, server.URL), dedup.New(), nil, nil, c, nil)
+	u.SetProjectStore(store)
+
+	rc, err := u.intakePolicy(ctx, 1, owner, repo)
+	if err != nil {
+		t.Fatalf("intakePolicy: %v", err)
+	}
+	if rc.Enabled == nil || *rc.Enabled {
+		t.Fatalf("remote uncloned project policy = %+v, want enabled:false", rc)
+	}
+	if got := contentReads.Load(); got != 1 {
+		t.Fatalf("remote policy content reads = %d, want 1", got)
 	}
 }
 

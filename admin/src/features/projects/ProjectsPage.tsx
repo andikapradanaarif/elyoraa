@@ -76,7 +76,11 @@ export default function ProjectsPage() {
 			const rows = res.projects.map((p) => ({ ...p, key: rowKey(p) }));
 			setProjects(rows);
 			setModelDrafts((current) => {
-				const next = { ...current };
+				const present = new Set(rows.map((p) => p.key));
+				const next: Record<string, string> = {};
+				for (const [key, value] of Object.entries(current)) {
+					if (present.has(key)) next[key] = value;
+				}
 				for (const p of rows) {
 					if (!Object.hasOwn(next, p.key)) next[p.key] = p.model_override ?? "";
 				}
@@ -123,24 +127,30 @@ export default function ProjectsPage() {
 		}
 	}
 
-	async function updatePolicy(p: Project, patch: ProjectPatch, action: string) {
+	async function updatePolicy(p: Project, patch: ProjectPatch, action: string): Promise<boolean> {
 		const key = actionKey(p, action);
-		if (pending()[key]) return;
+		if (pending()[key]) return false;
 		setError("");
 		setNotice("");
 		markPending(key, true);
 		try {
-			await projectsApi.update(p.owner, p.repo, patch);
+			const updated = await projectsApi.update(p.owner, p.repo, patch);
+			if (action === "model") {
+				setModelDrafts((current) => ({ ...current, [rowKey(p)]: updated.model_override ?? "" }));
+			}
 			await load();
+			return true;
 		} catch (err) {
 			setError(errorText(err, "failed to update project"));
+			return false;
 		} finally {
 			markPending(key, false);
 		}
 	}
 
-	function toggle(p: Project, field: ToggleField, checked: boolean) {
-		void updatePolicy(p, { [field]: checked } as ProjectPatch, field);
+	async function toggle(p: Project, field: ToggleField, checked: boolean, input: HTMLInputElement) {
+		const ok = await updatePolicy(p, { [field]: checked } as ProjectPatch, field);
+		if (!ok) input.checked = !checked;
 	}
 
 	function saveModelOverride(p: Project) {
@@ -195,7 +205,7 @@ export default function ProjectsPage() {
 					class="h-3.5 w-3.5 accent-primary-500"
 					checked={checked}
 					disabled={!isDBProject(p) || isPending(p, field)}
-					onChange={(e) => toggle(p, field, e.currentTarget.checked)}
+					onChange={(e) => void toggle(p, field, e.currentTarget.checked, e.currentTarget)}
 					aria-label={`${label} for ${p.owner}/${p.repo}`}
 				/>
 				<span>{label}</span>

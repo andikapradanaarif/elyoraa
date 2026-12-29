@@ -297,7 +297,7 @@ func writeProjectError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, repository.ErrProjectNotFound):
 		writeErr(w, http.StatusNotFound, "project not found")
-	case errors.Is(err, usecase.ErrCloneInProgress), errors.Is(err, usecase.ErrTooManyConcurrentClones):
+	case errors.Is(err, usecase.ErrCloneInProgress), errors.Is(err, usecase.ErrTooManyConcurrentClones), errors.Is(err, cache.ErrActiveWorktrees):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, usecase.ErrInvalidRepository):
 		writeErr(w, http.StatusBadRequest, err.Error())

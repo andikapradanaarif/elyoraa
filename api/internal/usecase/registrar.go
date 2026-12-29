@@ -36,9 +36,10 @@ type ProjectRegistrar struct {
 	ctx   context.Context
 	store *repository.ProjectStore
 
-	mu       sync.Mutex
-	pending  map[string]*CloneStatus
-	cloneSem chan struct{}
+	mu           sync.Mutex
+	pending      map[string]*CloneStatus
+	activeClones map[string]bool
+	cloneSem     chan struct{}
 }
 
 // NewProjectRegistrar creates the registrar. parent is the server lifetime
@@ -53,7 +54,7 @@ func NewProjectRegistrar(parent context.Context, c *cache.Cache, gh *github.Clie
 	if len(stores) > 0 {
 		store = stores[0]
 	}
-	return &ProjectRegistrar{cache: c, gh: gh, ctx: parent, store: store, pending: map[string]*CloneStatus{}, cloneSem: make(chan struct{}, 2)}
+	return &ProjectRegistrar{cache: c, gh: gh, ctx: parent, store: store, pending: map[string]*CloneStatus{}, activeClones: map[string]bool{}, cloneSem: make(chan struct{}, 2)}
 }
 
 // DBBacked reports whether the registrar uses the Postgres project registry.
@@ -138,7 +139,33 @@ func (r *ProjectRegistrar) registerDisk(owner, repo string) error {
 	return nil
 }
 
+func (r *ProjectRegistrar) slugCloneActive(key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeClones[key]
+}
+
+func (r *ProjectRegistrar) beginSlugClone(key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.activeClones[key] {
+		return false
+	}
+	r.activeClones[key] = true
+	return true
+}
+
+func (r *ProjectRegistrar) endSlugClone(key string) {
+	r.mu.Lock()
+	delete(r.activeClones, key)
+	r.mu.Unlock()
+}
+
 func (r *ProjectRegistrar) registerDB(ctx context.Context, owner, repo, addedBy string) error {
+	key := owner + "/" + repo
+	if r.slugCloneActive(key) {
+		return ErrCloneInProgress
+	}
 	proj, err := r.store.Get(ctx, owner, repo)
 	switch {
 	case err == nil && proj.CloneStatus == "cloning":
@@ -169,6 +196,10 @@ func (r *ProjectRegistrar) registerDB(ctx context.Context, owner, repo, addedBy 
 	default:
 		return ErrTooManyConcurrentClones
 	}
+	if !r.beginSlugClone(key) {
+		<-r.cloneSem
+		return ErrCloneInProgress
+	}
 	if _, err := r.store.Upsert(ctx, repository.Project{
 		Owner:              owner,
 		Repo:               repo,
@@ -178,6 +209,7 @@ func (r *ProjectRegistrar) registerDB(ctx context.Context, owner, repo, addedBy 
 		CloneStatus:        "cloning",
 		AddedBy:            addedBy,
 	}); err != nil {
+		r.endSlugClone(key)
 		<-r.cloneSem
 		return err
 	}
@@ -200,6 +232,10 @@ func (r *ProjectRegistrar) RetryClone(ctx context.Context, owner, repo string) e
 	if r.store == nil {
 		return fmt.Errorf("retry clone requires the database project registry")
 	}
+	key := owner + "/" + repo
+	if r.slugCloneActive(key) {
+		return ErrCloneInProgress
+	}
 	proj, err := r.store.Get(ctx, owner, repo)
 	if err != nil {
 		return err
@@ -217,7 +253,12 @@ func (r *ProjectRegistrar) RetryClone(ctx context.Context, owner, repo string) e
 	default:
 		return ErrTooManyConcurrentClones
 	}
+	if !r.beginSlugClone(key) {
+		<-r.cloneSem
+		return ErrCloneInProgress
+	}
 	if err := r.store.UpdateCloneState(ctx, owner, repo, "cloning", "", "", 0); err != nil {
+		r.endSlugClone(key)
 		<-r.cloneSem
 		return err
 	}
@@ -286,6 +327,7 @@ func (r *ProjectRegistrar) findInstallation(ctx context.Context, owner, repo str
 
 func (r *ProjectRegistrar) cloneDB(owner, repo string) {
 	key := owner + "/" + repo
+	defer r.endSlugClone(key)
 	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Minute)
 	defer cancel()
 
@@ -375,10 +417,11 @@ func (r *ProjectRegistrar) ClearFailed(key string) bool {
 	return false
 }
 
-// Remove unregisters a repository. DB mode deletes the project row first —
-// historical publications and agent runs survive through ON DELETE SET NULL —
-// then removes the bare clone when one exists. Pending/failed projects often
-// have no clone, so ErrRepoNotCloned is success there.
+// Remove unregisters a repository. DB mode removes local execution state
+// before deleting the project row so an active-worktree refusal cannot leave
+// a half-deleted project. Historical publications and agent runs survive the
+// row delete through ON DELETE SET NULL. Pending/failed projects often have
+// no clone, so ErrRepoNotCloned is success there.
 func (r *ProjectRegistrar) Remove(ctx context.Context, owner, repo string) error {
 	if r.store != nil {
 		owner, repo = normalizeProjectSlug(owner, repo)
@@ -396,10 +439,10 @@ func (r *ProjectRegistrar) Remove(ctx context.Context, owner, repo string) error
 	if proj.CloneStatus == "cloning" {
 		return ErrCloneInProgress
 	}
-	if err := r.store.Delete(ctx, owner, repo); err != nil {
+	if err := r.cache.RemoveClone(ctx, owner, repo); err != nil && !errors.Is(err, cache.ErrRepoNotCloned) {
 		return err
 	}
-	if err := r.cache.RemoveClone(ctx, owner, repo); err != nil && !errors.Is(err, cache.ErrRepoNotCloned) {
+	if err := r.store.Delete(ctx, owner, repo); err != nil {
 		return err
 	}
 	return nil

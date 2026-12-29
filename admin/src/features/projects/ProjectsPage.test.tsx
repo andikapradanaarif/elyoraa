@@ -1,7 +1,7 @@
 import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import ProjectsPage from "./ProjectsPage";
-import { type Project, projectsApi } from "@/services/api";
+import { ApiError, type Project, projectsApi } from "@/services/api";
 
 const project: Project = {
 	id: 1,
@@ -109,6 +109,45 @@ describe("ProjectsPage", () => {
 		await flush(5);
 
 		expect(projectsApi.update).toHaveBeenCalledWith("octo", "repo", { model_override: "openai/gpt-5" });
+		dispose();
+	});
+
+	it("reverts a checkbox when its toggle patch fails", async () => {
+		projectsApi.list = vi.fn().mockResolvedValue({ projects: [project], explicit_registry: false });
+		projectsApi.update = vi.fn().mockRejectedValue(new ApiError(500, "database unavailable"));
+		const { container, dispose } = renderPage();
+		await flush();
+
+		const toggle = container.querySelector<HTMLInputElement>('input[aria-label="PR reviews for octo/repo"]');
+		expect(toggle).toBeDefined();
+		expect(toggle!.checked).toBe(true);
+		toggle!.checked = false;
+		toggle!.dispatchEvent(new window.Event("change", { bubbles: true }));
+		await flush(6);
+
+		expect(projectsApi.update).toHaveBeenCalledWith("octo", "repo", { pr_review_enabled: false });
+		expect(toggle!.checked).toBe(true);
+		expect(container.textContent).toContain("database unavailable");
+		dispose();
+	});
+
+	it("syncs the input to the trimmed saved model override", async () => {
+		projectsApi.list = vi.fn().mockResolvedValue({ projects: [project], explicit_registry: false });
+		projectsApi.update = vi.fn().mockResolvedValue({ ...project, model_override: "openai/gpt-5" });
+		const { container, dispose } = renderPage();
+		await flush();
+
+		const input = container.querySelector<HTMLInputElement>('input[aria-label="Model override for octo/repo"]');
+		expect(input).toBeDefined();
+		setInput(input!, "  openai/gpt-5  ");
+		await flush();
+		const save = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Save");
+		expect(save).toBeDefined();
+		save!.click();
+		await flush(6);
+
+		expect(projectsApi.update).toHaveBeenCalledWith("octo", "repo", { model_override: "openai/gpt-5" });
+		expect(input!.value).toBe("openai/gpt-5");
 		dispose();
 	});
 

@@ -925,8 +925,7 @@ func (u *WebhookUsecase) repoDropReason(ctx context.Context, owner, repo string,
 		case !pr && !proj.IssueReviewEnabled:
 			return "issue review disabled", nil
 		}
-	}
-	if u.cache != nil && !u.cache.Registered(owner, repo) {
+	} else if u.cache != nil && !u.cache.Registered(owner, repo) {
 		return "repo not registered", nil
 	}
 	if !repoEnabled(rc) {

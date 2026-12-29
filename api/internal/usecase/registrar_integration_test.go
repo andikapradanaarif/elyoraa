@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,6 +69,71 @@ func waitForCloneStatus(t *testing.T, store *repository.ProjectStore, owner, rep
 	}
 	t.Fatalf("%s/%s did not reach clone status %q; last=%+v", owner, repo, want, last)
 	return repository.Project{}
+}
+
+func committedBareClone(t *testing.T, workspace, owner, repo string) string {
+	t.Helper()
+	seed := t.TempDir()
+	runGit(t, seed, "init", "-b", "main")
+	runGit(t, seed, "config", "user.email", "fixture@example.com")
+	runGit(t, seed, "config", "user.name", "fixture")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "initial")
+	out, err := exec.Command("git", "-C", seed, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse fixture HEAD: %v", err)
+	}
+	bare := filepath.Join(workspace, owner, repo+".git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, filepath.Dir(bare), "clone", "--bare", seed, bare)
+	return strings.TrimSpace(string(out))
+}
+
+func TestProjectRegistrarDBRemoveWithActiveWorktreeKeepsRowAndClone(t *testing.T) {
+	pool := testProjectPool(t)
+	store := repository.NewProjectStore(pool)
+	ctx := context.Background()
+	owner, repo := uniqueRegistrarParts("regactive")
+	cleanupRegistrarProject(t, pool, owner, repo)
+
+	workspace := t.TempDir()
+	head := committedBareClone(t, workspace, owner, repo)
+	c := cache.New(workspace, "", t.TempDir(), "")
+	registrar := NewProjectRegistrar(ctx, c, nil, store)
+	if err := store.EnsureImported(ctx, owner, repo, "ready", "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, cleanup, err := c.AddWorktree(ctx, owner, repo, 7, head)
+	if err != nil {
+		t.Fatalf("AddWorktree: %v", err)
+	}
+
+	err = registrar.Remove(ctx, owner, repo)
+	if !errors.Is(err, cache.ErrActiveWorktrees) {
+		cleanup()
+		t.Fatalf("Remove error = %v, want ErrActiveWorktrees", err)
+	}
+	if _, err := store.Get(ctx, owner, repo); err != nil {
+		cleanup()
+		t.Fatalf("active-worktree removal deleted project row: %v", err)
+	}
+	if !c.IsCloned(owner, repo) {
+		cleanup()
+		t.Fatal("active-worktree removal deleted the bare clone")
+	}
+
+	cleanup()
+	if err := registrar.Remove(ctx, owner, repo); err != nil {
+		t.Fatalf("Remove after worktree cleanup: %v", err)
+	}
+	if _, err := store.Get(ctx, owner, repo); !errors.Is(err, repository.ErrProjectNotFound) {
+		t.Fatalf("project lookup after cleanup removal error = %v", err)
+	}
 }
 
 func TestProjectRegistrarDBRegisterPolicyRetryAndRemoveWithExistingClone(t *testing.T) {
@@ -226,6 +293,82 @@ func TestProjectRegistrarDBRetryAndRemovePendingOrFailedWithoutClone(t *testing.
 	if _, err := store.Get(ctx, owner, repo); !errors.Is(err, repository.ErrProjectNotFound) {
 		t.Fatalf("removed pending/failed project lookup error = %v", err)
 	}
+}
+
+func TestProjectRegistrarDBConcurrentRegisterAndRetrySameSlugConflict(t *testing.T) {
+	pool := testProjectPool(t)
+	store := repository.NewProjectStore(pool)
+	ctx := context.Background()
+	owner, repo := uniqueRegistrarParts("regrace")
+	cleanupRegistrarProject(t, pool, owner, repo)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimPrefix(r.URL.Path, "/api/v3") == "/repos/"+owner+"/"+repo+"/installation" {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			http.Error(w, "aborted fixture clone", http.StatusInternalServerError)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		srv.Close()
+	})
+
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	registrar := NewProjectRegistrar(parent, cache.New(t.TempDir(), "", t.TempDir(), ""), fixtureClient(t, srv.URL), store)
+	if err := registrar.Register(ctx, owner, repo, "test"); err != nil {
+		t.Fatalf("first Register: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first clone did not reach the installation lookup")
+	}
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errs <- registrar.Register(ctx, owner, repo, "test")
+	}()
+	go func() {
+		defer wg.Done()
+		errs <- registrar.RetryClone(ctx, owner, repo)
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if !errors.Is(err, ErrCloneInProgress) {
+			t.Fatalf("concurrent same-slug caller error = %v, want ErrCloneInProgress", err)
+		}
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	waitForCloneStatus(t, store, owner, repo, "failed")
+}
+
+func TestProjectRegistrarSlugCloneGuard(t *testing.T) {
+	registrar := NewProjectRegistrar(context.Background(), cache.New(t.TempDir(), "", t.TempDir(), ""), nil, nil)
+	key := "octo/repo"
+	if !registrar.beginSlugClone(key) {
+		t.Fatal("first beginSlugClone = false, want true")
+	}
+	if registrar.beginSlugClone(key) {
+		t.Fatal("second beginSlugClone = true, want false")
+	}
+	registrar.endSlugClone(key)
+	if !registrar.beginSlugClone(key) {
+		t.Fatal("beginSlugClone after end = false, want true")
+	}
+	registrar.endSlugClone(key)
 }
 
 func TestProjectRegistrarDBSemaphoreSaturationLeavesNoCloningRow(t *testing.T) {

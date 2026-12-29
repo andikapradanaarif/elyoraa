@@ -247,7 +247,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Registration is an intake invariant for every job type. Enabled policy
 	// is deliberately checked only after refreshing the default branch below:
 	// a stale bare HEAD must not keep a re-enabled repo disabled forever.
-	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
+	if r.projects == nil && r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
 	if j.IsIssue() {
@@ -302,7 +302,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	skipUnregistered := func() (int, error) {
 		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
-	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
+	if r.projects == nil && r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return skipUnregistered()
 	}
 

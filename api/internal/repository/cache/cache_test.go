@@ -1153,8 +1153,8 @@ func TestFetchRegisteredFuncCloneOnDemand(t *testing.T) {
 	c := New(t.TempDir(), "", t.TempDir(), "file://"+seedDir)
 
 	registered := false
-	c.SetRegisteredFunc(func(gotOwner, gotRepo string) bool {
-		return gotOwner == owner && gotRepo == repo && registered
+	c.SetRegisteredFunc(func(_ context.Context, gotOwner, gotRepo string) (bool, error) {
+		return gotOwner == owner && gotRepo == repo && registered, nil
 	})
 	if err := c.Fetch(context.Background(), owner, repo, "tok"); !errors.Is(err, ErrRepoNotCloned) {
 		t.Fatalf("unregistered callback Fetch = %v, want ErrRepoNotCloned", err)
@@ -1178,5 +1178,28 @@ func TestFetchRegisteredFuncCloneOnDemand(t *testing.T) {
 		if !strings.Contains(string(out), want) {
 			t.Fatalf("on-demand clone missing refspec %q, got: %s", want, out)
 		}
+	}
+}
+
+func TestFetchRegistryLookupErrorFailsClosed(t *testing.T) {
+	lookupErr := errors.New("project registry unavailable")
+	newCache := func() *Cache {
+		c := New(t.TempDir(), "", t.TempDir(), "file://"+t.TempDir())
+		c.SetRegisteredFunc(func(context.Context, string, string) (bool, error) {
+			return false, lookupErr
+		})
+		return c
+	}
+
+	c := newCache()
+	err := c.Fetch(context.Background(), "o", "r", "tok")
+	if err == nil || errors.Is(err, ErrRepoNotCloned) || !errors.Is(err, lookupErr) {
+		t.Fatalf("Fetch registry lookup error = %v, want wrapped lookup error", err)
+	}
+
+	c = newCache()
+	err = c.FetchPR(context.Background(), "o", "r", "tok", "main", "main", 7)
+	if err == nil || errors.Is(err, ErrRepoNotCloned) || !errors.Is(err, lookupErr) {
+		t.Fatalf("FetchPR registry lookup error = %v, want wrapped lookup error", err)
 	}
 }

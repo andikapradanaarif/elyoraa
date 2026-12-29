@@ -240,10 +240,10 @@ func (u *WebhookUsecase) remotePolicyWithTTL(ctx context.Context, id int64, owne
 }
 
 func (u *WebhookUsecase) intakePolicy(ctx context.Context, id int64, owner, repo string) (domain.RepoConfig, error) {
-	if u.cache == nil || !u.cache.Registered(owner, repo) {
+	if u.cache == nil || (u.projects == nil && !u.cache.Registered(owner, repo)) {
 		return domain.RepoConfig{}, nil
 	}
-	if u.cfg.RegisteredRepos == "" || u.projects != nil {
+	if u.cache.IsCloned(owner, repo) {
 		local := loadRepoConfig(ctx, u.cache, owner, repo)
 		if repoEnabled(local) {
 			return local, nil

@@ -17,7 +17,7 @@ var repoSlug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+$`)
 // SetRegisteredFunc installs the authoritative registration predicate used
 // when an external registry (the Postgres projects table) owns eligibility.
 // The callback is installed once at startup before workers begin.
-func (c *Cache) SetRegisteredFunc(fn func(owner, repo string) bool) {
+func (c *Cache) SetRegisteredFunc(fn func(ctx context.Context, owner, repo string) (bool, error)) {
 	c.registeredFunc = fn
 }
 
@@ -40,14 +40,24 @@ func (c *Cache) ConfigureRegistry(list string) error {
 	return nil
 }
 
-func (c *Cache) Registered(owner, repo string) bool {
+func (c *Cache) checkRegistered(ctx context.Context, owner, repo string) (bool, error) {
 	if c.registeredFunc != nil {
-		return c.registeredFunc(owner, repo)
+		return c.registeredFunc(ctx, owner, repo)
 	}
 	if c.allowed == nil {
-		return c.IsCloned(owner, repo)
+		return c.IsCloned(owner, repo), nil
 	}
-	return c.allowed[strings.ToLower(owner+"/"+repo)]
+	return c.allowed[strings.ToLower(owner+"/"+repo)], nil
+}
+
+// Registered is the legacy boolean predicate for callers that only need a
+// best-effort local admission hint. External registry lookup errors are
+// deliberately preserved by checkRegistered in Fetch/FetchPR instead.
+func (c *Cache) Registered(owner, repo string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	registered, err := c.checkRegistered(ctx, owner, repo)
+	return err == nil && registered
 }
 
 // A sibling lock survives atomic clone installation and eviction.
@@ -78,7 +88,14 @@ func (c *Cache) repoLock(ctx context.Context, bare string) (func(), error) {
 }
 
 func (c *Cache) cloneAllowed(ctx context.Context, owner, repo, tokenFile string) error {
-	if (c.allowed == nil && c.registeredFunc == nil) || !c.Registered(owner, repo) {
+	if c.allowed == nil && c.registeredFunc == nil {
+		return ErrRepoNotCloned
+	}
+	registered, err := c.checkRegistered(ctx, owner, repo)
+	if err != nil {
+		return fmt.Errorf("check repository registration: %w", err)
+	}
+	if !registered {
 		return ErrRepoNotCloned
 	}
 	dir, err := os.MkdirTemp(c.repoBase(owner), repo+"-*.tmp-clone")

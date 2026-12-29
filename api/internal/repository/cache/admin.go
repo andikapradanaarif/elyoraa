@@ -2,12 +2,17 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// ErrActiveWorktrees reports that a bare clone cannot be removed because a
+// live review worktree still depends on it.
+var ErrActiveWorktrees = errors.New("repository has active worktrees")
 
 // ClonedRepo is one registered repository in the workspace.
 type ClonedRepo struct {
@@ -130,7 +135,7 @@ func (c *Cache) RemoveClone(ctx context.Context, owner, repo string) error {
 		return ErrRepoNotCloned
 	}
 	if c.hasActiveWorktrees(bare) {
-		return fmt.Errorf("repository has active worktrees")
+		return ErrActiveWorktrees
 	}
 	if err := os.RemoveAll(bare); err != nil {
 		return err

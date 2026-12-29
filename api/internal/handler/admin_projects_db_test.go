@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -217,5 +218,73 @@ func TestAdminProjectDBErrorStatuses(t *testing.T) {
 	a.removeProject(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("active delete status = %d, want 409", rec.Code)
+	}
+}
+
+func runHandlerGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+func committedHandlerBareClone(t *testing.T, workspace, owner, repo string) string {
+	t.Helper()
+	seed := t.TempDir()
+	runHandlerGit(t, seed, "init", "-b", "main")
+	runHandlerGit(t, seed, "config", "user.email", "fixture@example.com")
+	runHandlerGit(t, seed, "config", "user.name", "fixture")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runHandlerGit(t, seed, "add", "README.md")
+	runHandlerGit(t, seed, "commit", "-m", "initial")
+	out, err := exec.Command("git", "-C", seed, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse fixture HEAD: %v", err)
+	}
+	bare := filepath.Join(workspace, owner, repo+".git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHandlerGit(t, filepath.Dir(bare), "clone", "--bare", seed, bare)
+	return strings.TrimSpace(string(out))
+}
+
+func TestAdminProjectDeleteWithActiveWorktreeReturnsConflictAndKeepsRow(t *testing.T) {
+	pool := testHandlerProjectPool(t)
+	store := repository.NewProjectStore(pool)
+	ctx := context.Background()
+	owner, repo := uniqueHandlerProjectParts("adminactive")
+	cleanupHandlerProject(t, pool, owner, repo)
+
+	workspace := t.TempDir()
+	head := committedHandlerBareClone(t, workspace, owner, repo)
+	c := cache.New(workspace, "", t.TempDir(), "")
+	registrar := usecase.NewProjectRegistrar(ctx, c, nil, store)
+	a := NewAdmin(nil, registrar, nil, false)
+	if err := store.EnsureImported(ctx, owner, repo, "ready", "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, cleanup, err := c.AddWorktree(ctx, owner, repo, 7, head)
+	if err != nil {
+		t.Fatalf("AddWorktree: %v", err)
+	}
+	defer cleanup()
+
+	req, rec := memberProjectRequest("DELETE", "/admin/api/projects/"+owner+"/"+repo, "")
+	req.SetPathValue("owner", owner)
+	req.SetPathValue("repo", repo)
+	a.removeProject(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("active-worktree delete status = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if _, err := store.Get(ctx, owner, repo); err != nil {
+		t.Fatalf("active-worktree delete removed project row: %v", err)
+	}
+	if !c.IsCloned(owner, repo) {
+		t.Fatal("active-worktree delete removed bare clone")
 	}
 }
