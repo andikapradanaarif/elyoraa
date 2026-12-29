@@ -6,6 +6,8 @@ import JobsPage from "@/routes/jobs";
 import LoginPage from "@/routes/login";
 import MembersPage from "@/routes/members";
 import ProjectsPage from "@/routes/projects";
+import PublicationsPage from "@/routes/publications";
+import RunsPage from "@/routes/runs";
 
 function RedirectToJobs() {
 	const navigate = useNavigate();
@@ -23,6 +25,8 @@ const routes = defineRoutes([
 			defineRoute({ path: "/", component: RedirectToJobs }),
 			defineRoute({ path: "/jobs", component: JobsPage }),
 			defineRoute({ path: "/projects", component: ProjectsPage }),
+			defineRoute({ path: "/publications", component: PublicationsPage }),
+			defineRoute({ path: "/runs", component: RunsPage }),
 			defineRoute({ path: "/members", component: MembersPage }),
 			defineRoute({ path: "/activity", component: ActivityPage }),
 		],

@@ -87,6 +87,9 @@ type Config struct {
 	// AuditRetentionDays bounds webhook_events retention; <=0 disables the
 	// daily cleanup.
 	AuditRetentionDays int
+	// AgentTraceRetentionDays bounds agent_messages retention; <=0 disables
+	// the daily cleanup while preserving agent_runs and publications.
+	AgentTraceRetentionDays int
 	// DailyJobCapPerRepo bounds started jobs per repo per UTC day; 0 disables.
 	DailyJobCapPerRepo int
 	// Paused drops all webhook processing while leaving the server healthy —
@@ -196,6 +199,7 @@ func Load() (*Config, error) {
 		ShutdownDrainTimeout:    env.getDuration("SHUTDOWN_DRAIN_TIMEOUT", 0),
 		WebhookMaxBytes:         int64(env.getInt("WEBHOOK_MAX_BYTES", 5<<20)),
 		AuditRetentionDays:      env.getInt("AUDIT_RETENTION_DAYS", 30),
+		AgentTraceRetentionDays: env.getInt("AGENT_TRACE_RETENTION_DAYS", 14),
 		DailyJobCapPerRepo:      env.getInt("DAILY_JOB_CAP_PER_REPO", 0),
 		Paused:                  env.getBool("ELYORAA_PAUSED", false),
 

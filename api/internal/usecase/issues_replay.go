@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
 
@@ -49,7 +50,16 @@ func issuePendingRecoverable(value string, now time.Time) bool {
 
 // Freeze the first authorized batch for a delivery before any external write.
 // Replaying a job can regenerate different model text or reorder the issues.
-func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, props []domain.ProposedIssue) (string, error) {
+func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, props []domain.ProposedIssue, createdOut ...*[]repository.PublishedIssue) (string, error) {
+	appendCreated := func(number int, url, title string) {
+		if len(createdOut) == 0 || createdOut[0] == nil || url == "" {
+			return
+		}
+		if number == 0 {
+			number = issueNumberFromURL(url)
+		}
+		*createdOut[0] = append(*createdOut[0], repository.PublishedIssue{Number: number, URL: url, Title: title})
+	}
 	if !mayCreateIssues(j.TriggerAssociation) {
 		return "\n\n_Issue creation skipped — only repository collaborators can create issues._", nil
 	}
@@ -97,7 +107,7 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 	}
 	var resolved map[string]string
 	var links strings.Builder
-	create := func(p domain.ProposedIssue, id, marker, pending string) (string, error) {
+	create := func(p domain.ProposedIssue, id, marker, pending string) (string, int, error) {
 		if resolved == nil {
 			resolved = r.gh.ResolveLabels(ctx, j.InstallationID, j.Owner, j.Repo, []string{r.cfg.BotHandle}, suggested)
 		}
@@ -109,7 +119,7 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 		}
 		issue, err := r.gh.CreateIssue(ctx, j.InstallationID, j.Owner, j.Repo, p.Title, p.Body+"\n\n"+marker, labels)
 		if err == nil {
-			return issue.URL, nil
+			return issue.URL, issue.Number, nil
 		}
 		if github.IsConfirmedIssueNotCreated(err) {
 			// A definitive validation/permission rejection cannot have
@@ -122,7 +132,7 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 			}
 			cancel()
 		}
-		return "", err
+		return "", 0, err
 	}
 	for _, p := range plan {
 		normalized := strings.ToLower(strings.Join(strings.Fields(p.Title), " "))
@@ -137,14 +147,16 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 		pending := issuePendingLease(j.DeliveryID, r.cfg.CommentTimeout)
 		stored, won, err := journal.Reserve(ctx, id, pending)
 		var url string
+		issueNumber := 0
 		if err == nil && won {
-			url, err = create(p, id, marker, pending)
+			url, issueNumber, err = create(p, id, marker, pending)
 		} else if err == nil && issueOperationPending(stored) {
 			var found string
 			found, err = r.gh.FindMarkedIssue(ctx, j.InstallationID, j.Owner, j.Repo, r.cfg.BotHandle, marker)
 			if err == nil {
 				if found != "" {
 					url = found
+					issueNumber = issueNumberFromURL(found)
 				} else if issuePendingRecoverable(stored, issueLeaseNow()) {
 					// Absence was proven by a complete scan. Transfer the abandoned,
 					// legacy, or expired reservation atomically: only the single CAS
@@ -152,11 +164,12 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 					var claimed bool
 					claimed, err = journal.CompareAndSwapPending(ctx, id, stored, pending)
 					if err == nil && claimed {
-						url, err = create(p, id, marker, pending)
+						url, issueNumber, err = create(p, id, marker, pending)
 					}
 				}
 			}
 		} else if err == nil {
+			appendCreated(issueNumberFromURL(stored), stored, p.Title)
 			fmt.Fprintf(&links, "\n- %s — %s", stored, p.Title)
 			continue
 		}
@@ -166,6 +179,9 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 			err = journal.Confirm(save, id, url)
 			cancel()
 		}
+		if err == nil && url != "" {
+			appendCreated(issueNumber, url, p.Title)
+		}
 		if err != nil || url == "" {
 			slog.Warn("unconfirmed issue operation", "operation", id, "job", j.JobKey, "error", err)
 			fmt.Fprintf(&links, "\n- Could not confirm **%s**. Check GitHub before retrying. Further issue creation paused.", p.Title)
@@ -174,4 +190,14 @@ func (r *ReviewUsecase) createIssues(ctx context.Context, j *domain.Review, prop
 		fmt.Fprintf(&links, "\n- %s — %s", url, p.Title)
 	}
 	return "\n\n**Issue results**" + links.String(), nil
+}
+
+func issueNumberFromURL(raw string) int {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	cut := strings.LastIndex(raw, "/")
+	if cut < 0 || cut+1 == len(raw) {
+		return 0
+	}
+	n, _ := strconv.Atoi(raw[cut+1:])
+	return n
 }

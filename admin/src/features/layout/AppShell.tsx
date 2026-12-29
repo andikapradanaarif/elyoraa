@@ -8,6 +8,8 @@ import { clearSession, getMember, getToken, hasSession, setSession } from "@/ser
 const NAV = [
 	{ href: "/jobs", label: "Jobs" },
 	{ href: "/projects", label: "Projects" },
+	{ href: "/publications", label: "Publications" },
+	{ href: "/runs", label: "Runs" },
 	{ href: "/members", label: "Members" },
 	{ href: "/activity", label: "Activity" },
 ];

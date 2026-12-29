@@ -128,6 +128,120 @@ export interface Activity {
 	received_at: string;
 }
 
+
+export interface PublishedFinding {
+	root_cause?: string;
+	baseline?: string;
+	verification?: string;
+	symbol?: string;
+	category?: string;
+	trigger?: string;
+	consequence?: string;
+	family?: string;
+	regression_test?: string;
+	side?: string;
+	start_line?: number;
+	end_line?: number;
+	code_anchor?: string;
+	path: string;
+	line: number;
+	severity: string;
+	body: string;
+}
+
+export interface PublishedIssue {
+	number: number;
+	url: string;
+	title: string;
+}
+
+export interface Publication {
+	id: number;
+	project_id?: number;
+	owner: string;
+	repo: string;
+	subject_type: "pr" | "issue";
+	subject_number: number;
+	subject_title?: string;
+	head_sha?: string;
+	base_sha?: string;
+	job_key: string;
+	delivery_id?: string;
+	job_type: string;
+	trigger_kind?: string;
+	trigger_author?: string;
+	verdict?: string;
+	evidence_complete?: boolean | null;
+	recheck_state?: string;
+	body: string;
+	findings?: PublishedFinding[] | null;
+	findings_count: number;
+	blocking_count: number;
+	created_issues?: PublishedIssue[] | null;
+	github_kind: "pr_review" | "issue_comment" | "review_comment";
+	github_id: number;
+	github_url?: string;
+	published_at: string;
+}
+
+export interface AgentRun {
+	id: number;
+	project_id?: number;
+	publication_id?: number;
+	owner: string;
+	repo: string;
+	subject_type: "pr" | "issue";
+	subject_number: number;
+	subject_title?: string;
+	head_sha?: string;
+	base_sha?: string;
+	job_key: string;
+	delivery_id?: string;
+	trigger_kind?: string;
+	trigger_author?: string;
+	job_type: string;
+	phase: string;
+	attempt: number;
+	runner: string;
+	provider?: string;
+	requested_model?: string;
+	resolved_model?: string;
+	status: string;
+	error?: string;
+	turns: number;
+	tool_calls: number;
+	repaired: boolean;
+	input_tokens: number;
+	output_tokens: number;
+	cached_tokens: number;
+	cache_write_tokens: number;
+	duration_ms: number;
+	started_at: string;
+	finished_at?: string;
+}
+
+export interface AgentMessage {
+	id: number;
+	run_id: number;
+	seq: number;
+	turn: number;
+	role: string;
+	content: string;
+	content_bytes: number;
+	truncated: boolean;
+	tool_calls?: unknown;
+	tool_call_id?: string;
+	tool_name?: string;
+	tool_args?: unknown;
+	tool_error?: boolean;
+	input_tokens: number;
+	output_tokens: number;
+	cached_tokens: number;
+	latency_ms: number;
+	stop_reason?: string;
+	created_at: string;
+}
+
 export interface LoginResponse {
 	token: string;
 	member: import("./session").Member;
@@ -169,4 +283,20 @@ export const activityApi = {
 		const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "")).toString();
 		return api.get<{ activities: Activity[] }>(`/activities${qs ? `?${qs}` : ""}`);
 	},
+};
+
+export const auditApi = {
+	listPublications: (params: Record<string, string>) => {
+		const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "")).toString();
+		return api.get<{ publications: Publication[] }>(`/publications${qs ? `?${qs}` : ""}`);
+	},
+	getPublication: (id: number) =>
+		api.get<{ publication: Publication; runs: AgentRun[] }>(`/publications/${id}`),
+	listRuns: (params: Record<string, string>) => {
+		const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "")).toString();
+		return api.get<{ runs: AgentRun[] }>(`/runs${qs ? `?${qs}` : ""}`);
+	},
+	getRun: (id: number) => api.get<{ run: AgentRun }>(`/runs/${id}`),
+	getRunMessages: (id: number) =>
+		api.get<{ run: AgentRun; messages: AgentMessage[] }>(`/runs/${id}/messages`),
 };

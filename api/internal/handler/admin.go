@@ -22,14 +22,19 @@ type AdminHandler struct {
 	uc               *usecase.AdminUsecase
 	registrar        *usecase.ProjectRegistrar
 	store            repository.WebhookStore
+	audit            repository.AuditStore
 	explicitRegistry bool
 	listJobsFn       func(r *http.Request, status, jobType, repo string, pr int) []map[string]any
 }
 
 // NewAdmin creates the console handler. A nil usecase means DATABASE_URL is
 // unset and every console route answers 404.
-func NewAdmin(uc *usecase.AdminUsecase, registrar *usecase.ProjectRegistrar, store repository.WebhookStore, explicitRegistry bool) *AdminHandler {
-	return &AdminHandler{uc: uc, registrar: registrar, store: store, explicitRegistry: explicitRegistry}
+func NewAdmin(uc *usecase.AdminUsecase, registrar *usecase.ProjectRegistrar, store repository.WebhookStore, explicitRegistry bool, audits ...repository.AuditStore) *AdminHandler {
+	var audit repository.AuditStore
+	if len(audits) > 0 {
+		audit = audits[0]
+	}
+	return &AdminHandler{uc: uc, registrar: registrar, store: store, audit: audit, explicitRegistry: explicitRegistry}
 }
 
 // RegisterConsole adds the console routes to the mux. listJobs adapts the
@@ -50,6 +55,11 @@ func (a *AdminHandler) RegisterConsole(mux *http.ServeMux, listJobs func(r *http
 	mux.HandleFunc("DELETE /admin/api/projects/{owner}/{repo}", a.requireMember(a.removeProject))
 	mux.HandleFunc("GET /admin/api/jobs", a.requireMember(a.listJobs))
 	mux.HandleFunc("GET /admin/api/activities", a.requireMember(a.activities))
+	mux.HandleFunc("GET /admin/api/publications", a.requireMember(a.listPublications))
+	mux.HandleFunc("GET /admin/api/publications/{id}", a.requireMember(a.getPublication))
+	mux.HandleFunc("GET /admin/api/runs", a.requireMember(a.listRuns))
+	mux.HandleFunc("GET /admin/api/runs/{id}", a.requireMember(a.getRun))
+	mux.HandleFunc("GET /admin/api/runs/{id}/messages", a.requireMember(a.getRunMessages))
 }
 
 type ctxKey string
@@ -423,4 +433,143 @@ func (a *AdminHandler) activities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"activities": entries})
+}
+
+func (a *AdminHandler) auditAvailable(w http.ResponseWriter) bool {
+	if a.audit == nil {
+		writeErr(w, http.StatusNotImplemented, "audit inspection requires DATABASE_URL")
+		return false
+	}
+	return true
+}
+
+func queryInt(q string) int {
+	n, _ := strconv.Atoi(q)
+	return n
+}
+
+func parseAuditID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return 0, false
+	}
+	return id, true
+}
+
+// listPublications serves immutable GitHub publication records for console
+// inspection. Filters are intentionally the same normalized tokens persisted
+// by AuditStore.
+func (a *AdminHandler) listPublications(w http.ResponseWriter, r *http.Request) {
+	if !a.auditAvailable(w) {
+		return
+	}
+	q := r.URL.Query()
+	pubs, err := a.audit.ListPublications(r.Context(), repository.PublicationFilter{
+		Repo:          q.Get("repo"),
+		SubjectType:   q.Get("subject_type"),
+		SubjectNumber: queryInt(q.Get("subject_number")),
+		Verdict:       q.Get("verdict"),
+		Limit:         queryInt(q.Get("limit")),
+		Offset:        queryInt(q.Get("offset")),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"publications": pubs})
+}
+
+func (a *AdminHandler) getPublication(w http.ResponseWriter, r *http.Request) {
+	if !a.auditAvailable(w) {
+		return
+	}
+	id, ok := parseAuditID(w, r)
+	if !ok {
+		return
+	}
+	pub, err := a.audit.GetPublication(r.Context(), id)
+	if errors.Is(err, repository.ErrAuditNotFound) {
+		writeErr(w, http.StatusNotFound, "publication not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	runs, err := a.audit.ListPublicationRuns(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"publication": pub, "runs": runs})
+}
+
+// listRuns serves agent execution metadata. Message payloads are deliberately
+// fetched only through the per-run messages endpoint.
+func (a *AdminHandler) listRuns(w http.ResponseWriter, r *http.Request) {
+	if !a.auditAvailable(w) {
+		return
+	}
+	q := r.URL.Query()
+	runs, err := a.audit.ListRuns(r.Context(), repository.AgentRunFilter{
+		Repo:          q.Get("repo"),
+		SubjectType:   q.Get("subject_type"),
+		SubjectNumber: queryInt(q.Get("subject_number")),
+		JobKey:        q.Get("job_key"),
+		Status:        q.Get("status"),
+		Phase:         q.Get("phase"),
+		Limit:         queryInt(q.Get("limit")),
+		Offset:        queryInt(q.Get("offset")),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+func (a *AdminHandler) getRun(w http.ResponseWriter, r *http.Request) {
+	if !a.auditAvailable(w) {
+		return
+	}
+	id, ok := parseAuditID(w, r)
+	if !ok {
+		return
+	}
+	run, err := a.audit.GetRun(r.Context(), id)
+	if errors.Is(err, repository.ErrAuditNotFound) {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run": run})
+}
+
+func (a *AdminHandler) getRunMessages(w http.ResponseWriter, r *http.Request) {
+	if !a.auditAvailable(w) {
+		return
+	}
+	id, ok := parseAuditID(w, r)
+	if !ok {
+		return
+	}
+	run, err := a.audit.GetRun(r.Context(), id)
+	if errors.Is(err, repository.ErrAuditNotFound) {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	messages, err := a.audit.ListRunMessages(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run": run, "messages": messages})
 }

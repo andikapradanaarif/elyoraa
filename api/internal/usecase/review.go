@@ -86,6 +86,7 @@ type ReviewUsecase struct {
 	d        dedup.Interface
 	store    repository.WebhookStore
 	projects *repository.ProjectStore
+	audit    repository.AuditStore
 	metrics  *metrics.Registry
 	q        *queue.Queue
 	tracker  queue.JobTracker
@@ -108,6 +109,12 @@ func (r *ReviewUsecase) SetQueue(q *queue.Queue) {
 // disk/REGISTERED_REPOS behavior unchanged.
 func (r *ReviewUsecase) SetProjectStore(projects *repository.ProjectStore) {
 	r.projects = projects
+}
+
+// SetAuditStore installs write-only publication/run audit persistence. The
+// store is never read by review discovery or reconciliation.
+func (r *ReviewUsecase) SetAuditStore(audit repository.AuditStore) {
+	r.audit = audit
 }
 
 // projectDropReason evaluates the project switchboard for a job. PR jobs use
@@ -152,6 +159,7 @@ func (r *ReviewUsecase) enforceProjectPolicy(ctx context.Context, j *domain.Revi
 	}
 	if r.projects != nil {
 		j.ModelOverride = proj.ModelOverride
+		j.ProjectID = &proj.ID
 	}
 	return nil
 }
@@ -262,7 +270,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	r.updatePending(ctx, &j, pendingText(&j, jobBudget(r.cfg, j)))
 
 	if mentionCommand(j.TriggerComment, r.cfg.BotHandle, r.cfg.MentionBareCommands) == "accept" && !j.SplitCreate && j.Origin == domain.OriginDispatched {
-		err := r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
+		_, err := r.publishResult(ctx, j, "No issues created. A collaborator can accept an open proposal for the current comparison. Request a new proposal with `@"+r.cfg.BotHandle+" /split`.")
 		if err == nil {
 			r.markStatus(ctx, j, "completed")
 		}
@@ -283,7 +291,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		}
 		err := r.acceptProposal(ctx, &j)
 		if errors.Is(err, queue.ErrProposalChanged) {
-			_ = r.publishResult(ctx, j, "The proposal is no longer current. Request a new split before accepting.")
+			_, _ = r.publishResult(ctx, j, "The proposal is no longer current. Request a new split before accepting.")
 		}
 		if err != nil {
 			r.markFailed(ctx, j, "accept proposal")
@@ -549,7 +557,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	erasure := &erasureGuard{}
 	validatePhase1 := phase1Validator(modelCtx, prInfo, worktree, rc, erasure)
 	inspected := newInspectionSet()
-	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, validatePhase1, prInfo, &observation, inspected, erasure)
+	out, attempts, _, err := r.runReviewCrushInspected(modelCtx, &j, worktree, prompt, "discovery", validatePhase1, prInfo, &observation, inspected, erasure)
 	slog.Info("independent review finished", "job", j.JobKey, "setup_ms", observation.PrepMS, "elapsed_ms", time.Since(freshStart).Milliseconds(), "attempts", attempts, "prompt_bytes", len(prompt), "success", err == nil)
 	discoveryMS := observation.ModelMS
 	observation.DiscoveryModelMS = &discoveryMS
@@ -601,7 +609,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		if isGenuineBudgetFailure(observation.TimeoutCategory) {
 			message += r.stackHint(ctx, worktree, &j, prInfo)
 		}
-		if writeErr := r.publishResult(ctx, j, message); writeErr != nil {
+		if _, writeErr := r.publishResult(ctx, j, message); writeErr != nil {
 			if errors.Is(writeErr, queue.ErrJobCancelled) {
 				return attempts, writeErr
 			}
@@ -1054,6 +1062,26 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.markFailed(ctx, j, "post review")
 		return attempts, fmt.Errorf("post review: %w", pubErr)
 	}
+	if !publication.replayed && publication.id != 0 {
+		evidenceComplete := safety.verifiedClean() && len(publication.findings) == len(validated.output.Comments)
+		blockingCount := 0
+		for _, finding := range publication.findings {
+			if isBlockingSeverity(rc, finding.Severity) {
+				blockingCount++
+			}
+		}
+		pub := r.newPublication(&j, "review", "pr_review", publication.body, publication.id)
+		pub.Verdict = publication.state
+		if pub.Verdict == "" {
+			pub.Verdict = state
+		}
+		pub.EvidenceComplete = &evidenceComplete
+		pub.RecheckState = recheckState
+		pub.Findings = redactPublishedFindings(publication.findings)
+		pub.FindingsCount = len(publication.findings)
+		pub.BlockingCount = blockingCount
+		r.recordPublication(ctx, &j, pub)
+	}
 	if publication.replayed {
 		observation.PublicationReplayed = true
 	} else {
@@ -1165,7 +1193,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 	// so verified evidence and the hidden marker always keep their budget
 	// and only free-form prose is trimmed. The publication marker appears
 	// exactly once at the end even if model prose happens to contain it.
-	compose := func(findings []domain.Comment) string {
+	compose := func(findings []domain.Comment) (string, []domain.Comment) {
 		cleaned := make([]domain.Comment, len(findings))
 		for i, f := range findings {
 			stripCommentProtocolMarkers(&f)
@@ -1229,10 +1257,12 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 				}
 			}
 			body = render(kept)
+			cleaned = kept
 		}
-		return body + "\n\n" + marker
+		return body + "\n\n" + marker, cleaned
 	}
-	summary := compose(summaryFindings)
+	summary, publishedSummaryFindings := compose(summaryFindings)
+	publishedFindings := append(append([]domain.Comment(nil), inlineFindings...), publishedSummaryFindings...)
 	// The marker is stable for this logical delivery/head across worker retries.
 	// Check it before the first POST as well as after an uncertain POST: a crash
 	// or manual retry may otherwise repeat a non-idempotent write that already
@@ -1276,7 +1306,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 		id, err = r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, summary, fileComments, j.HeadSHA, state)
 	}
 	if err == nil {
-		return reviewPublication{id: id, outcome: outcome}, nil
+		return reviewPublication{id: id, outcome: outcome, state: state, body: summary, findings: publishedFindings}, nil
 	}
 	cat := github.ClassifyPublicationError(err)
 	if r.metrics != nil {
@@ -1298,14 +1328,14 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 			return reviewPublication{}, verr
 		}
 		fallbackFindings := append(append([]domain.Comment(nil), summaryFindings...), inlineFindings...)
-		fallbackSummary := compose(fallbackFindings)
+		fallbackSummary, fallbackPublished := compose(fallbackFindings)
 		if r.metrics != nil {
 			r.metrics.IncPublicationAttempt("summary_fallback")
 		}
 		id2, err2 := r.gh.PostReviewWithSides(ctx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, fallbackSummary, nil, j.HeadSHA, state)
 		if err2 == nil {
 			slog.Info("review published via summary fallback after inline location rejection", "job", j.JobKey, "findings", len(inlineFindings))
-			return reviewPublication{id: id2, outcome: outcome}, nil
+			return reviewPublication{id: id2, outcome: outcome, state: state, body: fallbackSummary, findings: fallbackPublished}, nil
 		}
 		cat2 := github.ClassifyPublicationError(err2)
 		if r.metrics != nil {
@@ -1319,7 +1349,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 		case github.PubErrUncertain:
 			if found := r.reconcileMarkedPublication(ctx, j, marker); found.ID != 0 {
 				slog.Info("reconciled uncertain summary-fallback publication via marker", "job", j.JobKey, "review_id", found.ID)
-				return reviewPublication{id: found.ID, outcome: found.Outcome}, nil
+				return reviewPublication{id: found.ID, outcome: found.Outcome, state: state, body: fallbackSummary, findings: fallbackPublished}, nil
 			}
 			return reviewPublication{}, fmt.Errorf("uncertain publication outcome after summary fallback: %w", err2)
 		}
@@ -1330,7 +1360,7 @@ func (r *ReviewUsecase) publishReviewWithRecovery(
 		// Check whether GitHub already recorded this exact review marker.
 		if found := r.reconcileMarkedPublication(ctx, j, marker); found.ID != 0 {
 			slog.Info("reconciled uncertain review publication via marker", "job", j.JobKey, "review_id", found.ID)
-			return reviewPublication{id: found.ID, outcome: found.Outcome}, nil
+			return reviewPublication{id: found.ID, outcome: found.Outcome, state: state, body: summary, findings: publishedFindings}, nil
 		}
 		return reviewPublication{}, fmt.Errorf("uncertain publication outcome (not retried to avoid duplicate review): %w", err)
 
@@ -1533,7 +1563,7 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 		return attempts, fmt.Errorf("render issue prompt: %w", err)
 	}
 
-	out, attempts, _, err := r.runCrush(ctx, j, workdir, prompt, nil)
+	out, attempts, _, err := r.runCrush(ctx, j, workdir, prompt, "issue", nil)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			r.markStatus(ctx, *j, "cancelled")
@@ -1555,12 +1585,19 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 	}
 
 	var createErr error
+	var createdIssues []repository.PublishedIssue
 	if ctx.Err() == nil && len(actions.CreateIssues) > 0 {
 		var note string
-		note, createErr = r.createIssues(ctx, j, actions.CreateIssues)
+		note, createErr = r.createIssues(ctx, j, actions.CreateIssues, &createdIssues)
 		response += note
 	}
-	if err := r.publishResult(ctx, *j, response); err != nil {
+	commentID, err := r.publishResult(ctx, *j, response)
+	if err == nil && commentID != 0 {
+		pub := r.newPublication(j, "issue", "issue_comment", response, commentID)
+		pub.CreatedIssues = createdIssues
+		r.recordPublication(ctx, j, pub)
+	}
+	if err != nil {
 		r.markFailed(ctx, *j, "publish issue analysis")
 		return attempts, err
 	}
@@ -1684,7 +1721,7 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 
 	modelCtx, stopModel := modelDeadline(ctx)
 	defer stopModel()
-	out, attempts, _, err := r.runCrush(modelCtx, j, worktree, prompt, func(out string) error {
+	out, attempts, _, err := r.runCrush(modelCtx, j, worktree, prompt, "split", func(out string) error {
 		_, err := parseProposal(out)
 		return err
 	})
@@ -1695,7 +1732,7 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 		}
 		message := r.crushFailureStatus(j, "Split analysis", err, attempts)
 		message += r.stackHint(ctx, worktree, j, prInfo)
-		if writeErr := r.publishResult(ctx, *j, message); writeErr != nil {
+		if _, writeErr := r.publishResult(ctx, *j, message); writeErr != nil {
 			r.markFailed(ctx, *j, "post split failure")
 			return attempts, fmt.Errorf("post split failure: %w", writeErr)
 		}
@@ -1721,7 +1758,13 @@ func (r *ReviewUsecase) processOversize(ctx context.Context, j *domain.Review, w
 	if err := store.ReplaceProposal(ctx, key, previous, staged); err != nil {
 		return attempts, err
 	}
-	if err := r.publishResult(ctx, *j, response); err != nil {
+	commentID, err := r.publishResult(ctx, *j, response)
+	if err == nil && commentID != 0 {
+		pub := r.newPublication(j, "split", "issue_comment", response, commentID)
+		pub.Verdict = "split_suggested"
+		r.recordPublication(ctx, j, pub)
+	}
+	if err != nil {
 		if errors.Is(err, queue.ErrJobCancelled) {
 			return attempts, err
 		}
@@ -1947,8 +1990,8 @@ const crushPreflightTimeout = 60 * time.Second
 // The lastDuration return is the final attempt's wall time (preflight +
 // exec), recorded for calibration — pickup→finish includes retry backoffs
 // that would otherwise depress the measured lines-per-minute rate.
-func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error) (string, int, time.Duration, error) {
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, nil, nil, false, nil)
+func (r *ReviewUsecase) runCrush(ctx context.Context, j *domain.Review, worktree, prompt, phase string, validate func(string) error) (string, int, time.Duration, error) {
+	return r.runCrushCore(ctx, j, worktree, prompt, phase, validate, nil, nil, false, nil)
 }
 
 // effectiveBaseSHA is the revision base-side content must be compared
@@ -2108,8 +2151,8 @@ func effectiveBaseSHA(prInfo *github.PRInfo, j *domain.Review) string {
 // runReviewCrush runs a review-phase Crush session: pinned read-only git
 // against the PR's exact base/head revisions and no sync tool. Used by both
 // the blind fresh review and the post-discovery reconciliation pass.
-func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt) (string, int, time.Duration, error) {
-	return r.runReviewCrushInspected(ctx, j, worktree, prompt, validate, prInfo, observation, newInspectionSet())
+func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, worktree, prompt, phase string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt) (string, int, time.Duration, error) {
+	return r.runReviewCrushInspected(ctx, j, worktree, prompt, phase, validate, prInfo, observation, newInspectionSet())
 }
 
 // runReviewCrushInspected is runReviewCrush plus inspection accounting:
@@ -2118,7 +2161,7 @@ func (r *ReviewUsecase) runReviewCrush(ctx context.Context, j *domain.Review, wo
 // "omitted from the prompt but examined via tools" apart from "never
 // seen". Reads from a failed session never carry into a fresh retry's
 // credit — only a --continue repair shares its session's ledger.
-func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.Review, worktree, prompt, phase string, validate func(string) error, prInfo *github.PRInfo, observation *queue.ReviewAttempt, inspected *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
 	changed := make(map[string]bool, len(prInfo.Files))
 	for _, f := range prInfo.Files {
 		changed[f.Path] = true
@@ -2129,7 +2172,7 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 	pinned := func(attemptCtx context.Context) (*crushRepo, error) {
 		return startReviewRepo(attemptCtx, worktree, effectiveBaseSHA(prInfo, j), j.HeadSHA, changed)
 	}
-	return r.runCrushCore(ctx, j, worktree, prompt, validate, pinned, observation, true, inspected, erasure...)
+	return r.runCrushCore(ctx, j, worktree, prompt, phase, validate, pinned, observation, true, inspected, erasure...)
 }
 
 // runCrushCore invokes the Crush CLI, retrying transient failures with
@@ -2140,7 +2183,7 @@ func (r *ReviewUsecase) runReviewCrushInspected(ctx context.Context, j *domain.R
 // failure across the full retry chain. It returns the combined output, the
 // number of attempts used, the final attempt's wall time, and the final
 // error (if any).
-func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
+func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, worktree, prompt, phase string, validate func(string) error, pinnedRepo func(context.Context) (*crushRepo, error), observation *queue.ReviewAttempt, boundedFormatRetry bool, inspectOut *inspectionSet, erasure ...*erasureGuard) (string, int, time.Duration, error) {
 	var guard *erasureGuard
 	if len(erasure) > 0 {
 		guard = erasure[0]
@@ -2190,6 +2233,8 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 		var out string
 		var runErr error
 		var repoToolCalls int64
+		auditRunStarted := attemptStart
+		auditRunID := r.createAgentRun(ctx, j, phase, attempt, model, auditRunStarted)
 		transient := true
 		reason := "preflight"
 
@@ -2220,12 +2265,20 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 				})
 			}
 			if err != nil {
+				r.finishAgentRun(ctx, auditRunID, repository.AgentRunFinish{
+					Status: "failed", Error: err.Error(), Repaired: resumeSession != 0,
+					DurationMS: time.Since(auditRunStarted).Milliseconds(), FinishedAt: time.Now(),
+				})
 				cancel()
 				return "", attempt - 1, 0, err
 			}
 
 			if err := writeCrushConfig(tmpDir, repo); err != nil {
 				repo.Close()
+				r.finishAgentRun(ctx, auditRunID, repository.AgentRunFinish{
+					Status: "failed", Error: err.Error(), Repaired: resumeSession != 0,
+					DurationMS: time.Since(auditRunStarted).Milliseconds(), FinishedAt: time.Now(),
+				})
 				cancel()
 				return "", attempt - 1, 0, err
 			}
@@ -2270,7 +2323,37 @@ func (r *ReviewUsecase) runCrushCore(ctx context.Context, j *domain.Review, work
 				}
 			}
 		}
+		attemptCtxErr := attemptCtx.Err()
+		jobCtxErr := ctx.Err()
 		cancel()
+		auditUsage := &queue.ReviewAttempt{}
+		readUsage(tmpDir, attempt, auditUsage)
+		auditStatus := "completed"
+		auditErr := ""
+		if runErr != nil {
+			auditErr = runErr.Error()
+			switch {
+			case attemptCtxErr == context.DeadlineExceeded || reason == "attempt timeout" || reason == "job timeout":
+				auditStatus = "timeout"
+			case attemptCtxErr == context.Canceled || jobCtxErr == context.Canceled || reason == "canceled":
+				auditStatus = "cancelled"
+			default:
+				auditStatus = "failed"
+			}
+		}
+		r.finishAgentRun(ctx, auditRunID, repository.AgentRunFinish{
+			Status:           auditStatus,
+			Error:            auditErr,
+			ToolCalls:        int(repoToolCalls),
+			Repaired:         resumeSession != 0,
+			InputTokens:      auditUsage.InputTokens,
+			OutputTokens:     auditUsage.OutputTokens,
+			CachedTokens:     auditUsage.CachedTokens,
+			CacheWriteTokens: auditUsage.CacheWriteTokens,
+			ResolvedModel:    auditUsage.ResolvedModel,
+			DurationMS:       time.Since(auditRunStarted).Milliseconds(),
+			FinishedAt:       time.Now(),
+		})
 		sessionInspect.union(attemptInspect)
 		if observation != nil {
 			attemptMS := time.Since(attemptStart).Milliseconds()
@@ -3218,7 +3301,7 @@ func (r *ReviewUsecase) reconcileFindingsWithStatus(ctx context.Context, j *doma
 	// belong to the fresh pass so calibration (Effort / ModelMS) measures
 	// discovery, while RecheckMS already tracks phase 2 wall time.
 	recheckObs := &queue.ReviewAttempt{}
-	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, validateReconcileOutput, prInfo, recheckObs)
+	out, _, _, err := r.runReviewCrush(ctx, j, worktree, prompt, "reconcile", validateReconcileOutput, prInfo, recheckObs)
 	observation.InputTokens += recheckObs.InputTokens
 	observation.OutputTokens += recheckObs.OutputTokens
 	observation.ToolCalls += recheckObs.ToolCalls

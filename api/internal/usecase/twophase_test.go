@@ -66,7 +66,7 @@ echo '{"summary":"clean","comments":[]}'
 `
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
-	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validateReviewOutput, nil, nil, true, nil)
 	if err != nil || attempts != 2 || !strings.Contains(out, "clean") {
 		t.Fatalf("out=%q attempts=%d err=%v", out, attempts, err)
 	}
@@ -81,7 +81,7 @@ echo 'the code seems fine, nothing to report'
 `
 	bin, dir = writeFakeCrush(t, script)
 	r = testCrushUsecase(bin, dir)
-	out, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	out, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validateReviewOutput, nil, nil, true, nil)
 	if err == nil || attempts != 2 {
 		t.Fatalf("malformed output not bounded: out=%q attempts=%d err=%v", out, attempts, err)
 	}
@@ -282,7 +282,7 @@ echo '{"summary":"s","comments":[]}'
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
 	validate := phase1Validator(context.Background(), pr, worktree, domain.RepoConfig{}, nil)
-	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validate, nil, nil, true, nil)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validate, nil, nil, true, nil)
 	if err != nil || attempts != 2 {
 		t.Fatalf("bad location did not earn exactly one repair retry: attempts=%d err=%v", attempts, err)
 	}
@@ -371,14 +371,14 @@ echo 'the code seems fine, nothing to report'
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
 	r.cfg.CrushMaxRetries = 0
-	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validateReviewOutput, nil, nil, true, nil)
 	if err == nil || attempts != 1 {
 		t.Fatalf("maxRetries=0 still retried malformed output: attempts=%d err=%v", attempts, err)
 	}
 
 	// The default budget still gets exactly one repair retry.
 	r = testCrushUsecase(bin, dir)
-	_, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	_, attempts, _, err = r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validateReviewOutput, nil, nil, true, nil)
 	if err == nil || attempts != 2 {
 		t.Fatalf("malformed output not bounded to one repair retry: attempts=%d err=%v", attempts, err)
 	}
@@ -404,7 +404,7 @@ echo '{"summary":"clean","comments":[]}'
 `
 	bin, dir := writeFakeCrush(t, script)
 	r := testCrushUsecase(bin, dir)
-	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	out, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validateReviewOutput, nil, nil, true, nil)
 	if err != nil || attempts != 2 || !strings.Contains(out, "clean") {
 		t.Fatalf("out=%q attempts=%d err=%v", out, attempts, err)
 	}
@@ -493,7 +493,7 @@ echo '{"summary":"clean","comments":[]}'
 	r := testCrushUsecase(bin, dir)
 	r.cfg.CrushRetryBackoffs = []time.Duration{time.Hour}
 	start := time.Now()
-	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", validateReviewOutput, nil, nil, true, nil)
+	_, attempts, _, err := r.runCrushCore(context.Background(), &domain.Review{}, worktree, "test prompt", "test", validateReviewOutput, nil, nil, true, nil)
 	if err != nil || attempts != 2 {
 		t.Fatalf("attempts=%d err=%v", attempts, err)
 	}

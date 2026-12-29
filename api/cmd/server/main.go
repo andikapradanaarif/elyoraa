@@ -118,6 +118,7 @@ func main() {
 	}
 	m := metrics.New()
 	store := repository.NewWebhookStore(db)
+	auditStore := repository.NewAuditStore(db)
 
 	// instance identifies this replica — Postgres queue claims, dedup
 	// claims, and job records all carry it.
@@ -143,6 +144,7 @@ func main() {
 	}
 
 	reviewUC := usecase.NewReviewUsecase(cfg, c, githubClient, d, store, m)
+	reviewUC.SetAuditStore(auditStore)
 	if projectStore != nil {
 		reviewUC.SetProjectStore(projectStore)
 	}
@@ -173,7 +175,7 @@ func main() {
 		}
 		registrar := usecase.NewProjectRegistrar(ctx, c, githubClient, projectStore)
 		adminUC = usecase.NewAdminUsecase(cfg, adminStore, registrar)
-		adminH = handler.NewAdmin(adminUC, registrar, store, false)
+		adminH = handler.NewAdmin(adminUC, registrar, store, false, auditStore)
 	}
 
 	mux := http.NewServeMux()
@@ -236,6 +238,9 @@ func main() {
 	}
 	if db != nil && cfg.AuditRetentionDays > 0 {
 		go runRetention(ctx, store, cfg.AuditRetentionDays)
+	}
+	if db != nil && cfg.AgentTraceRetentionDays > 0 {
+		go runAgentTraceRetention(ctx, auditStore, cfg.AgentTraceRetentionDays)
 	}
 
 	serverErr := make(chan error, 2)
@@ -481,6 +486,27 @@ func runRetention(ctx context.Context, store repository.WebhookStore, days int) 
 				slog.Warn("webhook retention cleanup failed", "error", err)
 			} else if n > 0 {
 				slog.Info("webhook retention cleanup", "deleted", n, "older_than_days", days)
+			}
+		}
+	}
+}
+
+// runAgentTraceRetention prunes turn-by-turn agent messages daily while
+// preserving the immutable run and publication metadata they belong to.
+func runAgentTraceRetention(ctx context.Context, store repository.AuditStore, days int) {
+	t := time.NewTicker(24 * time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cutoff := time.Now().AddDate(0, 0, -days)
+			n, err := store.PruneMessagesOlderThan(ctx, cutoff)
+			if err != nil {
+				slog.Warn("agent trace retention cleanup failed", "error", err)
+			} else if n > 0 {
+				slog.Info("agent trace retention cleanup", "deleted", n, "older_than_days", days)
 			}
 		}
 	}

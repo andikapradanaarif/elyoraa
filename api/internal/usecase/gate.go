@@ -50,7 +50,7 @@ func (r *ReviewUsecase) triageGate(ctx context.Context, j *domain.Review, worktr
 	}
 
 	tctx, tcancel := context.WithTimeout(ctx, r.cfg.GateTimeout)
-	out, _, _, err := r.runReviewCrush(tctx, j, worktree, prompt, validateGateOutput, prInfo, nil)
+	out, _, _, err := r.runReviewCrush(tctx, j, worktree, prompt, "gate", validateGateOutput, prInfo, nil)
 	tcancel()
 	if err != nil {
 		if ctx.Err() != nil {

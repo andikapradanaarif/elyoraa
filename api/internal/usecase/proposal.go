@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 	"github.com/andikapradanaarif/elyoraa/internal/service/github"
 )
@@ -112,8 +113,16 @@ func (r *ReviewUsecase) acceptProposal(ctx context.Context, j *domain.Review) er
 		}
 		return queue.ErrProposalChanged
 	}
-	note, createErr := r.createIssues(ctx, j, p.Issues)
-	if err = r.publishResult(ctx, *j, "Accepted the saved split proposal."+note); err != nil {
+	var createdIssues []repository.PublishedIssue
+	note, createErr := r.createIssues(ctx, j, p.Issues, &createdIssues)
+	body := "Accepted the saved split proposal." + note
+	commentID, err := r.publishResult(ctx, *j, body)
+	if err == nil && commentID != 0 {
+		pub := r.newPublication(j, "split", "issue_comment", body, commentID)
+		pub.CreatedIssues = createdIssues
+		r.recordPublication(ctx, j, pub)
+	}
+	if err != nil {
 		return err
 	}
 	if createErr == nil && !current.IssuesComplete {

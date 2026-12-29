@@ -14,7 +14,10 @@ import (
 type reviewPublication struct {
 	id       int64
 	outcome  string
+	state    string
 	replayed bool
+	body     string
+	findings []domain.Comment
 }
 
 type validatedReview struct {

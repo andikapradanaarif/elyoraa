@@ -157,7 +157,7 @@ func (r *ReviewUsecase) incompleteManifestBodyWith(pr *github.PRInfo, binaryFile
 }
 
 func (r *ReviewUsecase) postIncomplete(ctx context.Context, j domain.Review, body, reason string) error {
-	err := r.publishResult(ctx, j, body)
+	_, err := r.publishResult(ctx, j, body)
 	if errors.Is(err, queue.ErrJobCancelled) {
 		return err
 	}
@@ -177,9 +177,9 @@ type incompleteReviewError struct {
 func (e *incompleteReviewError) Error() string { return "no verdict: " + e.reason }
 
 // A proposal becomes actionable only after GitHub acknowledges the write.
-func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body string) error {
+func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body string) (int64, error) {
 	if ctx.Err() == context.Canceled {
-		return queue.ErrJobCancelled
+		return 0, queue.ErrJobCancelled
 	}
 	parent := ctx
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -194,10 +194,12 @@ func (r *ReviewUsecase) publishResult(ctx context.Context, j domain.Review, body
 		return r.gh.ReplyInline(writeCtx, j, body)
 	}
 	if j.PendingCommentID != 0 {
-		return r.gh.EditComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
+		if err := r.gh.EditComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body); err != nil {
+			return 0, err
+		}
+		return j.PendingCommentID, nil
 	}
-	_, err := r.gh.PostPendingComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, body)
-	return err
+	return r.gh.PostPendingComment(writeCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, body)
 }
 
 // severityRank orders severities for deterministic comparisons.
