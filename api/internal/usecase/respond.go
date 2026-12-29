@@ -15,6 +15,7 @@ import (
 
 	"github.com/andikapradanaarif/elyoraa/internal/dedup"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/queue"
 )
 
@@ -282,7 +283,7 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 	if workdir == "" {
 		tmpDir, err := os.MkdirTemp("", "elyoraa-respond-*")
 		if err != nil {
-			if writeErr := r.postRespondReply(ctx, j, "I couldn't process that — internal error."); writeErr != nil {
+			if _, writeErr := r.postRespondReply(ctx, j, "I couldn't process that — internal error."); writeErr != nil {
 				slog.Warn("respond error reply failed", "job", j.JobKey, "error", writeErr)
 			}
 			r.markFailed(ctx, *j, "mkdir temp")
@@ -298,20 +299,20 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 
 	prompt, err := r.renderRespondPrompt(j, convo, prior)
 	if err != nil {
-		if writeErr := r.postRespondReply(ctx, j, "I couldn't process that — internal error."); writeErr != nil {
+		if _, writeErr := r.postRespondReply(ctx, j, "I couldn't process that — internal error."); writeErr != nil {
 			slog.Warn("respond error reply failed", "job", j.JobKey, "error", writeErr)
 		}
 		r.markFailed(ctx, *j, "render respond prompt")
 		return attempts, fmt.Errorf("render respond prompt: %w", err)
 	}
 
-	out, attempts, _, err := r.runCrush(ctx, j, workdir, prompt, validateRespondOutput)
+	out, attempts, _, err := r.runCrush(ctx, j, workdir, prompt, "respond", validateRespondOutput)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			r.markStatus(ctx, *j, "cancelled")
 			return attempts, queue.ErrJobCancelled
 		}
-		if writeErr := r.postRespondReply(ctx, j, r.crushFailureStatus(j, "Mention processing", err, attempts)); writeErr != nil {
+		if _, writeErr := r.postRespondReply(ctx, j, r.crushFailureStatus(j, "Mention processing", err, attempts)); writeErr != nil {
 			slog.Warn("respond failure reply failed", "job", j.JobKey, "error", writeErr)
 		}
 		r.markFailed(ctx, *j, crushFailureMark("run crush respond", err))
@@ -332,8 +333,11 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 		reply = "I couldn't process that — try `/review`, `/split`, or `/accept`."
 	}
 
+	initialReplyID := int64(0)
 	if j.TriggerCommentID == 0 {
-		if writeErr := r.postRespondReply(ctx, j, reply); writeErr != nil {
+		var writeErr error
+		initialReplyID, writeErr = r.postRespondReply(ctx, j, reply)
+		if writeErr != nil {
 			r.markFailed(ctx, *j, "post respond reply")
 			return attempts, fmt.Errorf("post respond reply: %w", writeErr)
 		}
@@ -343,7 +347,20 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 		r.markStatus(ctx, *j, "cancelled")
 		return attempts, queue.ErrJobCancelled
 	}
-	if err := r.executeRespondActions(ctx, j, acts, reply); err != nil {
+	pubID, pubBody, createdIssues, err := r.executeRespondActions(ctx, j, acts, reply)
+	if pubID == 0 && initialReplyID != 0 {
+		pubID, pubBody = initialReplyID, reply
+	}
+	if pubID != 0 {
+		kind := "issue_comment"
+		if j.TriggerCommentID != 0 {
+			kind = "review_comment"
+		}
+		pub := r.newPublication(j, "respond", kind, pubBody, pubID)
+		pub.CreatedIssues = createdIssues
+		r.recordPublication(ctx, j, pub)
+	}
+	if err != nil {
 		r.markFailed(ctx, *j, "respond action")
 		return attempts, err
 	}
@@ -354,7 +371,7 @@ func (r *ReviewUsecase) processRespond(ctx context.Context, j *domain.Review) (a
 
 // postRespondReply publishes the final reply — no in-progress marker, so the
 // reply stays visible to later conversation fetches.
-func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, body string) error {
+func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, body string) (int64, error) {
 	if j.TriggerCommentID != 0 {
 		return r.publishResult(ctx, *j, body)
 	}
@@ -362,7 +379,10 @@ func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, 
 		editCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 		err := r.gh.EditComment(editCtx, j.InstallationID, j.Owner, j.Repo, j.PendingCommentID, body)
 		cancel()
-		return err
+		if err != nil {
+			return 0, err
+		}
+		return j.PendingCommentID, nil
 	}
 	postCtx, cancel := context.WithTimeout(context.Background(), r.cfg.CommentTimeout)
 	id, err := r.gh.PostPendingComment(postCtx, j.InstallationID, j.Owner, j.Repo, j.PRNumber, body)
@@ -370,18 +390,19 @@ func (r *ReviewUsecase) postRespondReply(ctx context.Context, j *domain.Review, 
 	if err == nil {
 		j.PendingCommentID = id
 	}
-	return err
+	return id, err
 }
 
 // executeRespondActions runs the declared actions against the fixed dispatch
 // table. Dispatch results and created-issue links are appended to the reply;
 // the chosen action types are annotated onto the job record for audit.
-func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Review, acts respondActions, reply string) error {
+func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Review, acts respondActions, reply string) (int64, string, []repository.PublishedIssue, error) {
 	if len(acts.Actions) == 0 {
 		if j.TriggerCommentID != 0 {
-			return r.publishResult(ctx, *j, reply)
+			id, err := r.publishResult(ctx, *j, reply)
+			return id, reply, nil, err
 		}
-		return nil
+		return 0, "", nil, nil
 	}
 	if len(acts.Actions) > r.cfg.RespondMaxActions {
 		slog.Warn("respond: too many declared actions, truncating", "job", j.JobKey, "count", len(acts.Actions))
@@ -471,15 +492,25 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 	}
 
 	var createErr error
+	var createdIssues []repository.PublishedIssue
 	if len(proposed) > 0 {
 		var note string
-		note, createErr = r.createIssues(ctx, j, proposed)
+		note, createErr = r.createIssues(ctx, j, proposed, &createdIssues)
 		notes = append(notes, note)
 	}
 	if len(notes) > 0 || j.TriggerCommentID != 0 {
-		if err := r.publishResult(ctx, *j, reply+strings.Join(notes, "")); err != nil {
-			return err
+		finalBody := reply + strings.Join(notes, "")
+		id, err := r.publishResult(ctx, *j, finalBody)
+		if err != nil {
+			return id, finalBody, createdIssues, err
 		}
+		if len(names) > 0 {
+			if r.tracker != nil {
+				r.tracker.Annotate(ctx, j.JobKey, queue.JobAnnotation{DeliveryID: j.DeliveryID, Actions: names})
+			}
+			slog.Info("respond: actions executed", "job", j.JobKey, "actions", names)
+		}
+		return id, finalBody, createdIssues, createErr
 	}
 	if len(names) > 0 {
 		if r.tracker != nil {
@@ -487,7 +518,7 @@ func (r *ReviewUsecase) executeRespondActions(ctx context.Context, j *domain.Rev
 		}
 		slog.Info("respond: actions executed", "job", j.JobKey, "actions", names)
 	}
-	return createErr
+	return 0, "", createdIssues, createErr
 }
 
 // dispatchJob enqueues a follow-up job declared by the respond agent. The new

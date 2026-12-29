@@ -47,9 +47,12 @@ func (c *Client) IntentContext(ctx context.Context, j *domain.Review, checks boo
 	return out.String()
 }
 
-func (c *Client) ReplyInline(ctx context.Context, j domain.Review, body string) error {
-	_, _, err := c.installationClient(ctx, j.InstallationID).PullRequests.CreateCommentInReplyTo(ctx, j.Owner, j.Repo, j.PRNumber, TruncateGitHubBody(redactSecrets(body)), j.TriggerCommentID)
-	return err
+func (c *Client) ReplyInline(ctx context.Context, j domain.Review, body string) (int64, error) {
+	comment, _, err := c.installationClient(ctx, j.InstallationID).PullRequests.CreateCommentInReplyTo(ctx, j.Owner, j.Repo, j.PRNumber, TruncateGitHubBody(redactSecrets(body)), j.TriggerCommentID)
+	if err != nil {
+		return 0, err
+	}
+	return comment.GetID(), nil
 }
 
 func (c *Client) QueueCheck(ctx context.Context, j domain.Review) (int64, error) {

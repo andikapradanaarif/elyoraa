@@ -290,7 +290,7 @@ func TestPostRespondReplyDeadlineExceededStillPublishesInline(t *testing.T) {
 	j := &domain.Review{Owner: "o", Repo: "r", PRNumber: 7, InstallationID: 1, Type: "respond", TriggerCommentID: 42}
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
-	if err := r.postRespondReply(ctx, j, "reply"); err != nil || replies != 1 {
+	if _, err := r.postRespondReply(ctx, j, "reply"); err != nil || replies != 1 {
 		t.Fatalf("deadline-expired inline reply: err=%v replies=%d", err, replies)
 	}
 }

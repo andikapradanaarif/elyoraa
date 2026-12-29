@@ -105,7 +105,7 @@ func TestTruncatedStackReview(t *testing.T) {
 		t.Fatal("no actionable result")
 	}
 	j.PendingCommentID = 77
-	if err := worker.publishResult(t.Context(), j, "proposal"); err == nil {
+	if _, err := worker.publishResult(t.Context(), j, "proposal"); err == nil {
 		t.Fatal("failed write reported success")
 	}
 }

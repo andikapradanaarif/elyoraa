@@ -188,7 +188,7 @@ printf 'agent output'
 		t.Fatal(err)
 	}
 	r := &ReviewUsecase{cfg: &config.Config{CrushBin: bin, CrushConfigDir: dir, CrushDataDir: dir, CrushModel: "provider/model", CrushMaxRetries: 1, CrushPreflightCheck: true, CrushRetryBackoffs: []time.Duration{time.Millisecond}, ReviewTimeout: 10 * time.Second}}
-	out, attempts, _, err := r.runCrush(context.Background(), &domain.Review{}, worktree, "test prompt", nil)
+	out, attempts, _, err := r.runCrush(context.Background(), &domain.Review{}, worktree, "test prompt", "test", nil)
 	if err != nil || out != "agent output" || attempts != 2 {
 		t.Fatalf("run: %q, attempts %d, error %v", out, attempts, err)
 	}
@@ -262,7 +262,7 @@ func TestInstalledCrush(t *testing.T) {
 	r := &ReviewUsecase{cfg: cfg}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	out, _, _, err := r.runCrush(ctx, &domain.Review{}, dir, "Call mcp__elyoraa__read_file for probe.txt, then reply with only the exact file contents. Do not use other tools.", nil)
+	out, _, _, err := r.runCrush(ctx, &domain.Review{}, dir, "Call mcp__elyoraa__read_file for probe.txt, then reply with only the exact file contents. Do not use other tools.", "test", nil)
 	if err != nil {
 		t.Fatalf("installed Crush failed: %v (%s)", err, tailString(out, 2000))
 	}

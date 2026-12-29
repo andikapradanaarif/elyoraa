@@ -238,6 +238,8 @@ func readUsage(dir string, attempt int, a *queue.ReviewAttempt) {
 		Tokens *struct {
 			Input, Output int64
 			CacheRead     int64 `json:"cache_read"`
+			CacheWrite    int64 `json:"cache_write"`
+			CacheCreation int64 `json:"cache_creation"`
 		}
 	}
 	if json.NewDecoder(io.LimitReader(file, 4<<20)).Decode(&doc) != nil {
@@ -253,6 +255,7 @@ func readUsage(dir string, attempt int, a *queue.ReviewAttempt) {
 		a.InputTokens += t.Input
 		a.OutputTokens += t.Output
 		a.CachedTokens += t.CacheRead
+		a.CacheWriteTokens += max(t.CacheWrite, t.CacheCreation)
 		a.UsageReports++
 	}
 }

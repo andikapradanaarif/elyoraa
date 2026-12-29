@@ -77,16 +77,23 @@ func TestCrushConfigurationDefaultsAndOverrides(t *testing.T) {
 	if cfg.CrushBin != "crush" || cfg.CrushModel != "" {
 		t.Fatalf("runtime defaults: binary=%q model=%q", cfg.CrushBin, cfg.CrushModel)
 	}
+	if cfg.AgentTraceRetentionDays != 14 {
+		t.Fatalf("agent trace retention default = %d, want 14", cfg.AgentTraceRetentionDays)
+	}
 	t.Setenv("CRUSH_BIN", "/custom/crush")
 	t.Setenv("CRUSH_MODEL", "provider/model")
 	t.Setenv("CRUSH_CONFIG_DIR", "/custom/config")
 	t.Setenv("CRUSH_AUTH_DATA_DIR", "/custom/data")
+	t.Setenv("AGENT_TRACE_RETENTION_DAYS", "7")
 	cfg, err = Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.CrushBin != "/custom/crush" || cfg.CrushModel != "provider/model" || cfg.CrushConfigDir != "/custom/config" || cfg.CrushDataDir != "/custom/data" {
 		t.Fatal("Crush environment overrides were not applied")
+	}
+	if cfg.AgentTraceRetentionDays != 7 {
+		t.Fatalf("agent trace retention override = %d, want 7", cfg.AgentTraceRetentionDays)
 	}
 }
 

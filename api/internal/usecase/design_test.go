@@ -221,7 +221,7 @@ func TestStoredAcceptanceAndGitHubContext(t *testing.T) {
 	gh.UpdateCheck(j, "neutral", "done")
 	j.TriggerCommentID = 13
 	j.Type = "respond"
-	if err := r.publishResult(ctx, j, "reply"); err != nil || checks.Load() != 3 || replies.Load() != 1 {
+	if _, err := r.publishResult(ctx, j, "reply"); err != nil || checks.Load() != 3 || replies.Load() != 1 {
 		t.Fatal(err, checks.Load(), replies.Load())
 	}
 }
