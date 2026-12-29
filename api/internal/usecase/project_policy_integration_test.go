@@ -192,27 +192,37 @@ func TestWebhookProjectPolicyStillHonorsRepoConfigDisable(t *testing.T) {
 	}
 }
 
-func TestIntakePolicyUnclonedDBProjectUsesRemoteRepoConfig(t *testing.T) {
+func TestIntakePolicyDBModeSkipsGitHubForIneligibleProjects(t *testing.T) {
 	pool := testProjectPool(t)
 	store := repository.NewProjectStore(pool)
 	ctx := context.Background()
-	owner, repo := uniqueRegistrarParts("webremote")
+	enabledOwner, enabledRepo := uniqueRegistrarParts("webremote")
+	disabledOwner, disabledRepo := uniqueRegistrarParts("webdisabled")
+	missingOwner, missingRepo := uniqueRegistrarParts("webmissing")
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM projects WHERE owner = $1 AND repo = $2`, owner, repo)
+		for _, slug := range [][2]string{{enabledOwner, enabledRepo}, {disabledOwner, disabledRepo}, {missingOwner, missingRepo}} {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM projects WHERE owner = $1 AND repo = $2`, slug[0], slug[1])
+		}
 	})
-	upsertEnabledProject(t, store, owner, repo)
+	upsertEnabledProject(t, store, enabledOwner, enabledRepo)
+	if _, err := store.Upsert(ctx, repository.Project{
+		Owner: disabledOwner, Repo: disabledRepo, Enabled: false, PRReviewEnabled: true, IssueReviewEnabled: true, CloneStatus: "ready",
+	}); err != nil {
+		t.Fatalf("upsert disabled project: %v", err)
+	}
 
+	var apiCalls atomic.Int32
 	var contentReads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimPrefix(r.URL.Path, "/api/v3") {
 		case "/app/installations/1/access_tokens":
 			_, _ = fmt.Fprint(w, `{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}`)
-		case "/repos/" + owner + "/" + repo + "/contents/.elyoraa.yml":
+		case "/repos/" + enabledOwner + "/" + enabledRepo + "/contents/.elyoraa.yml":
 			contentReads.Add(1)
 			_, _ = fmt.Fprint(w, `{"type":"file","encoding":"base64","content":"ZW5hYmxlZDogZmFsc2UK"}`)
 		default:
-			t.Errorf("unexpected endpoint %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
 		}
 	}))
@@ -222,15 +232,51 @@ func TestIntakePolicyUnclonedDBProjectUsesRemoteRepoConfig(t *testing.T) {
 	u := NewWebhookUsecase(p2Config(), fixtureClient(t, server.URL), dedup.New(), nil, nil, c, nil)
 	u.SetProjectStore(store)
 
-	rc, err := u.intakePolicy(ctx, 1, owner, repo)
+	assertNoGitHubCall := func(name, owner, repo string) {
+		t.Helper()
+		before := apiCalls.Load()
+		rc, err := u.intakePolicy(ctx, 1, owner, repo)
+		if err != nil {
+			t.Fatalf("%s intakePolicy: %v", name, err)
+		}
+		if rc.Enabled != nil {
+			t.Fatalf("%s policy = %+v, want zero config", name, rc)
+		}
+		if got := apiCalls.Load(); got != before {
+			t.Fatalf("%s made %d GitHub API calls, want 0", name, got-before)
+		}
+	}
+	assertNoGitHubCall("unregistered project", missingOwner, missingRepo)
+	assertNoGitHubCall("disabled project", disabledOwner, disabledRepo)
+
+	before := apiCalls.Load()
+	rc, err := u.intakePolicy(ctx, 1, enabledOwner, enabledRepo)
 	if err != nil {
-		t.Fatalf("intakePolicy: %v", err)
+		t.Fatalf("enabled project intakePolicy: %v", err)
 	}
 	if rc.Enabled == nil || *rc.Enabled {
 		t.Fatalf("remote uncloned project policy = %+v, want enabled:false", rc)
 	}
 	if got := contentReads.Load(); got != 1 {
 		t.Fatalf("remote policy content reads = %d, want 1", got)
+	}
+	if got := apiCalls.Load(); got == before {
+		t.Fatal("enabled uncloned project made no GitHub API calls, want remote policy fetch")
+	}
+
+	for _, slug := range [][2]string{{enabledOwner, enabledRepo}, {disabledOwner, disabledRepo}, {missingOwner, missingRepo}} {
+		if _, err := pool.Exec(ctx, `DELETE FROM projects WHERE owner = $1 AND repo = $2`, slug[0], slug[1]); err != nil {
+			t.Fatalf("cleanup before closing pool: %v", err)
+		}
+	}
+	pool.Close()
+	before = apiCalls.Load()
+	_, err = u.intakePolicy(ctx, 1, enabledOwner, enabledRepo)
+	if err == nil || !strings.Contains(err.Error(), "project registry") {
+		t.Fatalf("closed DB intakePolicy error = %v, want project registry failure", err)
+	}
+	if got := apiCalls.Load(); got != before {
+		t.Fatalf("closed DB made %d GitHub API calls, want 0", got-before)
 	}
 }
 
