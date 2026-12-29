@@ -64,6 +64,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
 	get: <T>(path: string) => request<T>("GET", path),
 	post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
+	patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
 	del: <T>(path: string) => request<T>("DELETE", path),
 };
 
@@ -86,10 +87,33 @@ export interface Job {
 }
 
 export interface Project {
+	id?: number;
 	owner: string;
 	repo: string;
-	state: "ready" | "cloning" | "failed";
+	enabled?: boolean;
+	pr_review_enabled?: boolean;
+	issue_review_enabled?: boolean;
+	installation_id?: number;
+	default_branch?: string;
+	clone_status?: "pending" | "cloning" | "ready" | "failed";
+	clone_error?: string;
+	model_override?: string;
+	settings?: Record<string, unknown>;
+	added_by?: string;
+	last_activity_at?: string;
+	created_at?: string;
+	updated_at?: string;
+	// Legacy disk-registry shape when the server runs without DATABASE_URL.
+	state?: "ready" | "cloning" | "failed";
 	error?: string;
+}
+
+export interface ProjectPatch {
+	enabled?: boolean;
+	pr_review_enabled?: boolean;
+	issue_review_enabled?: boolean;
+	model_override?: string;
+	settings?: Record<string, unknown>;
 }
 
 export interface Activity {
@@ -126,7 +150,10 @@ export const jobsApi = {
 
 export const projectsApi = {
 	list: () => api.get<{ projects: Project[]; explicit_registry: boolean }>("/projects"),
-	add: (owner: string, repo: string) => api.post<{ cloning: boolean }>("/projects", { owner, repo }),
+	add: (owner: string, repo: string) => api.post<Project | { cloning: boolean }>("/projects", { owner, repo }),
+	update: (owner: string, repo: string, patch: ProjectPatch) =>
+		api.patch<Project>(`/projects/${owner}/${repo}`, patch),
+	retryClone: (owner: string, repo: string) => api.post<Project>(`/projects/${owner}/${repo}/retry-clone`),
 	remove: (owner: string, repo: string) => api.del<void>(`/projects/${owner}/${repo}`),
 };
 

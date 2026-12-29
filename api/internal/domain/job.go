@@ -51,6 +51,7 @@ type Review struct {
 	BudgetMinutes int      // effective review budget at enqueue (repo config or global)
 	PRLabels      []string // labels on the PR/issue at enqueue (skip-label check)
 	IgnoredPaths  []string // repo-config path patterns excluded from refined sizing
+	ModelOverride string   // DB project model override resolved at pickup; never prompt content
 	EnqueuedAt    time.Time
 }
 

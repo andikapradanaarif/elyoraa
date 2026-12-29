@@ -22,8 +22,9 @@ var (
 	ErrInvalidSetupCredentials = errors.New("invalid setup credentials")
 	ErrLoginLocked             = errors.New("too many failed attempts, try again later")
 	ErrInvalidPIN              = errors.New("pin must be exactly 6 digits")
-	errCloneInProgress         = errors.New("clone already in progress")
-	errTooManyConcurrentClones = errors.New("too many concurrent clones")
+	ErrInvalidRepository       = errors.New("invalid repository")
+	ErrCloneInProgress         = errors.New("clone already in progress")
+	ErrTooManyConcurrentClones = errors.New("too many concurrent clones")
 )
 
 var pinShape = regexp.MustCompile(`^[0-9]{6}$`)

@@ -2,12 +2,17 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// ErrActiveWorktrees reports that a bare clone cannot be removed because a
+// live review worktree still depends on it.
+var ErrActiveWorktrees = errors.New("repository has active worktrees")
 
 // ClonedRepo is one registered repository in the workspace.
 type ClonedRepo struct {
@@ -59,6 +64,20 @@ func ValidRepoSlug(owner, repo string) bool {
 		!strings.HasSuffix(lowerRepo, ".git") &&
 		!strings.HasSuffix(lowerRepo, ".git.lock") &&
 		!strings.HasSuffix(lowerRepo, ".tmp-clone")
+}
+
+// DefaultBranch returns the bare clone HEAD branch name, or an empty string
+// when the clone or symref is unavailable. It is metadata only — callers
+// must tolerate empty values.
+func (c *Cache) DefaultBranch(ctx context.Context, owner, repo string) string {
+	if !c.IsCloned(owner, repo) {
+		return ""
+	}
+	out, err := c.gitCommand(ctx, "", "-C", c.barePath(owner, repo), "symbolic-ref", "--short", "-q", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // CloneBare performs the initial registration clone for a repository that
@@ -116,7 +135,7 @@ func (c *Cache) RemoveClone(ctx context.Context, owner, repo string) error {
 		return ErrRepoNotCloned
 	}
 	if c.hasActiveWorktrees(bare) {
-		return fmt.Errorf("repository has active worktrees")
+		return ErrActiveWorktrees
 	}
 	if err := os.RemoveAll(bare); err != nil {
 		return err

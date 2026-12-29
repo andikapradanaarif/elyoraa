@@ -2,6 +2,8 @@ package usecase
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"path"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/andikapradanaarif/elyoraa/internal/config"
 	"github.com/andikapradanaarif/elyoraa/internal/domain"
+	"github.com/andikapradanaarif/elyoraa/internal/repository"
 	"github.com/andikapradanaarif/elyoraa/internal/repository/cache"
 )
 
@@ -240,10 +243,23 @@ func (u *WebhookUsecase) remotePolicyWithTTL(ctx context.Context, id int64, owne
 }
 
 func (u *WebhookUsecase) intakePolicy(ctx context.Context, id int64, owner, repo string) (domain.RepoConfig, error) {
-	if u.cache == nil || !u.cache.Registered(owner, repo) {
+	if u.projects != nil {
+		proj, err := u.projects.Get(ctx, owner, repo)
+		switch {
+		case errors.Is(err, repository.ErrProjectNotFound):
+			return domain.RepoConfig{}, nil
+		case err != nil:
+			return domain.RepoConfig{}, fmt.Errorf("project registry: %w", err)
+		case !proj.Enabled:
+			return domain.RepoConfig{}, nil
+		}
+		if u.cache == nil {
+			return domain.RepoConfig{}, nil
+		}
+	} else if u.cache == nil || !u.cache.Registered(owner, repo) {
 		return domain.RepoConfig{}, nil
 	}
-	if u.cfg.RegisteredRepos == "" {
+	if u.cache.IsCloned(owner, repo) {
 		local := loadRepoConfig(ctx, u.cache, owner, repo)
 		if repoEnabled(local) {
 			return local, nil

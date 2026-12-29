@@ -88,15 +88,16 @@ func (c *Cache) gitCommand(ctx context.Context, tokenFile string, args ...string
 
 // Cache manages bare clones and per-review worktrees.
 type Cache struct {
-	allowed     map[string]bool
-	baseURL     string
-	base        string
-	askpassPath string
-	tokenDir    string
-	gitHost     string // host the askpass credential helper may answer for
-	mu          sync.Mutex
-	fetchMu     sync.Mutex
-	fetchLocks  map[string]*sync.Mutex
+	allowed        map[string]bool
+	registeredFunc func(ctx context.Context, owner, repo string) (bool, error)
+	baseURL        string
+	base           string
+	askpassPath    string
+	tokenDir       string
+	gitHost        string // host the askpass credential helper may answer for
+	mu             sync.Mutex
+	fetchMu        sync.Mutex
+	fetchLocks     map[string]*sync.Mutex
 	// activeWts tracks worktree paths created by this process, each mapped
 	// to the open file holding its flock. The lock file is the cross-process
 	// "in use" signal for sweeping: replicas share WORKSPACE_BASE when using
@@ -151,7 +152,11 @@ func (c *Cache) IsCloned(owner, repo string) bool {
 // before the fetch, so a plain manual `git clone --bare` is enough to
 // register a repo.
 func (c *Cache) Fetch(ctx context.Context, owner, repo, token string) error {
-	if !c.Registered(owner, repo) {
+	registered, err := c.checkRegistered(ctx, owner, repo)
+	if err != nil {
+		return fmt.Errorf("check repository registration: %w", err)
+	}
+	if !registered {
 		return ErrRepoNotCloned
 	}
 	bare := c.barePath(owner, repo)
@@ -192,7 +197,11 @@ func (c *Cache) Fetch(ctx context.Context, owner, repo, token string) error {
 // on a busy repository most of that work is irrelevant to the job paying
 // for it. When baseRef is empty the default branch HEAD is fetched instead.
 func (c *Cache) FetchPR(ctx context.Context, owner, repo, token, baseRef, defaultBranchHint string, prNumber int) error {
-	if !c.Registered(owner, repo) {
+	registered, err := c.checkRegistered(ctx, owner, repo)
+	if err != nil {
+		return fmt.Errorf("check repository registration: %w", err)
+	}
+	if !registered {
 		return ErrRepoNotCloned
 	}
 	bare := c.barePath(owner, repo)

@@ -80,14 +80,15 @@ func queuedBody(j *domain.Review, budgetMinutes int) string {
 
 // ReviewUsecase orchestrates a single PR review.
 type ReviewUsecase struct {
-	cfg     *config.Config
-	cache   *cache.Cache
-	gh      *github.Client
-	d       dedup.Interface
-	store   repository.WebhookStore
-	metrics *metrics.Registry
-	q       *queue.Queue
-	tracker queue.JobTracker
+	cfg      *config.Config
+	cache    *cache.Cache
+	gh       *github.Client
+	d        dedup.Interface
+	store    repository.WebhookStore
+	projects *repository.ProjectStore
+	metrics  *metrics.Registry
+	q        *queue.Queue
+	tracker  queue.JobTracker
 }
 
 // NewReviewUsecase creates a ReviewUsecase.
@@ -101,6 +102,58 @@ func NewReviewUsecase(cfg *config.Config, c *cache.Cache, g *github.Client, d de
 func (r *ReviewUsecase) SetQueue(q *queue.Queue) {
 	r.q = q
 	r.tracker = q.Tracker()
+}
+
+// SetProjectStore installs the optional DB-backed project registry. Nil keeps
+// disk/REGISTERED_REPOS behavior unchanged.
+func (r *ReviewUsecase) SetProjectStore(projects *repository.ProjectStore) {
+	r.projects = projects
+}
+
+// projectDropReason evaluates the project switchboard for a job. PR jobs use
+// HeadSHA as their subject signal, matching domain.Review.IsPR.
+func (r *ReviewUsecase) projectDropReason(ctx context.Context, j *domain.Review) (repository.Project, string, error) {
+	var proj repository.Project
+	if r.projects == nil {
+		return proj, "", nil
+	}
+	j.Owner, j.Repo = normalizeProjectSlug(j.Owner, j.Repo)
+	var err error
+	proj, err = r.projects.Get(ctx, j.Owner, j.Repo)
+	switch {
+	case errors.Is(err, repository.ErrProjectNotFound):
+		return proj, "repo not registered", nil
+	case err != nil:
+		return proj, "", err
+	case !proj.Enabled:
+		return proj, "project disabled", nil
+	case j.IsPR() && !proj.PRReviewEnabled:
+		return proj, "pr review disabled", nil
+	case !j.IsPR() && !proj.IssueReviewEnabled:
+		return proj, "issue review disabled", nil
+	}
+	return proj, "", nil
+}
+
+// enforceProjectPolicy applies the DB project switchboard at worker pickup
+// and after repository refreshes. A blocked job uses the same cleanup path as
+// .elyoraa.yml enabled:false; a registry failure is fail-closed and becomes a
+// job error rather than allowing publication.
+func (r *ReviewUsecase) enforceProjectPolicy(ctx context.Context, j *domain.Review) error {
+	proj, reason, err := r.projectDropReason(ctx, j)
+	if err != nil {
+		slog.Error("project registry lookup failed", "job", j.JobKey, "repo", j.Owner+"/"+j.Repo, "error", err)
+		r.updatePending(ctx, j, "Review failed: project registry is temporarily unavailable.")
+		r.markFailed(ctx, *j, "project registry")
+		return fmt.Errorf("project registry: %w", err)
+	}
+	if reason != "" {
+		return r.skipUnavailableRepo(ctx, j, reason)
+	}
+	if r.projects != nil {
+		j.ModelOverride = proj.ModelOverride
+	}
+	return nil
 }
 
 // skipUnavailableRepo clears a job whose repository disappeared or was
@@ -183,6 +236,10 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		return attempts, queue.ErrJobCancelled
 	}
 
+	if err := r.enforceProjectPolicy(ctx, &j); err != nil {
+		return attempts, err
+	}
+
 	checkCtrl.start(formatRunningCheckSummary(j.HeadSHA, -1, jobBudget(r.cfg, j)))
 	ctx, cancel := context.WithTimeout(jobCtx, r.jobTimeout(&j))
 	defer cancel()
@@ -190,7 +247,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	// Registration is an intake invariant for every job type. Enabled policy
 	// is deliberately checked only after refreshing the default branch below:
 	// a stale bare HEAD must not keep a re-enabled repo disabled forever.
-	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
+	if r.projects == nil && r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
 	if j.IsIssue() {
@@ -218,6 +275,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 				_ = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
 			}
 		}
+		if err := r.enforceProjectPolicy(ctx, &j); err != nil {
+			return attempts, err
+		}
 		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
 			return attempts, r.skipUnavailableRepo(ctx, &j, "repo disabled")
 		}
@@ -242,7 +302,7 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 	skipUnregistered := func() (int, error) {
 		return attempts, r.skipUnavailableRepo(ctx, &j, "repo not registered")
 	}
-	if r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
+	if r.projects == nil && r.cache != nil && !r.cache.Registered(j.Owner, j.Repo) {
 		return skipUnregistered()
 	}
 
@@ -265,6 +325,9 @@ func (r *ReviewUsecase) Process(ctx context.Context, j domain.Review) (attempts 
 		r.updatePending(ctx, &j, "Review failed: could not fetch repository.")
 		r.markFailed(ctx, j, "cache fetch")
 		return attempts, fmt.Errorf("cache fetch: %w", err)
+	}
+	if err := r.enforceProjectPolicy(ctx, &j); err != nil {
+		return attempts, err
 	}
 
 	if prInfo.HeadSHA != "" && j.HeadSHA != prInfo.HeadSHA {
@@ -1411,6 +1474,9 @@ func (r *ReviewUsecase) processIssue(ctx context.Context, j *domain.Review) (att
 	if r.cache != nil {
 		if tokenErr == nil {
 			fetchErr = r.cache.Fetch(ctx, j.Owner, j.Repo, token)
+		}
+		if err := r.enforceProjectPolicy(ctx, j); err != nil {
+			return attempts, err
 		}
 		if rc := loadRepoConfig(ctx, r.cache, j.Owner, j.Repo); !repoEnabled(rc) {
 			return attempts, r.skipUnavailableRepo(ctx, j, "repo disabled")
@@ -2562,6 +2628,9 @@ func (r *ReviewUsecase) crushCommand(ctx context.Context, dir string, args []str
 // jobModel returns the Crush model for this job type: dedicated lighter
 // models may handle routing/triage while reviews keep CRUSH_MODEL.
 func (r *ReviewUsecase) jobModel(j *domain.Review) string {
+	if j.ModelOverride != "" {
+		return j.ModelOverride
+	}
 	switch {
 	case j.IsRespond():
 		if r.cfg.RespondModel != "" {
